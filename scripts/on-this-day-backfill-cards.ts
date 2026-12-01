@@ -69,7 +69,10 @@ const DEFAULT_PREVIEW_OUT_DIR = path.resolve(
   "on-this-day-share-cards",
 );
 const WIKIMEDIA_MIN_REQUEST_INTERVAL_MS = 350;
+// Per-attempt headers + body timeout (10s, looser than 8s live ARTWORK_IMAGE_TIMEOUT_MS);
+// WIKIMEDIA_OVERALL_FETCH_TIMEOUT_MS (90s) accommodates multi-attempt 429 Retry-After waits.
 const WIKIMEDIA_PER_ATTEMPT_TIMEOUT_MS = 10_000;
+const MAX_ABORT_SIGNAL_TIMEOUT_MS = 2_147_483_647;
 const WIKIMEDIA_OVERALL_FETCH_TIMEOUT_MS = 90_000;
 const WIKIMEDIA_MAX_RETRIES = 3;
 const DEFAULT_RETRY_AFTER_MS = 5_000;
@@ -189,6 +192,16 @@ export const createPoliteWikimediaFetch = ({
   defaultRetryAfterMs = DEFAULT_RETRY_AFTER_MS,
   maxRetryAfterMs = MAX_RETRY_AFTER_MS,
 }: PoliteWikimediaFetchOptions = {}): typeof fetch => {
+  if (
+    !Number.isInteger(perAttemptTimeoutMs) ||
+    perAttemptTimeoutMs <= 0 ||
+    perAttemptTimeoutMs > MAX_ABORT_SIGNAL_TIMEOUT_MS
+  ) {
+    throw new RangeError(
+      `perAttemptTimeoutMs must be a positive integer up to ${MAX_ABORT_SIGNAL_TIMEOUT_MS}; received ${perAttemptTimeoutMs}`,
+    );
+  }
+
   let lastRequestAt = 0;
 
   return async (input, init) => {
@@ -209,24 +222,17 @@ export const createPoliteWikimediaFetch = ({
       }
       lastRequestAt = Date.now();
 
-      const attemptController = new AbortController();
+      // Intentionally bounds headers + body per attempt so stalled sockets do not
+      // consume the 90s overall timeout reserved for 429 Retry-After backoff waits.
+      const timeoutSignal = AbortSignal.timeout(perAttemptTimeoutMs);
       const attemptSignal = callerSignal
-        ? AbortSignal.any([callerSignal, attemptController.signal])
-        : attemptController.signal;
-      const timeout = setTimeout(
-        () => attemptController.abort(),
-        perAttemptTimeoutMs,
-      );
+        ? AbortSignal.any([callerSignal, timeoutSignal])
+        : timeoutSignal;
 
-      let response: Response;
-      try {
-        response = await fetchImpl(input, {
-          ...init,
-          signal: attemptSignal,
-        });
-      } finally {
-        clearTimeout(timeout);
-      }
+      const response = await fetchImpl(input, {
+        ...init,
+        signal: attemptSignal,
+      });
 
       if (
         (response.status === 429 || response.status === 503) &&

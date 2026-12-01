@@ -39,16 +39,10 @@ const fetchStoredCardBlob = async (
   imageUrl: string,
   monthDay: string,
 ): Promise<Uint8Array | null> => {
-  const controller = new AbortController();
-  const timeout = setTimeout(
-    () => controller.abort(),
-    STORED_CARD_FETCH_TIMEOUT_MS,
-  );
-
   try {
     const response = await fetch(imageUrl, {
       cache: "no-store",
-      signal: controller.signal,
+      signal: AbortSignal.timeout(STORED_CARD_FETCH_TIMEOUT_MS),
     });
 
     if (!response.ok) {
@@ -81,8 +75,6 @@ const fetchStoredCardBlob = async (
       error,
     );
     return null;
-  } finally {
-    clearTimeout(timeout);
   }
 };
 

@@ -171,6 +171,54 @@ describe("waitAbortable and createPoliteWikimediaFetch", () => {
     expect(fetchMock).toHaveBeenCalledTimes(1);
     expect(Date.now() - start).toBeLessThan(1_000);
   });
+
+  it("aborts a stalled attempt with TimeoutError without aborting the caller signal", async () => {
+    const fetchMock = vi.fn<typeof fetch>((_input, init) => {
+      return new Promise<Response>((_resolve, reject) => {
+        const signal = init?.signal;
+        if (!signal) {
+          reject(new Error("Expected attempt signal"));
+          return;
+        }
+        if (signal.aborted) {
+          reject(signal.reason);
+          return;
+        }
+        signal.addEventListener("abort", () => reject(signal.reason), {
+          once: true,
+        });
+      });
+    });
+
+    const politeFetch = createPoliteWikimediaFetch({
+      fetchImpl: fetchMock,
+      minRequestIntervalMs: 0,
+      perAttemptTimeoutMs: 25,
+    });
+
+    const callerController = new AbortController();
+    const start = Date.now();
+
+    await expect(
+      politeFetch(
+        "https://upload.wikimedia.org/wikipedia/commons/a/ab/Slow.jpg",
+        { signal: callerController.signal },
+      ),
+    ).rejects.toMatchObject({ name: "TimeoutError" });
+
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(callerController.signal.aborted).toBe(false);
+    expect(Date.now() - start).toBeLessThan(1_000);
+  });
+
+  it.each([0, -1, 10.5, Number.NaN, Number.POSITIVE_INFINITY, 2_147_483_648])(
+    "rejects invalid perAttemptTimeoutMs (%s) up front",
+    (invalidTimeoutMs) => {
+      expect(() =>
+        createPoliteWikimediaFetch({ perAttemptTimeoutMs: invalidTimeoutMs }),
+      ).toThrow(RangeError);
+    },
+  );
 });
 
 describe("buildUploadDayRunReport", () => {

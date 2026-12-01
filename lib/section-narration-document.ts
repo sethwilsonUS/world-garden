@@ -51,16 +51,16 @@ const listText = (list: MediaWikiList): string =>
 
 const semanticSectionText = (section: MediaWikiDocumentSection): string =>
   normalizeSpaces(
-    [...section.blocks]
-      .sort((left, right) => left.sourceOrder - right.sourceOrder)
+    section.blocks
+      .toSorted((left, right) => left.sourceOrder - right.sourceOrder)
       .flatMap((block) => {
         if (block.kind === "prose") return [block.text];
         if (block.kind === "list") return [listText(block.list)];
         if (block.kind === "table") {
           return [
             block.table.caption,
-            ...[...block.table.cells]
-              .sort(
+            ...block.table.cells
+              .toSorted(
                 (left, right) =>
                   left.originRow - right.originRow ||
                   left.originColumn - right.originColumn,
@@ -383,7 +383,7 @@ const structuredNarration = (
 ): SectionNarration | null => {
   const units: NarrationUnit[] = [];
   let failedStructuredBlock = false;
-  for (const block of [...section.blocks].sort(
+  for (const block of section.blocks.toSorted(
     (left, right) => left.sourceOrder - right.sourceOrder,
   )) {
     if (block.kind === "prose") {

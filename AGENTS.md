@@ -17,3 +17,9 @@ This block is written and re-added by `next dev` — verify at `node_modules/nex
   - Enforced automatically by `curio/runtime/no-static-isr-with-dynamic-runtimes` in `arch.rules.mts` (`npm run arch`).
 - **Verify SSR, auth, middleware, and Convex changes on the Vercel Preview deployment before merging.**
   - Local `npm run build` and CI Playwright smoke tests run with `LOCAL_MODE=true` / `NEXT_PUBLIC_LOCAL_MODE=true`, which intentionally skips Clerk middleware and Convex queries. Whenever a PR changes Next.js route segment config, server-side Convex reads, metadata routes, or auth wiring, hit the affected URLs on the PR's Vercel Preview deployment before merging to `main`.
+
+## Browser Support Policy
+
+- **Supported browser floor:** Chrome 111+, Edge 111+, Firefox 128+, Safari 16.4+ (declared in `package.json` under `browserslist`), matching Tailwind CSS v4 (`^4.3.0`) minimum browser requirements.
+  - Natively covers ES2023 non-mutating array methods (`Array.prototype.toSorted()`, `Array.prototype.findLast()` — Chrome 110+, Edge 110+, Firefox 115+, Safari 16+) and `AbortSignal.timeout()` (Chrome 103+, Edge 103+, Firefox 100+, Safari 16+); prefer these native primitives over legacy copy-then-sort workarounds or polyfills.
+  - **`AbortSignal.any()` compatibility limit:** requires Chrome 116+, Edge 116+, Firefox 124+, and Safari 17.4+ (Node 20.3+). It is safe to use unguarded in Node 24 server and script code, while client-side code must feature-guard or provide a fallback for Chrome 111–115, Edge 111–115, and Safari 16.4–17.3 unless the declared browser floor is raised.
