@@ -17,3 +17,9 @@ This block is written and re-added by `next dev` — verify at `node_modules/nex
   - Enforced automatically by `curio/runtime/no-static-isr-with-dynamic-runtimes` in `arch.rules.mts` (`npm run arch`).
 - **Verify SSR, auth, middleware, and Convex changes on the Vercel Preview deployment before merging.**
   - Local `npm run build` and CI Playwright smoke tests run with `LOCAL_MODE=true` / `NEXT_PUBLIC_LOCAL_MODE=true`, which intentionally skips Clerk middleware and Convex queries. Whenever a PR changes Next.js route segment config, server-side Convex reads, metadata routes, or auth wiring, hit the affected URLs on the PR's Vercel Preview deployment before merging to `main`.
+
+## Browser Support Policy
+
+- **Supported browser floor:** Chrome 111+, Edge 111+, Firefox 128+, Safari 16.4+ (declared in `package.json` under `browserslist`).
+  - Matches Tailwind CSS v4 (`^4.3.0`) minimum browser requirements and exceeds the Baseline Widely Available floor (including Firefox 115+ for ES2023 non-mutating array methods such as `Array.prototype.toSorted()` and `Array.prototype.findLast()`, and Firefox 124+ for `AbortSignal.any()`).
+  - Prefer native Web Platform and ES2023+ primitives supported across this floor instead of legacy copy-then-sort workarounds or polyfills for older engines such as Firefox 111–114.
