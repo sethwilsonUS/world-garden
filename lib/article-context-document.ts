@@ -48,9 +48,9 @@ const proseBefore = (
   section: MediaWikiDocumentSection,
   sourceOrder: number,
 ): string => {
-  const preceding = [...section.blocks]
-    .reverse()
-    .find((block) => block.sourceOrder < sourceOrder && block.kind === "prose");
+  const preceding = section.blocks.findLast(
+    (block) => block.sourceOrder < sourceOrder && block.kind === "prose",
+  );
   return preceding?.kind === "prose" ? preceding.text : "";
 };
 

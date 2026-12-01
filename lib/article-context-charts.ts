@@ -912,7 +912,7 @@ const prioritizeTableSeries = (
   const datedSeriesCount = indexes.filter(
     (index) => seriesHeaderYear(table.headers[index]) != null,
   ).length;
-  return [...indexes].sort((left, right) => {
+  return indexes.toSorted((left, right) => {
     if (datedSeriesCount >= 2) {
       const leftYear = seriesHeaderYear(table.headers[left]);
       const rightYear = seriesHeaderYear(table.headers[right]);

@@ -65,7 +65,7 @@ export const AccessibleTimeline = ({
       category === "all"
         ? items
         : items.filter((item) => item.category === category);
-    return [...selected].sort((left, right) =>
+    return selected.toSorted((left, right) =>
       order === "oldest"
         ? left.start.sortKey - right.start.sortKey
         : right.start.sortKey - left.start.sortKey,

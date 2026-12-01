@@ -38,7 +38,7 @@ const idleState = (): ArticleContextLoadState => ({
 });
 
 const sortBlocks = (blocks: ContextBlock[]): ContextBlock[] =>
-  [...blocks].sort(
+  blocks.toSorted(
     (left, right) =>
       left.order - right.order || left.title.localeCompare(right.title),
   );

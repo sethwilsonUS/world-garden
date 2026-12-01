@@ -8,7 +8,7 @@ export const CONTINUOUS_PLAYBACK_TOLERANCE_SECONDS = 0.75;
 export const mergeHeardRanges = (ranges: HeardRange[]): HeardRange[] => {
   if (ranges.length === 0) return [];
 
-  const sorted = [...ranges].sort(
+  const sorted = ranges.toSorted(
     (left, right) =>
       left.startSecond - right.startSecond || left.endSecond - right.endSecond,
   );

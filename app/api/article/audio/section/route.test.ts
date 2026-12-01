@@ -351,8 +351,9 @@ describe("POST /api/article/audio/section", () => {
     });
     vi.stubGlobal(
       "fetch",
-      vi.fn(async (input: RequestInfo | URL) => {
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
         expect(String(input)).toBe("https://storage.example/summary.mp3");
+        expect(init?.signal).toBeInstanceOf(AbortSignal);
         return new Response(Uint8Array.of(9, 8, 7), {
           status: 200,
           headers: { "Content-Type": "audio/mpeg" },
@@ -504,6 +505,66 @@ describe("POST /api/article/audio/section", () => {
         ledgerAssetKey: expect.any(String),
       }),
     );
+  });
+
+  it("records a miss and falls back to generation when cached audio fetch times out", async () => {
+    fetchMutation.mockReset();
+    fetchMutation.mockImplementation(async (functionReference) => {
+      switch (getFunctionName(functionReference)) {
+        case "audio:getAllSectionAudioForServer":
+          return {
+            urls: { summary: "https://storage.example/slow.mp3" },
+            durations: { summary: 12 },
+            metadata: { summary: edgeMetadata },
+          };
+        case "audio:recordSectionAudioCacheReadResult":
+          return { created: true, disposition: "inserted" };
+        case "audio:generateUploadUrl":
+          return "https://upload.example/audio";
+        case "audio:saveSectionAudioRecord":
+          return "audio-record-1";
+        default:
+          throw new Error(
+            `Unexpected mutation: ${getFunctionName(functionReference)}`,
+          );
+      }
+    });
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        expect(init?.signal).toBeInstanceOf(AbortSignal);
+        if (String(input) === "https://storage.example/slow.mp3") {
+          throw new DOMException(
+            "The operation was aborted due to timeout",
+            "TimeoutError",
+          );
+        }
+        if (String(input) === "https://upload.example/audio") {
+          return Response.json({ storageId: "storage-1" });
+        }
+        throw new Error(`Unexpected fetch: ${String(input)}`);
+      }),
+    );
+
+    const { POST } = await import("./route");
+    const response = await POST(request("edge"));
+    await Promise.all(pendingAfterTasks);
+
+    expect(response.status).toBe(200);
+    expect(generateTtsAudioWithMetadata).toHaveBeenCalledOnce();
+    const cacheResultCall = fetchMutation.mock.calls.find(
+      ([functionReference]) =>
+        getFunctionName(functionReference) ===
+        "audio:recordSectionAudioCacheReadResult",
+    );
+    expect(cacheResultCall?.[1]).toEqual({
+      source: "interactive_article",
+      provider: "edge",
+      hit: false,
+      byteLength: 0,
+      durationSeconds: 0,
+      attestation: expect.any(Object),
+    });
   });
 
   it("rejects stale client narration before generation or cache writes", async () => {

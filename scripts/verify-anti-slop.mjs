@@ -243,6 +243,7 @@ const assertCanary = () => {
   if (result.error !== undefined) {
     throw new Error(
       `Could not run the oxlint Node launcher: ${result.error.message}`,
+      { cause: result.error },
     );
   }
   if (result.signal !== null) {
@@ -265,6 +266,7 @@ const assertCanary = () => {
   } catch (error) {
     throw new Error(
       `The anti-slop canary did not return valid JSON: ${error instanceof Error ? error.message : String(error)}`,
+      { cause: error },
     );
   }
 

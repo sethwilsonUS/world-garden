@@ -146,7 +146,7 @@ export const withStorageUrl = async <
 const sortEpisodesByQueue = (
   episodes: PersonalPlaylistEpisodeDoc[],
 ): PersonalPlaylistEpisodeDoc[] =>
-  [...episodes].sort(
+  episodes.toSorted(
     (left, right) =>
       left.position - right.position ||
       right.publishedAt - left.publishedAt ||

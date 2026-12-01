@@ -136,7 +136,10 @@ describe("On This Day calendar day OpenGraph and Twitter images", () => {
     expect(fetchMock).toHaveBeenCalledTimes(1);
     expect(fetchMock).toHaveBeenCalledWith(
       storedCard.imageUrl,
-      expect.objectContaining({ cache: "no-store" }),
+      expect.objectContaining({
+        cache: "no-store",
+        signal: expect.any(AbortSignal),
+      }),
     );
     expect(response.status).toBe(200);
     expect(response.headers.get("content-type")).toBe("image/jpeg");

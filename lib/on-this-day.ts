@@ -436,7 +436,7 @@ export const paginateOnThisDaySnapshot = (
   const ordered =
     category === "holidays"
       ? source
-      : [...source].sort((left, right) => {
+      : source.toSorted((left, right) => {
           const leftYear = left.year ?? 0;
           const rightYear = right.year ?? 0;
           return resolvedOrder === "oldest"

@@ -17,7 +17,7 @@ export const normalizeBookmarkEntries = (
 ): BookmarkEntry[] => {
   const deduped = new Map<string, BookmarkEntry>();
 
-  for (const entry of [...entries].sort((a, b) => b.savedAt - a.savedAt)) {
+  for (const entry of entries.toSorted((a, b) => b.savedAt - a.savedAt)) {
     if (!isValidBookmarkEntry(entry) || deduped.has(entry.slug)) {
       continue;
     }
