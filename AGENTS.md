@@ -20,6 +20,6 @@ This block is written and re-added by `next dev` — verify at `node_modules/nex
 
 ## Browser Support Policy
 
-- **Supported browser floor:** Chrome 111+, Edge 111+, Firefox 128+, Safari 16.4+ (declared in `package.json` under `browserslist`).
-  - Matches Tailwind CSS v4 (`^4.3.0`) minimum browser requirements and exceeds the Baseline Widely Available floor (including Firefox 115+ for ES2023 non-mutating array methods such as `Array.prototype.toSorted()` and `Array.prototype.findLast()`, and Firefox 124+ for `AbortSignal.any()`).
-  - Prefer native Web Platform and ES2023+ primitives supported across this floor instead of legacy copy-then-sort workarounds or polyfills for older engines such as Firefox 111–114.
+- **Supported browser floor:** Chrome 111+, Edge 111+, Firefox 128+, Safari 16.4+ (declared in `package.json` under `browserslist`), matching Tailwind CSS v4 (`^4.3.0`) minimum browser requirements.
+  - Natively covers ES2023 non-mutating array methods (`Array.prototype.toSorted()`, `Array.prototype.findLast()` — Chrome 110+, Edge 110+, Firefox 115+, Safari 16+) and `AbortSignal.timeout()` (Chrome 103+, Edge 103+, Firefox 100+, Safari 16+); prefer these native primitives over legacy copy-then-sort workarounds or polyfills.
+  - **`AbortSignal.any()` compatibility limit:** requires Chrome 116+, Edge 116+, Firefox 124+, and Safari 17.4+ (Node 20.3+). It is safe to use unguarded in Node 24 server and script code, while client-side code must feature-guard or provide a fallback for Chrome 111–115, Edge 111–115, and Safari 16.4–17.3 unless the declared browser floor is raised.
