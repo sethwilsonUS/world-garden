@@ -12,6 +12,7 @@ export type TrayJob = {
   createdAt: number;
   updatedAt: number;
   articleId?: string;
+  matchesCurrentRequest?: boolean;
   lastError?: string;
   downloadHref?: string;
   producedTtsCacheKey?: string;
@@ -192,29 +193,47 @@ export const ArticleAudioExportTray = ({
     message: string;
   } | null>(null);
   const trayRef = useRef<HTMLElement>(null);
-  const pendingDismissFocus = useRef<HTMLButtonElement | null>(null);
+  const pendingDismissFocus = useRef<{
+    dismiss: HTMLButtonElement;
+    retryArticleId?: string;
+  } | null>(null);
   const retainTrayFocus = useCallback((button: HTMLButtonElement | null) => {
     if (!button) return;
     return () => {
       if (document.activeElement === button) {
-        pendingDismissFocus.current =
-          button
-            .closest("article")
-            ?.querySelector<HTMLButtonElement>("[data-dismiss-export]") ?? null;
+        const dismiss = button
+          .closest("article")
+          ?.querySelector<HTMLButtonElement>("[data-dismiss-export]");
+        if (dismiss) {
+          pendingDismissFocus.current = {
+            dismiss,
+            retryArticleId: button.dataset.retryArticleId,
+          };
+        }
       }
     };
   }, []);
 
   useLayoutEffect(() => {
-    const dismiss = pendingDismissFocus.current;
+    const pending = pendingDismissFocus.current;
     pendingDismissFocus.current = null;
-    if (!dismiss || document.activeElement !== document.body) return;
+    if (!pending || document.activeElement !== document.body) return;
+    const { dismiss, retryArticleId } = pending;
     // Retry usually keeps the same card. Reusing another export removes it.
     if (dismiss.isConnected) {
       dismiss.focus();
       return;
     }
-    const index = Number(dismiss.dataset.dismissExport);
+    const sameArticle = retryArticleId
+      ? jobs.findIndex(
+          (job) =>
+            job.articleId === retryArticleId &&
+            job.matchesCurrentRequest &&
+            job.status !== "failed",
+        )
+      : -1;
+    const index =
+      sameArticle >= 0 ? sameArticle : Number(dismiss.dataset.dismissExport);
     const buttons = trayRef.current?.querySelectorAll<HTMLButtonElement>(
       "[data-dismiss-export]",
     );
@@ -400,6 +419,7 @@ export const ArticleAudioExportTray = ({
                     ) : job.status === "failed" && job.articleId ? (
                       <button
                         ref={retainTrayFocus}
+                        data-retry-article-id={job.articleId}
                         type="button"
                         onClick={() =>
                           void runAction(job._id, () =>

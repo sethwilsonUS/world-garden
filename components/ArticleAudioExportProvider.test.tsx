@@ -60,6 +60,20 @@ const context = (): ExportContext => {
   return latest;
 };
 
+const ownerJob = (title: string, status: string, updatedAt: number) => ({
+  _id: `${title}-${status}`,
+  articleId: title,
+  title,
+  status,
+  access: "owner",
+  ownerUserId: "alice",
+  matchesCurrentRequest: true,
+  sectionCount: 1,
+  completedSectionCount: status === "ready" ? 1 : 0,
+  createdAt: updatedAt,
+  updatedAt,
+});
+
 describe("ArticleAudioExportProvider auth bridge", () => {
   let container: HTMLDivElement;
   let root: Root;
@@ -528,6 +542,104 @@ describe("ArticleAudioExportProvider auth bridge", () => {
       ]);
     },
   );
+
+  it.each([
+    ["Retry", "ready"],
+    ["Retry", "queued"],
+    ["Retry", "failed"],
+    ["Dismiss", "ready"],
+    ["Dismiss", "queued"],
+    ["Dismiss", "failed"],
+  ])(
+    "keeps %s feedback when an older %s export fills the tray",
+    async (action, status) => {
+      const ready = ownerJob("Bree", "ready", 6);
+      const failed = ownerJob("Bree", "failed", 5);
+      const retained = [
+        ownerJob("Dale", "ready", 4),
+        ownerJob("Hobbiton", "running", 3),
+        ownerJob("Rivendell", "queued", 2),
+      ];
+      mocks.recent.mockReturnValue([ready, failed, ...retained]);
+      await signInAs("alice");
+      const polite = container.querySelector('[role="status"]')!;
+      const alert = container.querySelector('[role="alert"]')!;
+      const before = polite.textContent;
+      const cards = container.querySelectorAll("article");
+      const [dismiss, retry] = cards[1].querySelectorAll("button");
+      const matching = cards[0].querySelector("button");
+      const adjacent = cards[2].querySelector("button");
+      const control = action === "Retry" ? retry : dismiss;
+      mocks.startExport.mockResolvedValueOnce(
+        action === "Retry"
+          ? {
+              exportId: ready._id,
+              status: "ready",
+              access: "owner",
+              reused: true,
+            }
+          : { dismissed: true },
+      );
+      control.focus();
+      await act(async () => control.click());
+      const older = ownerJob("Old Town", status, 1);
+      mocks.recent.mockReturnValue([ready, ...retained, older]);
+      await act(async () => root.render(<Harness />));
+      expect(document.activeElement).toBe(
+        action === "Retry" ? matching : adjacent,
+      );
+      expect(container.textContent).toContain("Old Town");
+      expect(alert.textContent).toBe("");
+      expect(polite.textContent).toBe(
+        action === "Retry"
+          ? "The existing download for Bree is ready."
+          : before,
+      );
+    },
+  );
+
+  it.each([
+    ["ready", "Article audio for Bree is ready to download."],
+    ["queued", "Article audio queued for Bree."],
+    ["running", "Preparing article audio for Bree."],
+  ])(
+    "announces a %s export brought to the top of a full tray",
+    async (status, message) => {
+      const recent = Array.from({ length: 5 }, (_, i) =>
+        ownerJob(`Town ${i}`, "ready", 6 - i),
+      );
+      mocks.recent.mockReturnValue(recent);
+      await signInAs("alice");
+      const polite = container.querySelector('[role="status"]')!;
+      const selected = { ...ownerJob("Bree", status, 1), updatedAt: 7 };
+      mocks.recent.mockReturnValue([selected, ...recent.slice(0, 4)]);
+      await act(async () => root.render(<Harness />));
+      expect(polite.textContent).toBe(message);
+    },
+  );
+
+  it("announces new requests and a retained job finishing as older cards return", async () => {
+    const current = Array.from({ length: 5 }, (_, i) =>
+      ownerJob(`Town ${i}`, "ready", 6 - i),
+    );
+    mocks.recent.mockReturnValue(current);
+    await signInAs("alice");
+    const polite = container.querySelector('[role="status"]')!;
+    const queued = ownerJob("Bree", "queued", 7);
+    const remaining = current.slice(0, 3);
+    mocks.recent.mockReturnValue([queued, ...remaining, current[3]]);
+    await act(async () => root.render(<Harness />));
+    expect(polite.textContent).toBe("Article audio queued for Bree.");
+    mocks.recent.mockReturnValue([
+      { ...queued, status: "ready", updatedAt: 8, completedSectionCount: 1 },
+      ...remaining,
+      current[4],
+    ]);
+    await act(async () => root.render(<Harness />));
+    expect(polite.textContent).toBe(
+      "Article audio for Bree is ready to download.",
+    );
+  });
 
   it("announces a declined retry and leaves resubmission to the reader", async () => {
     const failed = {

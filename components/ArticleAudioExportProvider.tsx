@@ -142,7 +142,7 @@ export const ArticleAudioExportProvider = ({
     polite: "",
     failedId: "",
   });
-  const previousStatusesRef = useRef<Record<string, string>>({});
+  const previousTrayRef = useRef<TrayJob[]>([]);
   const access = expectedAccess?.kind;
   const [session, setSession] = useState({
     access,
@@ -163,7 +163,7 @@ export const ArticleAudioExportProvider = ({
     setAnnouncements({ polite: "", failedId: "" });
   }
   useEffect(() => {
-    previousStatusesRef.current = {};
+    previousTrayRef.current = [];
   }, [session]);
 
   useEffect(() => {
@@ -279,11 +279,22 @@ export const ArticleAudioExportProvider = ({
   useEffect(() => {
     let nextPolite = "";
     let failedId = "";
-    const nextStatuses: Record<string, string> = {};
+    const previous = previousTrayRef.current;
+    const oldest =
+      previous.length === AUDIO_QUEUE_CAPACITY
+        ? previous.at(-1)?.updatedAt
+        : undefined;
+    let retained = false;
 
     for (const job of trayJobs) {
-      nextStatuses[job._id] = job.status;
-      const previousStatus = previousStatusesRef.current[job._id];
+      const previousStatus = previous.find(
+        (item) => item._id === job._id,
+      )?.status;
+      // Removing a card from a full tray reveals older history below the
+      // retained cards. It hasn't just queued, finished or failed.
+      if (previousStatus) retained = true;
+      else if (retained && oldest !== undefined && job.updatedAt <= oldest)
+        continue;
 
       if (!previousStatus && job.kind === "download") {
         nextPolite = `Download started for ${job.title}.`;
@@ -295,7 +306,11 @@ export const ArticleAudioExportProvider = ({
 
       if (job.status === "queued") {
         nextPolite = `Article audio queued for ${job.title}.`;
-      } else if (job.status === "running" && previousStatus === "failed") {
+      } else if (
+        job.status === "running" &&
+        (previousStatus === "failed" ||
+          (!previousStatus && oldest !== undefined))
+      ) {
         nextPolite = `Preparing article audio for ${job.title}.`;
       } else if (job.status === "ready") {
         nextPolite = `Article audio for ${job.title} is ready to download.`;
@@ -304,9 +319,8 @@ export const ArticleAudioExportProvider = ({
       }
     }
 
-    const emptied =
-      !trayJobs.length && Object.keys(previousStatusesRef.current).length > 0;
-    previousStatusesRef.current = nextStatuses;
+    const emptied = !trayJobs.length && previous.length > 0;
+    previousTrayRef.current = trayJobs;
 
     if (!emptied && !nextPolite && !failedId) return;
 
@@ -486,12 +500,12 @@ export const ArticleAudioExportProvider = ({
             });
             // An unchanged visible job won't trigger a new status announcement.
             // A newer subscription status, message or account switch wins.
+            const matches = (job: TrayJob) =>
+              job._id === exportId && job.status === status;
             if (
               status !== "failed" &&
-              previousStatusesRef.current[exportId] === status &&
-              trayJobs.some(
-                (job) => job._id === exportId && job.status === status,
-              )
+              previousTrayRef.current.some(matches) &&
+              trayJobs.some(matches)
             ) {
               const polite = {
                 ready: `The existing download for ${title} is ready.`,
