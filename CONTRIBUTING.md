@@ -148,9 +148,28 @@ the same checks for Python changes:
 python -m venv .venv
 . .venv/bin/activate
 python -m pip install -r requirements.txt ruff
-python -c "from _python.tts import handler, _generate, _VOICE_RE; print('_python/tts.py OK')"
+python -c "from _python.tts import handler, _generate, EDGE_TTS_VERSION; print('Edge TTS', EDGE_TTS_VERSION)"
+python -m unittest discover _python -p 'test_*.py'
 python -m ruff check _python/
 ```
+
+### Checking the Edge speech release
+
+On December 21, 2026, we tested [edge-tts 7.4.2](https://pypi.org/project/edge-tts/7.4.2/)
+with Python 3.12. [7.4.1](https://github.com/rany2/edge-tts/releases/tag/7.4.1)
+made a missing end-of-turn signal an error even after audio arrives.
+[7.4.2](https://github.com/rany2/edge-tts/releases/tag/7.4.2) fixed connector
+reuse. The December [frame parser](https://github.com/rany2/edge-tts/pull/544)
+and [text splitter](https://github.com/rany2/edge-tts/pull/557) changes merged
+after that release. We use the published wheel.
+
+Before changing the pin, test a fresh environment and upgrade a stale one.
+Generate a short Aria clip with a distinctive final phrase through both
+`npm run local` and `npm run dev:python`. Decode the entire MP3 and listen
+to the ending. On both paths and on a signed Preview request, check
+`X-Curio-Edge-TTS-Version` from `/api/tts/edge` against the pin and
+`X-Curio-TTS-Audio-Bytes` against the received file size. Next.js may use
+chunked transfer encoding in place of `Content-Length`.
 
 ## Wikipedia Content
 

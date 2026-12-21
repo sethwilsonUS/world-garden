@@ -3,108 +3,210 @@
 Deployed via vercel.json builds+routes config. Lives outside api/ to avoid
 a known Vercel bug (vercel/vercel#12676) where Python files in api/ break
 dynamic Next.js app routes. The /api/tts/edge route is mapped here by
-vercel.json. The canonical /api/tts route handles provider selection and
-OpenAI-first fallback orchestration in Next.js.
+vercel.json. The development server imports this handler, and local
+Next.js invokes the same generator via python -m _python.tts.
 """
 
 import asyncio
 import json
 import logging
 import os
-import re
+import socket
+import sys
 from http.server import BaseHTTPRequestHandler
+from pathlib import Path
 
+import aiohttp
 import edge_tts
 
 logger = logging.getLogger(__name__)
 
 DEFAULT_VOICE = "en-US-AriaNeural"
-MIN_TEXT_LENGTH = 1
-DEFAULT_MAX_WORDS_PER_REQUEST = 800
-
-# Voice IDs follow a strict locale-name pattern, e.g. "en-US-AriaNeural".
-# Validating format prevents misuse without needing an exhaustive allowlist
-# (Microsoft adds new voices regularly).
-_VOICE_RE = re.compile(r"^[a-z]{2,3}-[A-Z]{2}(-[A-Za-z]+)*Neural$")
-
-
-def _get_max_words_per_request() -> int:
-    raw = os.environ.get(
-        "TTS_MAX_WORDS_PER_REQUEST",
-        os.environ.get("NEXT_PUBLIC_TTS_MAX_WORDS_PER_REQUEST", "1200"),
+EDGE_TTS_VERSION = edge_tts.__version__
+REQUIREMENTS = Path(__file__).resolve().parents[1] / "requirements.txt"
+if f"edge-tts=={EDGE_TTS_VERSION}" not in REQUIREMENTS.read_text().splitlines():
+    raise RuntimeError(
+        f"Unexpected edge-tts version {EDGE_TTS_VERSION}. "
+        "Run python -m pip install -r requirements.txt in the Edge environment."
     )
-    try:
-        parsed = int(raw)
-        return parsed if parsed > 0 else DEFAULT_MAX_WORDS_PER_REQUEST
-    except (TypeError, ValueError):
-        return DEFAULT_MAX_WORDS_PER_REQUEST
 
-
-MAX_WORDS_PER_REQUEST = _get_max_words_per_request()
-
-
-def _count_words(text: str) -> int:
-    return len([word for word in re.split(r"\s+", text) if word])
+AUDIO_HEADERS = {
+    "Content-Type": "audio/mpeg",
+    "Cache-Control": "no-store",
+    "X-Curio-Edge-TTS-Version": EDGE_TTS_VERSION,
+    "X-Curio-TTS-Provider": "edge",
+    "X-Curio-TTS-Model": "edge-tts",
+    "X-Curio-TTS-Voice": DEFAULT_VOICE,
+    "X-Curio-TTS-Prompt-Version": "edge-default",
+    "X-Curio-TTS-Norm-Version": "ttsNorm:3",
+    "X-Curio-TTS-Cache-Key": f"tts:edge:edge-tts:{DEFAULT_VOICE}:edge-default:ttsNorm:3",
+}
+MAX_CODE_UNITS = 4096
+MAX_BODY_BYTES = 32 * 1024  # Room for JSON including six-byte Unicode escapes.
+DEFAULT_MAX_WORDS_PER_REQUEST = 800
+# The requested MPEG-2 Layer III format is 24 kHz mono at 48 kbps.
+# Each frame contains 576 samples (24 ms), so every frame is 144 bytes.
+MP3_FRAME_BYTES = 144
+MAX_AUDIO_BYTES = 4 * 1024 * 1024
 
 
 def _normalize_tts_text(value: object) -> str:
     return value.strip() if isinstance(value, str) else ""
 
 
-async def _generate(text: str, voice: str) -> bytes:
-    communicate = edge_tts.Communicate(text, voice)
-    chunks: list[bytes] = []
+def _positive_int(name: str, default: int) -> int:
+    try:
+        value = int(os.environ.get(name, ""))
+    except ValueError:
+        return default
+    return value if value > 0 else default
+
+
+def _validate_text(body: object) -> str:
+    if not isinstance(body, dict):
+        raise TypeError("Invalid JSON body")
+    text = _normalize_tts_text(body.get("text"))
+    if not text:
+        raise ValueError("Text is too short to generate audio")
+    if len(text.encode("utf-16-le")) > 2 * MAX_CODE_UNITS:
+        raise ValueError(f"Text exceeds {MAX_CODE_UNITS} UTF-16 code units")
+    limit_name = (
+        "TTS_MAX_WORDS_PER_REQUEST"
+        if "TTS_MAX_WORDS_PER_REQUEST" in os.environ
+        else "NEXT_PUBLIC_TTS_MAX_WORDS_PER_REQUEST"
+    )
+    max_words = _positive_int(limit_name, DEFAULT_MAX_WORDS_PER_REQUEST)
+    if len(text.split()) > max_words:
+        raise ValueError(f"Text exceeds {max_words} words")
+    return text
+
+
+async def _generate(text: str, connection=None) -> bytes:
+    # Leave room for startup and the transfer to the caller. One deadline
+    # includes all WebSocket turns, the backoff and any fresh attempt.
+    budget_ms = min(
+        _positive_int("EDGE_TTS_TIMEOUT_MS", 40_000),
+        _positive_int("TTS_UPSTREAM_TIMEOUT_MS", 45_000),
+        _positive_int("NEXT_PUBLIC_TTS_CLIENT_TIMEOUT_MS", 65_000),
+    )
+    task = asyncio.create_task(_synthesize(text))
+    loop = asyncio.get_running_loop()
+    watching = False
+
+    def client_readable():
+        # The POST body has already been consumed. EOF means the caller left.
+        loop.remove_reader(connection)
+        try:
+            if not connection.recv(1, socket.MSG_PEEK):
+                task.cancel()
+        except OSError:
+            task.cancel()
+
+    if isinstance(connection, socket.socket):
+        try:
+            loop.add_reader(connection, client_readable)
+            watching = True
+        except NotImplementedError:
+            pass  # Windows ProactorEventLoop has no socket reader callbacks.
+    try:
+        return await asyncio.wait_for(task, timeout=budget_ms * 0.9 / 1000)
+    finally:
+        if watching:
+            loop.remove_reader(connection)
+
+
+async def _synthesize(text: str) -> bytes:
+    try:
+        return await _read_turns(text)
+    except (
+        TimeoutError,
+        edge_tts.exceptions.ConnectionClosedBeforeAudio,
+        edge_tts.exceptions.IncompleteAudio,
+        edge_tts.exceptions.WebSocketError,
+        aiohttp.ClientConnectionError,
+        aiohttp.ClientPayloadError,
+    ):
+        await asyncio.sleep(0.25)
+        return await _read_turns(text)
+
+
+async def _read_turns(text: str) -> bytes:
+    # The whole bounded request has one retry. Disable the package's two
+    # pre-audio retries per turn. Its single 403 clock refresh still applies.
+    communicate = edge_tts.Communicate(text, DEFAULT_VOICE, max_retries=0)
+    data = bytearray()
     async for chunk in communicate.stream():
         if chunk["type"] == "audio":
-            chunks.append(chunk["data"])
-    return b"".join(chunks)
+            if len(data) + len(chunk["data"]) > MAX_AUDIO_BYTES:
+                raise ValueError("Edge audio exceeds the response limit")
+            data.extend(chunk["data"])
+
+    # Exhausting stream() checks turn.end even when the last packet happened
+    # to end on a frame boundary. Also reject malformed or short MP3 frames.
+    if len(data) < 2 * MP3_FRAME_BYTES or len(data) % MP3_FRAME_BYTES:
+        raise ValueError("Incomplete Edge MP3")
+    for i in range(0, len(data), MP3_FRAME_BYTES):
+        if (
+            data[i : i + 2] != b"\xff\xf3"
+            or data[i + 2] & 0xFE != 0x64
+            or data[i + 3] & 0xC0 != 0xC0
+        ):
+            raise ValueError("Invalid Edge MP3")
+    return bytes(data)
+
+
+def _audio_headers(audio: bytes) -> dict[str, str]:
+    # Next and some proxies replace Content-Length with chunked encoding.
+    return {
+        **AUDIO_HEADERS,
+        "Content-Length": str(len(audio)),
+        "X-Curio-TTS-Audio-Bytes": str(len(audio)),
+    }
 
 
 class handler(BaseHTTPRequestHandler):
     def do_POST(self):
         try:
             length = int(self.headers.get("Content-Length", 0))
-            body = json.loads(self.rfile.read(length)) if length else {}
-        except (json.JSONDecodeError, ValueError):
+            if not 0 < length <= MAX_BODY_BYTES:
+                raise ValueError("Invalid body length")
+            raw = self.rfile.read(length)
+            if len(raw) != length:
+                raise ValueError("Incomplete request")
+            body = json.loads(raw)
+        except (ValueError, RecursionError):
             self._json(400, {"error": "Invalid JSON body"})
             return
 
-        text = _normalize_tts_text(body.get("text", ""))
-        voice_id = body.get("voiceId", DEFAULT_VOICE)
-
-        if not text or len(text) < MIN_TEXT_LENGTH:
-            self._json(400, {"error": "Text is too short to generate audio"})
+        try:
+            text = _validate_text(body)
+        except UnicodeError:
+            self._json(400, {"error": "Invalid Unicode text"})
             return
-
-        if _count_words(text) > MAX_WORDS_PER_REQUEST:
+        except (TypeError, ValueError) as exc:
+            self._json(400, {"error": str(exc)})
+            return
+        if body.get("voiceId", DEFAULT_VOICE) != DEFAULT_VOICE:
             self._json(
-                400,
-                {
-                    "error": (
-                        f"Text exceeds {MAX_WORDS_PER_REQUEST} words; split it into "
-                        "smaller chunks before requesting TTS"
-                    )
-                },
+                409, {"error": "The narrator changed. Refresh the page to listen."}
             )
             return
 
-        if not _VOICE_RE.match(voice_id):
-            voice_id = DEFAULT_VOICE
-
         try:
-            audio = asyncio.run(_generate(text, voice_id))
-        except Exception:
-            logger.exception("TTS generation failed")
-            self._json(500, {"error": "TTS generation failed"})
+            audio = asyncio.run(_generate(text, self.connection))
+        except asyncio.CancelledError:
             return
-
-        if not audio:
-            self._json(500, {"error": "No audio was generated"})
+        except TimeoutError:
+            self._json(504, {"error": "Edge TTS generation timed out"})
+            return
+        except Exception as exc:  # noqa: BLE001 - redact all provider error details.
+            logger.warning("Edge TTS generation failed (%s)", type(exc).__name__)
+            self._json(502, {"error": "Edge TTS generation failed"})
             return
 
         self.send_response(200)
-        self.send_header("Content-Type", "audio/mpeg")
-        self.send_header("Content-Length", str(len(audio)))
+        for key, value in _audio_headers(audio).items():
+            self.send_header(key, value)
         self.end_headers()
         self.wfile.write(audio)
 
@@ -115,3 +217,17 @@ class handler(BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(len(payload)))
         self.end_headers()
         self.wfile.write(payload)
+
+
+if __name__ == "__main__":
+    # A single JSON header line frames the MP3 on stdout. This gives the
+    # subprocess caller the same content length and identity as HTTP.
+    try:
+        request = json.loads(sys.stdin.buffer.read(MAX_BODY_BYTES + 1))
+        audio = asyncio.run(_generate(_validate_text(request)))
+    except TimeoutError:
+        sys.exit(124)
+    except Exception as exc:  # noqa: BLE001 - never print the private input.
+        sys.exit(type(exc).__name__)
+    sys.stdout.buffer.write(json.dumps(_audio_headers(audio)).encode() + b"\n")
+    sys.stdout.buffer.write(audio)

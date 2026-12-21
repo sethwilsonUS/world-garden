@@ -122,6 +122,26 @@ describe("POST /api/article/audio/section", () => {
     );
   });
 
+  it("discards a cancelled generation before scheduling a cache upload", async () => {
+    const controller = new AbortController();
+    const req = new NextRequest(request(), { signal: controller.signal });
+    generateTtsAudioWithMetadata.mockImplementationOnce(async () => {
+      controller.abort();
+      return {
+        blob: new Blob([Uint8Array.of(1, 2, 3)], { type: "audio/mpeg" }),
+        metadata: edgeMetadata,
+      };
+    });
+    const { POST } = await import("./route");
+    const response = await POST(req);
+    await Promise.all(pendingAfterTasks);
+    expect(response.status).toBe(499);
+    expect(generateTtsAudioWithMetadata.mock.calls[0][1].signal).toBe(req.signal);
+    expect(fetchMutation.mock.calls.map(([fn]) => getFunctionName(fn))).not.toContain(
+      "audio:generateUploadUrl",
+    );
+  });
+
   it("coerces a guest OpenAI request to Edge and persists canonical audio", async () => {
     const { POST } = await import("./route");
     const response = await POST(request("openai"));
@@ -136,6 +156,7 @@ describe("POST /api/article/audio/section", () => {
       { text: summary.text, provider: "edge" },
       {
         apiBaseUrl: "https://trusted.example",
+        signal: expect.any(AbortSignal),
         headers: expect.objectContaining({
           cookie: "__session=session-cookie",
           "x-forwarded-for": "203.0.113.5",

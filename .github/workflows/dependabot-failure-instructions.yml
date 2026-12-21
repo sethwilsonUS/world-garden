@@ -58,7 +58,7 @@ jobs:
             python -m venv .venv
             . .venv/bin/activate
             python -m pip install -r requirements.txt
-            python -c "from _python.tts import handler, _generate, _VOICE_RE; print('_python/tts.py OK')"
+            python -c "from _python.tts import handler, _generate, EDGE_TTS_VERSION; print('Edge TTS', EDGE_TTS_VERSION)"
             python -m pip install ruff
             python -m ruff check _python/
             \`\`\`
