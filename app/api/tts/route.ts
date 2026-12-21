@@ -45,7 +45,10 @@ import {
   type AiCostProviderAttempt,
   type AiCostSource,
 } from "@/lib/ai-cost-ledger-contract";
-import { resolveTtsAiCostSource } from "@/lib/tts-source-attestation";
+import {
+  resolveTtsAiCostSource,
+  TTS_AI_COST_SOURCE_HEADER,
+} from "@/lib/tts-source-attestation";
 
 const OPENAI_SPEECH_ENDPOINT = "https://api.openai.com/v1/audio/speech";
 const DEFAULT_TTS_UPSTREAM_TIMEOUT_MS = 45_000;
@@ -711,6 +714,21 @@ export const POST = async (req: NextRequest) => {
       );
     }
 
+    // The signed request binds the source even when cost attribution fails.
+    if (req.headers.get(TTS_AI_COST_SOURCE_HEADER) === "trending_podcast") {
+      const aria = getTrendingTtsProfile();
+      if (
+        body.provider !== aria.provider ||
+        voiceId !== aria.voiceId ||
+        body.expectedTtsCacheKey !== aria.ttsCacheKey
+      ) {
+        return NextResponse.json(
+          { error: "Trending narration requires the current Aria profile." },
+          { status: 409 },
+        );
+      }
+    }
+
     const aiCostSource = await resolveTtsAiCostSource(req.headers);
     const localMode = isLocalSpeechMode();
     const isTrustedRequest =
@@ -734,12 +752,7 @@ export const POST = async (req: NextRequest) => {
       );
     }
 
-    const requestedProfile =
-      fallbackIsForbidden &&
-      aiCostSource === "trending_podcast" &&
-      provider === "openai"
-        ? getTrendingTtsProfile()
-        : getTtsProfile(provider, voiceId);
+    const requestedProfile = getTtsProfile(provider, voiceId);
     if (
       expectedTtsCacheKey &&
       requestedProfile.ttsCacheKey !== expectedTtsCacheKey

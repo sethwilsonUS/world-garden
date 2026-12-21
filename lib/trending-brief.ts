@@ -5,7 +5,8 @@ import { fetchMutation, fetchQuery } from "convex/nextjs";
 import { zodTextFormat } from "openai/helpers/zod";
 import { z } from "zod";
 import type { Id } from "@/convex/_generated/dataModel";
-import { addMp3MetadataToBlob } from "@/lib/audio-metadata";
+import { addMp3MetadataToBlob, stripLeadingId3Tag } from "@/lib/audio-metadata";
+import { InvalidEdgeAudioError, isEdgeMp3 } from "@/lib/edge-tts-audio";
 import { refreshPublishedEpisodeArtwork } from "@/lib/podcast-episode-artwork";
 import {
   TRENDING_AI_AUDIO_DISCLOSURE,
@@ -36,8 +37,8 @@ import {
   type PublicAudioWriteOperation,
 } from "@/lib/public-audio-write-attestation";
 import {
+  assertExactCurrentTrendingAudioMetadata,
   getTrendingAudioCacheKey,
-  getTrendingTtsMetadata,
   getTrendingTtsProfile,
   isExactCurrentTrendingAudioMetadata,
 } from "@/lib/trending-audio-profile";
@@ -90,8 +91,10 @@ const withTrendingWriteAttestation = async <
   }),
 });
 
-export const getTrendingAudioScript = (spokenSummary: string): string =>
-  `${TRENDING_AI_AUDIO_DISCLOSURE} ${spokenSummary.trim()}`;
+export const getTrendingAudioScript = (spokenSummary: string): string => {
+  const prose = spokenSummary.replaceAll(TRENDING_AI_AUDIO_DISCLOSURE, "").trim();
+  return `${TRENDING_AI_AUDIO_DISCLOSURE} ${prose}`;
+};
 
 export const getTrendingBriefModel = (): string => "gpt-6-luna";
 
@@ -1068,6 +1071,68 @@ const getStoredTrendingBrief = async (trendingDate: string) =>
     trendingDate,
   })) as TrendingBriefRecord | null;
 
+// Read before a pending write clears the old storage pointers. A failed
+// transfer can be retried, while a complete but corrupt file must be replaced.
+const getReusableTrendingAssets = async (
+  record: TrendingBriefRecord,
+  spokenSummary: string,
+) => {
+  if (
+    record.status === "ready" ||
+    record.spokenSummary !== spokenSummary ||
+    !record.storageId ||
+    !record.audioUrl ||
+    !record.artworkStorageId ||
+    record.artworkUrl === null ||
+    record.durationSeconds == null ||
+    record.byteLength == null
+  ) {
+    return null;
+  }
+  const metadata = {
+    provider: record.provider,
+    model: record.ttsModel,
+    voiceId: record.voiceId,
+    promptVersion: record.promptVersion,
+    ttsNormVersion: record.ttsNormVersion,
+    ttsCacheKey: record.ttsCacheKey,
+  };
+  if (!isExactCurrentTrendingAudioMetadata(metadata, "episode")) return null;
+
+  const response = await fetch(record.audioUrl, {
+    cache: "no-store",
+    signal: AbortSignal.timeout(30_000),
+  });
+  if (response.status !== 200) {
+    void response.body?.cancel().catch(() => {});
+    if (response.status === 404 || response.status === 410) return null;
+    throw new Error(`Fetching stored Trending audio failed: ${response.status}`);
+  }
+  const bytes = new Uint8Array(await response.arrayBuffer());
+  const encoding = response.headers.get("Content-Encoding");
+  const length = response.headers.get("Content-Length");
+  if (
+    (!encoding || encoding === "identity") &&
+    length !== null &&
+    Number(length) !== bytes.length
+  ) {
+    throw new InvalidEdgeAudioError();
+  }
+  if (
+    bytes.length !== record.byteLength ||
+    !isEdgeMp3(stripLeadingId3Tag(bytes))
+  ) {
+    return null;
+  }
+  return {
+    storageId: record.storageId as Id<"_storage">,
+    artworkStorageId: record.artworkStorageId as Id<"_storage">,
+    durationSeconds: record.durationSeconds,
+    byteLength: record.byteLength,
+    metadata,
+  };
+};
+
 const reuseTrendingBrief = (
   brief: TrendingBriefRecord | null,
   source: TrendingBriefSyncResult["source"],
@@ -1110,7 +1175,6 @@ const generateTrendingBriefRecord = async ({
   let stage = "checking_publication";
   let generatedLedgerAssetKey: string | undefined;
   let generatedLedgerGeneratedAt: number | undefined;
-  let generatedAudioReady = false;
   let generatedAudioProvider: TtsMetadata["provider"] | undefined;
 
   const claim = await fetchMutation(
@@ -1221,15 +1285,30 @@ const generateTrendingBriefRecord = async ({
     }
 
     const currentContentIdentity = { model, briefPromptVersion };
+    const existingContent = getCachedTrendingBriefContent(
+      existing,
+      currentContentIdentity,
+    );
     const cachedBriefContent =
-      getCachedTrendingBriefContent(existing, currentContentIdentity) ??
+      existingContent ??
       getCachedTrendingBriefDraftContent(existing, currentContentIdentity);
+    const normalizedBrief = cachedBriefContent
+      ? normalizeTrendingBrief(cachedBriefContent)
+      : null;
     const cachedBriefResearch = getCachedTrendingBriefResearch(existing, {
       ...currentContentIdentity,
       articleTitles,
     });
 
     briefContentForRetry = cachedBriefContent;
+    stage = "validating_stored_audio";
+    const storedAssets =
+      existing && existingContent && normalizedBrief
+        ? await getReusableTrendingAssets(
+            existing,
+            normalizedBrief.spokenSummary,
+          )
+        : null;
     if (!previousReadyBrief) {
       stage = "saving_pending_brief";
       await fetchMutation(
@@ -1263,35 +1342,35 @@ const generateTrendingBriefRecord = async ({
       : cachedBriefResearch
         ? "writing_cached_research"
         : "generating_brief_content";
-    const brief = cachedBriefContent
-      ? normalizeTrendingBrief(cachedBriefContent)
-      : await generateTrendingBriefContent({
-          client: getTrendingOpenAIClient(),
-          model,
-          trendingDate: trendingDateIso,
-          articles,
-          research: cachedBriefResearch ?? undefined,
-          onWordBandRepairRequired: async (research) => {
-            stage = "caching_research_for_repair";
-            try {
-              await fetchMutation(
-                anyApi.trending.saveTrendingBriefResearchDraft,
-                await withTrendingWriteAttestation("save-record", {
-                  trendingDate: trendingDateIso,
-                  owner,
-                  draftResearch: {
-                    ...research,
-                    model,
-                    briefPromptVersion,
-                    articleTitles,
-                  },
-                }),
-              );
-            } finally {
-              stage = "repairing_brief_content";
-            }
-          },
-        });
+    const brief =
+      normalizedBrief ??
+      (await generateTrendingBriefContent({
+        client: getTrendingOpenAIClient(),
+        model,
+        trendingDate: trendingDateIso,
+        articles,
+        research: cachedBriefResearch ?? undefined,
+        onWordBandRepairRequired: async (research) => {
+          stage = "caching_research_for_repair";
+          try {
+            await fetchMutation(
+              anyApi.trending.saveTrendingBriefResearchDraft,
+              await withTrendingWriteAttestation("save-record", {
+                trendingDate: trendingDateIso,
+                owner,
+                draftResearch: {
+                  ...research,
+                  model,
+                  briefPromptVersion,
+                  articleTitles,
+                },
+              }),
+            );
+          } finally {
+            stage = "repairing_brief_content";
+          }
+        },
+      }));
     briefContentForRetry = brief;
 
     if (!cachedBriefContent && !previousReadyBrief) {
@@ -1332,126 +1411,88 @@ const generateTrendingBriefRecord = async ({
       );
     }
 
-    const existingContentMatchesCurrent = Boolean(
-      existing?.model === model &&
-      existing?.briefPromptVersion === briefPromptVersion,
-    );
-    const existingAudioMatchesCurrentTrending =
-      isExactCurrentTrendingAudioMetadata(
-        {
-          provider: existing?.provider,
-          model: existing?.ttsModel,
-          voiceId: existing?.voiceId,
-          promptVersion: existing?.promptVersion,
-          ttsNormVersion: existing?.ttsNormVersion,
-          ttsCacheKey: existing?.ttsCacheKey,
-        },
-        getTrendingAudioCacheKey(),
-      );
-    const canReuseStoredAssets = Boolean(
-      !previousReadyBrief &&
-      existing?.storageId &&
-      existing?.artworkStorageId &&
-      existing?.durationSeconds != null &&
-      existing?.byteLength != null &&
-      existingContentMatchesCurrent &&
-      existingAudioMatchesCurrentTrending,
-    );
-
-    const assetState = canReuseStoredAssets
-      ? {
-          storageId: existing?.storageId as Id<"_storage">,
-          artworkStorageId: existing?.artworkStorageId as Id<"_storage">,
-          durationSeconds: existing?.durationSeconds as number,
-          byteLength: existing?.byteLength as number,
-          metadata: {
-            ...getTrendingTtsMetadata(),
-            ttsCacheKey: getTrendingAudioCacheKey(),
-          },
+    const assetState =
+      storedAssets ??
+      (await (async () => {
+        stage = "rendering_artwork";
+        const artwork = await renderTrendingPodcastArtworkPng({
+          trendingDate: trendingDateIso,
+          headline: brief.headline,
+          artworkItems,
+          articleTitles,
+          imageUrls,
+        });
+        if (!artwork.data.byteLength) {
+          throw new Error("Trending publication requires episode artwork.");
         }
-      : await (async () => {
-          stage = "rendering_artwork";
-          const artwork = await renderTrendingPodcastArtworkPng({
-            trendingDate: trendingDateIso,
-            headline: brief.headline,
-            artworkItems,
-            articleTitles,
-            imageUrls,
-          });
-          stage = "generating_tts_audio";
-          const audioScript = getTrendingAudioScript(brief.spokenSummary);
-          generatedLedgerAssetKey = createAudioCacheLedgerAssetKey();
-          const trendingTtsProfile = getTrendingTtsProfile();
-          const generatedAudio = await generateTtsAudioWithMetadata(
-            {
-              text: audioScript,
-              provider: trendingTtsProfile.provider,
-              voiceId: trendingTtsProfile.voiceId,
-              fallbackPolicy: "forbid",
-              expectedTtsCacheKey: trendingTtsProfile.ttsCacheKey,
-            },
-            {
-              apiBaseUrl: baseUrl,
-              signRequest: signTtsRequest,
-              headers: await getTrustedTtsGenerationHeaders(
-                baseUrl,
-                "trending_podcast",
-                { bypassOpenAiQuota: true },
-              ),
-            },
-          );
-          if (!isExactCurrentTrendingAudioMetadata(generatedAudio.metadata)) {
-            throw new Error(
-              "Trending narration returned a non-Mini TTS profile.",
-            );
-          }
-          generatedAudioProvider = generatedAudio.metadata.provider;
-          generatedLedgerGeneratedAt = Date.now();
-          generatedAudioReady = true;
-          const metadata = {
-            ...generatedAudio.metadata,
-            ttsCacheKey: getTrendingAudioCacheKey(),
-          };
-          const artworkBlob = new Blob([Buffer.from(artwork.data)], {
-            type: artwork.mimeType,
-          });
-          stage = "tagging_audio";
-          const taggedAudioBlob = await addMp3MetadataToBlob(
-            generatedAudio.blob,
-            {
-              title:
-                brief.headline ||
-                `Wikipedia Trending Brief: ${trendingDateIso}`,
-              artist: "Curio Garden",
-              album: TRENDING_PODCAST_TITLE,
-              artwork,
-            },
-          );
-          stage = "requesting_upload_urls";
-          const [audioUploadUrl, artworkUploadUrl] = await Promise.all([
-            fetchMutation(
-              anyApi.trending.generateUploadUrl,
-              await withTrendingWriteAttestation("generate-upload-url", {}),
+        stage = "generating_tts_audio";
+        const audioScript = getTrendingAudioScript(brief.spokenSummary);
+        generatedLedgerAssetKey = createAudioCacheLedgerAssetKey();
+        const trendingTtsProfile = getTrendingTtsProfile();
+        const generatedAudio = await generateTtsAudioWithMetadata(
+          {
+            text: audioScript,
+            provider: trendingTtsProfile.provider,
+            voiceId: trendingTtsProfile.voiceId,
+            expectedTtsCacheKey: trendingTtsProfile.ttsCacheKey,
+          },
+          {
+            apiBaseUrl: baseUrl,
+            signRequest: signTtsRequest,
+            headers: await getTrustedTtsGenerationHeaders(
+              baseUrl,
+              "trending_podcast",
             ),
-            fetchMutation(
-              anyApi.trending.generateUploadUrl,
-              await withTrendingWriteAttestation("generate-upload-url", {}),
-            ),
-          ]);
-          stage = "uploading_assets";
-          const [newStorageId, newArtworkStorageId] = await Promise.all([
-            uploadBlobToConvexStorage(audioUploadUrl, taggedAudioBlob),
-            uploadBlobToConvexStorage(artworkUploadUrl, artworkBlob),
-          ]);
+          },
+        );
+        assertExactCurrentTrendingAudioMetadata(generatedAudio.metadata);
+        generatedAudioProvider = generatedAudio.metadata.provider;
+        generatedLedgerGeneratedAt = Date.now();
+        const metadata = {
+          ...generatedAudio.metadata,
+          ttsCacheKey: getTrendingAudioCacheKey(),
+        };
+        const artworkBlob = new Blob([Buffer.from(artwork.data)], {
+          type: artwork.mimeType,
+        });
+        stage = "tagging_audio";
+        const taggedAudioBlob = await addMp3MetadataToBlob(
+          generatedAudio.blob,
+          {
+            title:
+              brief.headline || `Wikipedia Trending Brief: ${trendingDateIso}`,
+            artist: "Curio Garden",
+            album: TRENDING_PODCAST_TITLE,
+            artwork,
+          },
+          // Validated Edge frames contain no tags. Preserve every audio byte.
+          { stripExistingId3Tags: false },
+        );
+        stage = "requesting_upload_urls";
+        const [audioUploadUrl, artworkUploadUrl] = await Promise.all([
+          fetchMutation(
+            anyApi.trending.generateUploadUrl,
+            await withTrendingWriteAttestation("generate-upload-url", {}),
+          ),
+          fetchMutation(
+            anyApi.trending.generateUploadUrl,
+            await withTrendingWriteAttestation("generate-upload-url", {}),
+          ),
+        ]);
+        stage = "uploading_assets";
+        const [newStorageId, newArtworkStorageId] = await Promise.all([
+          uploadBlobToConvexStorage(audioUploadUrl, taggedAudioBlob),
+          uploadBlobToConvexStorage(artworkUploadUrl, artworkBlob),
+        ]);
 
-          return {
-            storageId: newStorageId,
-            artworkStorageId: newArtworkStorageId,
-            durationSeconds: estimateDurationSeconds(audioScript),
-            byteLength: taggedAudioBlob.size,
-            metadata,
-          };
-        })();
+        return {
+          storageId: newStorageId,
+          artworkStorageId: newArtworkStorageId,
+          durationSeconds: estimateDurationSeconds(audioScript),
+          byteLength: taggedAudioBlob.size,
+          metadata,
+        };
+      })());
 
     stage = "saving_brief";
     await fetchMutation(
@@ -1493,7 +1534,7 @@ const generateTrendingBriefRecord = async ({
     committedReady = true;
 
     return await finishPublication(
-      canReuseStoredAssets,
+      Boolean(storedAssets),
       Boolean(previousReadyBrief),
     );
   } catch (error) {
@@ -1505,11 +1546,11 @@ const generateTrendingBriefRecord = async ({
       error,
     );
 
-    if (generatedAudioReady && generatedLedgerAssetKey && !committedReady) {
+    if (generatedAudioProvider && generatedLedgerAssetKey && !committedReady) {
       await recordAudioCacheWriteFailureBestEffort({
         ledgerAssetKey: generatedLedgerAssetKey,
         source: "trending_podcast",
-        provider: generatedAudioProvider ?? "openai",
+        provider: generatedAudioProvider,
       });
     }
 

@@ -133,7 +133,11 @@ it.each(TTS_AI_COST_SOURCES)(
       throw new Error("Unexpected destination");
     });
     const result = await generateTtsAudioWithMetadata(
-      { provider: "edge", text },
+      {
+        provider: "edge",
+        text,
+        ...(source === "trending_podcast" ? { voiceId: "en-US-AriaNeural" } : {}),
+      },
       {
         apiBaseUrl: baseUrl,
         signRequest: signTtsRequest,

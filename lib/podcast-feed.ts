@@ -44,14 +44,14 @@ export const getWikipediaEpisodeDescription = ({
   return `${summary}\n\nSource: Wikipedia${revisionLabel} (${sourceUrl}). Article text is available under CC BY-SA 4.0. Synthetic audio and presentation are provided by Curio Garden, an independent project not endorsed by or affiliated with the Wikimedia Foundation.`;
 };
 
+export const TRENDING_AI_AUDIO_DISCLOSURE =
+  "Curio Garden used OpenAI to write this briefing from Wikimedia pageviews and linked reporting. The voice is synthetic, and the briefing may contain errors.";
+
 export const TRENDING_AI_DISCLOSURE =
-  "AI disclosure: Curio Garden generated this briefing with OpenAI from Wikimedia pageview data and linked reporting. It was not written by Wikipedia and may contain errors.";
+  `${TRENDING_AI_AUDIO_DISCLOSURE} This briefing was not written by Wikipedia.`;
 
 export const TRENDING_PODCAST_AI_DISCLOSURE =
-  "AI disclosure: This podcast contains daily briefings generated with OpenAI from Wikimedia pageview data and linked reporting. Episodes were not written by Wikipedia and may contain errors.";
-
-export const TRENDING_AI_AUDIO_DISCLOSURE =
-  "AI disclosure. Curio Garden generated this briefing with OpenAI from Wikimedia pageview data and linked reporting, and it may contain errors.";
+  "Curio Garden uses OpenAI to write daily briefings from Wikimedia pageviews and linked reporting. A synthetic voice reads each briefing. Episodes were not written by Wikipedia and may contain errors.";
 
 export const getTrendingEpisodeDescription = (summary: string): string =>
   `${summary}\n\n${TRENDING_AI_DISCLOSURE} Curio Garden is not endorsed by or affiliated with the Wikimedia Foundation.`;
@@ -152,7 +152,7 @@ export const TRENDING_PODCAST_SUBTITLE =
   "An AI-generated daily audio briefing on what is trending across Wikipedia and why.";
 
 export const TRENDING_PODCAST_DESCRIPTION =
-  "An AI-generated daily audio briefing on what is trending across Wikipedia and why, presented by Curio Garden. Topic lists come from Wikimedia's public pageview data, and linked reporting is summarized to explain likely trend drivers. Curio Garden is not endorsed by or affiliated with the Wikimedia Foundation.";
+  `Hear what is trending on Wikipedia and why. ${TRENDING_PODCAST_AI_DISCLOSURE} Curio Garden is not endorsed by or affiliated with the Wikimedia Foundation.`;
 
 export const PERSONAL_PODCAST_TITLE =
   "Curio Garden Personal Playlist";

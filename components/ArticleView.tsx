@@ -241,6 +241,7 @@ const ArticleViewContent = ({ slug }: { slug: string }) => {
               sectionDurations={audioState.sectionDurations}
               playback={audioState.playback}
               onPlayAll={audioActions.playAll}
+              onRetry={audioActions.retry}
               onWarmPlayAll={audioActions.warmPlayAll}
               onStopPlayAll={audioActions.stopPlayAll}
               onTogglePlayAll={audioActions.togglePlayAll}
@@ -288,15 +289,21 @@ const ArticleViewContent = ({ slug }: { slug: string }) => {
             </div>
           )}
 
-        {audioState?.error && audioActions && (
-          <div className="mt-4">
-            <AudioErrorNotice
-              error={audioState.error}
-              retryLabel={audioState.retryLabel}
-              onRetry={audioActions.retry}
-            />
-          </div>
-        )}
+        {/* The persistent player owns Play all failures, even on this page. */}
+        {audioState?.error &&
+          audioActions &&
+          !(
+            audioState.playback.status === "error" &&
+            audioState.playback.mode === "play_all"
+          ) && (
+            <div className="mt-4">
+              <AudioErrorNotice
+                error={audioState.error}
+                retryLabel={audioState.retryLabel}
+                onRetry={audioActions.retry}
+              />
+            </div>
+          )}
 
         <div
           role="group"
