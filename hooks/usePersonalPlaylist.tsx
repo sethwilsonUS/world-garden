@@ -11,6 +11,7 @@ import {
   type ReactNode,
 } from "react";
 import { useAction, useConvexAuth, useMutation, useQuery } from "convex/react";
+import { ConvexError } from "convex/values";
 import { api } from "@/convex/_generated/api";
 import { type Id } from "@/convex/_generated/dataModel";
 import { getTtsMetadata, getTtsProfile } from "@/lib/tts-profile";
@@ -60,6 +61,11 @@ type PersonalPlaylistContextValue = {
   isInPlaylist: (slug: string) => boolean;
 };
 
+const queueErrorMessage = (error: unknown, fallback: string) =>
+  error instanceof ConvexError && typeof error.data === "string"
+    ? error.data
+    : fallback;
+
 const PersonalPlaylistContext =
   createContext<PersonalPlaylistContextValue | null>(null);
 
@@ -78,7 +84,7 @@ export const PersonalPlaylistProvider = ({
 }: {
   children: ReactNode;
 }) => {
-  const { isLoaded: isClerkLoaded, isSignedIn } = useAuth();
+  const { isLoaded: isClerkLoaded, isSignedIn, userId } = useAuth();
   const { isLoading: isConvexAuthLoading, isAuthenticated } = useConvexAuth();
   const canUseAccountApi = Boolean(isSignedIn && isAuthenticated);
 
@@ -86,6 +92,13 @@ export const PersonalPlaylistProvider = ({
   const [isFeedUpdating, setIsFeedUpdating] = useState(false);
   const [politeMessage, setPoliteMessage] = useState("");
   const [alertMessage, setAlertMessage] = useState("");
+  const [queueAlert, setQueueAlert] = useState<{
+    message: string;
+    trigger: Element | null;
+    userId: typeof userId;
+  } | null>(null);
+  const visibleAlert =
+    queueAlert?.userId === userId && canUseAccountApi ? queueAlert : null;
   const personalPlaylistTtsMetadata = useMemo(
     () => getTtsMetadata(getTtsProfile("openai")),
     [],
@@ -131,13 +144,16 @@ export const PersonalPlaylistProvider = ({
   const addBySlug = useCallback(
     async ({ slug, title }: { slug: string; title: string }) => {
       if (!canUseAccountApi) {
-        throw new Error(
+        setAlertMessage(
           isSignedIn
-            ? "Playlist sync is still connecting to your account. Refresh in a moment and make sure Clerk is connected to Convex."
+            ? "Playlist sync is still connecting to your account. Try again in a moment."
             : "Playlist is only available for signed-in users.",
         );
+        return;
       }
 
+      const trigger = document.activeElement;
+      setQueueAlert(null);
       setAddingSlugs((current) => new Set(current).add(slug));
 
       try {
@@ -152,12 +168,14 @@ export const PersonalPlaylistProvider = ({
             : `${title} is already in your playlist.`,
         );
       } catch (error) {
-        setAlertMessage(
-          error instanceof Error
-            ? error.message
-            : `Could not add ${title} to your playlist.`,
-        );
-        throw error;
+        setQueueAlert({
+          message: queueErrorMessage(
+            error,
+            `Could not add ${title} to your playlist.`,
+          ),
+          trigger,
+          userId,
+        });
       } finally {
         setAddingSlugs((current) => {
           const next = new Set(current);
@@ -170,6 +188,7 @@ export const PersonalPlaylistProvider = ({
       addEpisodeBySlug,
       canUseAccountApi,
       isSignedIn,
+      userId,
       personalPlaylistTtsMetadata,
     ],
   );
@@ -212,6 +231,8 @@ export const PersonalPlaylistProvider = ({
 
   const retry = useCallback(
     async (episodeId: string, title: string) => {
+      const trigger = document.activeElement;
+      setQueueAlert(null);
       try {
         const result = await retryEpisode({
           episodeId: episodeId as Id<"personalPlaylistEpisodes">,
@@ -225,14 +246,17 @@ export const PersonalPlaylistProvider = ({
 
         setAlertMessage(`Could not retry ${title} right now.`);
       } catch (error) {
-        setAlertMessage(
-          error instanceof Error
-            ? error.message
-            : `Could not retry ${title} right now.`,
-        );
+        setQueueAlert({
+          message: queueErrorMessage(
+            error,
+            `Could not retry ${title} right now.`,
+          ),
+          trigger,
+          userId,
+        });
       }
     },
-    [personalPlaylistTtsMetadata, retryEpisode],
+    [personalPlaylistTtsMetadata, retryEpisode, userId],
   );
 
   const rotateFeed = useCallback(async () => {
@@ -335,12 +359,37 @@ export const PersonalPlaylistProvider = ({
         {politeMessage}
       </div>
       <div
-        className="sr-only"
-        aria-live="assertive"
-        aria-atomic="true"
-        role="alert"
+        className={
+          visibleAlert
+            ? "garden-bed fixed inset-x-4 top-4 z-[75] mx-auto flex max-w-md items-center gap-3 p-4 shadow-lg"
+            : undefined
+        }
       >
-        {alertMessage}
+        <div
+          className={visibleAlert ? "text-sm text-serious" : "sr-only"}
+          role="alert"
+          aria-atomic="true"
+        >
+          {visibleAlert?.message ?? alertMessage}
+        </div>
+        {visibleAlert && (
+          <button
+            type="button"
+            className="btn-secondary min-h-[44px] px-3 text-sm"
+            aria-label="Dismiss playlist message"
+            onClick={() => {
+              setQueueAlert(null);
+              if (
+                visibleAlert.trigger instanceof HTMLElement &&
+                visibleAlert.trigger.isConnected
+              ) {
+                visibleAlert.trigger.focus();
+              }
+            }}
+          >
+            Dismiss
+          </button>
+        )}
       </div>
     </PersonalPlaylistContext.Provider>
   );

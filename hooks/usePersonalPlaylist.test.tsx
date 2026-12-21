@@ -1,5 +1,6 @@
 // @vitest-environment jsdom
 
+import { ConvexError } from "convex/values";
 import { act, useEffect } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -13,6 +14,7 @@ const mocks = vi.hoisted(() => ({
   revokeFeed: vi.fn(),
   rotateFeed: vi.fn(),
   retryEpisode: vi.fn(),
+  addEpisode: vi.fn(),
 }));
 
 vi.mock("@clerk/nextjs", () => ({
@@ -35,7 +37,7 @@ vi.mock("@/convex/_generated/api", () => ({
 }));
 
 vi.mock("convex/react", () => ({
-  useAction: () => vi.fn(),
+  useAction: () => mocks.addEpisode,
   useConvexAuth: () => ({ isAuthenticated: true, isLoading: false }),
   useMutation: (reference: string) => {
     if (reference === "retry") return mocks.retryEpisode;
@@ -54,24 +56,26 @@ import {
 
 Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
 
+let addFromContext:
+  ReturnType<typeof usePersonalPlaylist>["addBySlug"] | undefined;
 let retryFromContext:
-  | ((episodeId: string, title: string) => Promise<void>)
-  | undefined;
+  ((episodeId: string, title: string) => Promise<void>) | undefined;
 let rotateFeedFromContext: (() => Promise<void>) | undefined;
 let revokeFeedFromContext: (() => Promise<void>) | undefined;
 let currentFeedStatus: string | undefined;
 let currentFeedUrl: string | null | undefined;
 
 const Probe = () => {
-  const { feedStatus, feedUrl, retry, revokeFeed, rotateFeed } =
+  const { addBySlug, feedStatus, feedUrl, retry, revokeFeed, rotateFeed } =
     usePersonalPlaylist();
   useEffect(() => {
+    addFromContext = addBySlug;
     retryFromContext = retry;
     rotateFeedFromContext = rotateFeed;
     revokeFeedFromContext = revokeFeed;
     currentFeedStatus = feedStatus;
     currentFeedUrl = feedUrl;
-  }, [feedStatus, feedUrl, retry, revokeFeed, rotateFeed]);
+  }, [addBySlug, feedStatus, feedUrl, retry, revokeFeed, rotateFeed]);
   return null;
 };
 
@@ -80,6 +84,7 @@ describe("PersonalPlaylistProvider", () => {
   let root: Root;
 
   beforeEach(async () => {
+    mocks.addEpisode.mockReset();
     mocks.retryEpisode.mockReset();
     mocks.rotateFeed.mockReset();
     mocks.revokeFeed.mockReset();
@@ -116,21 +121,33 @@ describe("PersonalPlaylistProvider", () => {
     container.remove();
   });
 
-  it("surfaces retry quota failures in the assertive live region", async () => {
-    const quotaMessage =
-      "Personal Playlist queue is full. Wait for an episode to finish before adding another.";
-    mocks.retryEpisode.mockRejectedValueOnce(new Error(quotaMessage));
+  it.each(["add", "retry"])(
+    "shows and announces a safe queue message on %s without a server trace",
+    async (intent) => {
+      const message =
+        "Your Personal Playlist queue is full. Up to 5 episodes can be queued or running. Try again when one finishes.";
+      const error = new ConvexError(message);
+      error.message = "[CONVEX] Request failed with a server trace";
+      if (intent === "add") mocks.addEpisode.mockRejectedValueOnce(error);
+      else mocks.retryEpisode.mockRejectedValueOnce(error);
 
-    await expect(
-      act(async () => {
-        await retryFromContext?.("episode-1", "Mars");
-      }),
-    ).resolves.toBeUndefined();
+      await act(async () => {
+        if (intent === "add")
+          await addFromContext?.({ slug: "mars", title: "Mars" });
+        else await retryFromContext?.("episode-1", "Mars");
+      });
 
-    expect(container.querySelector('[role="alert"]')?.textContent).toBe(
-      quotaMessage,
-    );
-  });
+      const alert = container.querySelector('[role="alert"]');
+      expect(alert?.textContent).toBe(message);
+      expect(alert?.classList.contains("sr-only")).toBe(false);
+      const dismiss = container.querySelector<HTMLButtonElement>(
+        'button[aria-label="Dismiss playlist message"]',
+      );
+      expect(dismiss).not.toBeNull();
+      act(() => dismiss?.click());
+      expect(alert?.textContent).toBe("");
+    },
+  );
 
   it("keeps successful retries in the polite live region", async () => {
     mocks.retryEpisode.mockResolvedValueOnce({ queued: true });

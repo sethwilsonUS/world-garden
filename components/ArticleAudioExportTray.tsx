@@ -366,7 +366,7 @@ export const ArticleAudioExportTray = ({
                       </button>
                     ) : job.status === "queued" ? (
                       <span className="inline-flex min-h-[44px] max-w-full flex-wrap items-center rounded-xl border border-border bg-surface-2 px-[16px] py-[8px] text-sm font-semibold leading-snug text-foreground-2">
-                        Queued
+                        {job.statusLabelOverride ?? "Queued"}
                       </span>
                     ) : (
                       <span className="inline-flex min-h-[44px] max-w-full flex-wrap items-center rounded-xl border border-accent-border bg-accent-bg px-[16px] py-[8px] text-sm font-semibold leading-snug text-accent">

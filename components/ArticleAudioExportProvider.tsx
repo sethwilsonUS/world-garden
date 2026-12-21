@@ -16,6 +16,7 @@ import { useConvexAuth, useMutation, useQuery } from "convex/react";
 import { api } from "@/convex/_generated/api";
 import { type Id } from "@/convex/_generated/dataModel";
 import { ConvexError } from "convex/values";
+import { AUDIO_QUEUE_CAPACITY } from "@/lib/audio-queue";
 import {
   ArticleAudioExportTray,
   type TrayJob,
@@ -171,7 +172,7 @@ export const ArticleAudioExportProvider = ({
   const queriedJobs = useQuery(
     api.articleExports.getRecentArticleAudioExports,
     clientId && expectedAccess
-      ? { clientId, limit: 4, expectedAccess }
+      ? { clientId, limit: AUDIO_QUEUE_CAPACITY, expectedAccess }
       : "skip",
   );
   const mergedJobs = useMemo<ArticleAudioExportJob[]>(() => {
@@ -187,8 +188,12 @@ export const ArticleAudioExportProvider = ({
         .filter((job) => job.matchesCurrentRequest && job.status !== "failed")
         .map((job) => job.articleId),
     );
+    const activeCount = jobs.filter(
+      (job) => job.status === "running" || job.status === "queued",
+    ).length;
     const optimisticJobs = startingJobs
       .filter((job) => !activeArticleIds.has(job.articleId))
+      .slice(0, Math.max(0, AUDIO_QUEUE_CAPACITY - activeCount))
       .map(
         (job) =>
           ({
@@ -207,7 +212,7 @@ export const ArticleAudioExportProvider = ({
 
     return [...optimisticJobs, ...jobs]
       .sort((a, b) => b.updatedAt - a.updatedAt)
-      .slice(0, 4);
+      .slice(0, AUDIO_QUEUE_CAPACITY);
   }, [expectedAccess, queriedJobs, startingJobs]);
   const trayJobs = useMemo<TrayJob[]>(() => {
     const exportJobs = mergedJobs.map(
@@ -215,6 +220,12 @@ export const ArticleAudioExportProvider = ({
         ({
           ...job,
           kind: "export",
+          ...(job._id.startsWith("pending-")
+            ? {
+                statusLabelOverride: "Requesting export",
+                progressLabelOverride: "Checking for an existing download.",
+              }
+            : {}),
           downloadHref:
             job.status === "ready"
               ? `/api/article/audio-export/${job._id}?download=1`
@@ -241,7 +252,7 @@ export const ArticleAudioExportProvider = ({
 
     return [...downloadJobs, ...exportJobs]
       .sort((a, b) => b.updatedAt - a.updatedAt)
-      .slice(0, 4);
+      .slice(0, AUDIO_QUEUE_CAPACITY);
   }, [directDownloads, mergedJobs]);
 
   const startExport = useMutation(api.articleExports.startArticleAudioExport);
@@ -267,6 +278,8 @@ export const ArticleAudioExportProvider = ({
         nextPolite = `Download started for ${job.title}.`;
         continue;
       }
+
+      if (job._id.startsWith("pending-")) continue;
 
       if (!previousStatus && job.status === "queued") {
         nextPolite = `Article audio queued for ${job.title}.`;
@@ -391,7 +404,7 @@ export const ArticleAudioExportProvider = ({
           },
           ...current.filter((job) => job.href !== href),
         ];
-        return next.slice(0, 4);
+        return next.slice(0, AUDIO_QUEUE_CAPACITY);
       });
     },
     [],

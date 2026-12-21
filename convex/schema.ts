@@ -293,6 +293,7 @@ export default defineSchema({
     sectionCount: v.optional(v.number()),
     narrationHash: v.optional(v.string()),
     requestedTtsMetadata: v.optional(ttsMetadata),
+    // Historical retry accounting. New attempts only reserve an active slot.
     generationRetryCount: v.optional(v.number()),
     completedSectionCount: v.optional(v.number()),
     storageId: v.optional(v.id("_storage")),
@@ -1202,7 +1203,20 @@ export default defineSchema({
       "ownerTokenIdentifier",
       "updatedAt",
     ])
-    .index("by_queueKey_status", ["queueKey", "status", "createdAt"]),
+    .index("by_queueKey_status", ["queueKey", "status", "createdAt"])
+    .index("by_owner_queue", [
+      "ownerTokenIdentifier",
+      "dismissedAt",
+      "status",
+      "createdAt",
+    ])
+    .index("by_guest_queue", [
+      "clientId",
+      "ownerTokenIdentifier",
+      "dismissedAt",
+      "status",
+      "createdAt",
+    ]),
 
   viewerArticleListenProgress: defineTable({
     viewerTokenIdentifier: v.string(),

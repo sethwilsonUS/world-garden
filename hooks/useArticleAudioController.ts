@@ -188,6 +188,10 @@ export const useArticleAudioController = ({
   );
 
   const [audioError, setAudioError] = useState<string | null>(null);
+  const [downloadError, setDownloadError] = useState<{
+    articleId: string;
+    message: string;
+  } | null>(null);
   const [audioPlayback, setAudioPlayback] = useState<AudioPlaybackState>(
     createIdleAudioPlayback,
   );
@@ -1284,14 +1288,17 @@ export const useArticleAudioController = ({
     );
     analytics.downloadAll(summaryOnly ? "summary" : "full");
 
+    setDownloadError(null);
     try {
       await queueExport({ articleId, title: article.title });
     } catch (error) {
-      setAudioError(
-        error instanceof Error
-          ? error.message
-          : "Could not queue article download",
-      );
+      setDownloadError({
+        articleId,
+        message:
+          error instanceof Error
+            ? error.message
+            : "Could not queue article download.",
+      });
     }
   }, [article, articleId, downloading, narrationTracks, queueExport]);
 
@@ -1374,6 +1381,13 @@ export const useArticleAudioController = ({
         ? { currentTime: audioElCurrentTime, duration: audioElDuration }
         : undefined,
       download: {
+        error:
+          downloadError &&
+          downloadError.articleId === articleId &&
+          !downloading &&
+          !readyDownloadHref
+            ? downloadError.message
+            : null,
         href: readyDownloadHref,
         downloading,
         progress: downloadProgress,

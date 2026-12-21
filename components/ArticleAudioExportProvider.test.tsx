@@ -311,6 +311,45 @@ describe("ArticleAudioExportProvider auth bridge", () => {
     expect(container.textContent).toContain("Guest history");
   });
 
+  it("keeps five accepted requests visible without announcing a pending sixth as queued", async () => {
+    mocks.recent.mockReturnValue(
+      Array.from({ length: 5 }, (_, i) => ({
+        _id: `job-${i}`,
+        articleId: `article-${i}`,
+        title: `Article ${i}`,
+        status: i ? "queued" : "running",
+        access: "guest",
+        matchesCurrentRequest: true,
+        sectionCount: 1,
+        completedSectionCount: 0,
+        createdAt: i,
+        updatedAt: i,
+      })),
+    );
+    await act(async () => root.render(<Harness />));
+    expect(context().jobs).toHaveLength(5);
+
+    const pending = Promise.withResolvers<never>();
+    mocks.startExport.mockReturnValueOnce(pending.promise);
+    let request!: ReturnType<ExportContext["queueExport"]>;
+    await act(async () => {
+      request = context().queueExport({
+        articleId: "article-5",
+        title: "Bree",
+      });
+    });
+    expect(
+      container.querySelector('[role="status"]')?.textContent,
+    ).not.toContain("queued for Bree");
+    const message =
+      "Your article export queue is full. Try again when one finishes.";
+    await act(async () => {
+      pending.reject(new ConvexError(message));
+      await expect(request).rejects.toThrow(message);
+    });
+    expect(context().jobs).toHaveLength(5);
+  });
+
   it("announces a declined retry and leaves resubmission to the reader", async () => {
     const failed = {
       _id: "failed-job",
