@@ -17,7 +17,6 @@ import { edgeMp3, edgeSpeechResponse } from "@/test-utils/edge-tts-audio";
 import { POST as listen } from "../article/audio/section/route";
 import { GET as warm } from "./audio-warm/cron/route";
 
-const auth = vi.hoisted(() => vi.fn());
 vi.mock("next/og", () => ({
   ImageResponse: class extends Response {
     constructor() {
@@ -31,7 +30,6 @@ vi.mock("next/og", () => ({
   },
 }));
 vi.mock("next/cache", () => ({ revalidatePath: vi.fn() }));
-vi.mock("@clerk/nextjs/server", () => ({ auth }));
 vi.mock("next/server", async (original) => ({
   ...(await original<typeof import("next/server")>()),
   after: (task: () => Promise<void>) => task(),
@@ -262,19 +260,16 @@ describe("scheduled daily audio", () => {
       reused: 1,
       failed: 0,
     });
-    vi.stubEnv("EDGE_TTS_VOICE_ID", "");
     const { sectionKey, sourceHash } = buildArticleNarrationTracks(article)[0];
-    for (const userId of [null, "reader-1"]) {
-      auth.mockResolvedValue({ userId, getToken: async () => "test-token" });
+    for (const cookie of [undefined, "__session=test-reader"]) {
       const response = await listen(
         new NextRequest(origin + "/api/article/audio/section", {
           method: "POST",
-          headers: userId ? { cookie: "__session=test-reader" } : undefined,
+          headers: cookie ? { cookie } : undefined,
           body: JSON.stringify({
             slug: article.title,
             sectionKey,
             sourceHash,
-            provider: "edge",
           }),
         }),
       );

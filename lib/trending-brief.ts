@@ -6,7 +6,11 @@ import { zodTextFormat } from "openai/helpers/zod";
 import { z } from "zod";
 import type { Id } from "@/convex/_generated/dataModel";
 import { addMp3MetadataToBlob, stripLeadingId3Tag } from "@/lib/audio-metadata";
-import { InvalidEdgeAudioError, isEdgeMp3 } from "@/lib/edge-tts-audio";
+import {
+  hasExpectedTransportLength,
+  InvalidEdgeAudioError,
+  isEdgeMp3,
+} from "@/lib/edge-tts-audio";
 import { refreshPublishedEpisodeArtwork } from "@/lib/podcast-episode-artwork";
 import {
   TRENDING_AI_AUDIO_DISCLOSURE,
@@ -1109,13 +1113,7 @@ const getReusableTrendingAssets = async (
     throw new Error(`Fetching stored Trending audio failed: ${response.status}`);
   }
   const bytes = new Uint8Array(await response.arrayBuffer());
-  const encoding = response.headers.get("Content-Encoding");
-  const length = response.headers.get("Content-Length");
-  if (
-    (!encoding || encoding === "identity") &&
-    length !== null &&
-    Number(length) !== bytes.length
-  ) {
+  if (!hasExpectedTransportLength(response.headers, bytes.length)) {
     throw new InvalidEdgeAudioError();
   }
   if (

@@ -818,6 +818,7 @@ describe("cached trending brief reuse", () => {
     "broken frame",
     "storage outage",
     "interrupted transfer",
+    "interrupted identity transfer",
   ])(
     "verifies unpublished Aria audio and only replaces proven damage (%s)",
     async (condition) => {
@@ -836,8 +837,10 @@ describe("cached trending brief reuse", () => {
         data: Uint8Array.of(1, 2, 3),
         mimeType: "image/png",
       });
-      const transient =
-        condition === "storage outage" || condition === "interrupted transfer";
+      const interruptedTransfer =
+        condition === "interrupted transfer" ||
+        condition === "interrupted identity transfer";
+      const transient = condition === "storage outage" || interruptedTransfer;
       const corrupt = condition === "truncated" || condition === "broken frame";
       let reads = 0;
       const speech: string[] = [];
@@ -849,13 +852,15 @@ describe("cached trending brief reuse", () => {
             if (condition === "storage outage" && reads === 1) {
               return new Response(null, { status: 503 });
             }
-            const interrupted =
-              condition === "interrupted transfer" && reads === 1;
+            const interrupted = interruptedTransfer && reads === 1;
             const file = condition === "truncated" ? bytes.slice(0, -1) : bytes;
             return new Response(interrupted ? file.slice(0, -1) : file, {
               headers: {
                 "Content-Type": "audio/mpeg",
                 "Content-Length": String(file.length),
+                ...(condition === "interrupted identity transfer"
+                  ? { "Content-Encoding": "Identity" }
+                  : {}),
               },
             });
           }
