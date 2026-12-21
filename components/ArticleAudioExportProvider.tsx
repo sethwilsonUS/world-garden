@@ -479,26 +479,27 @@ export const ArticleAudioExportProvider = ({
             return dismissExport(exportId);
           }}
           onRetry={async (articleId, title, retryExportId) => {
-            const result = await queueExport({
+            const { exportId, status } = await queueExport({
               articleId,
               title,
               retryExportId,
             });
-            // An already visible file won't trigger a new status announcement.
-            // A later message or account switch takes precedence.
+            // An unchanged visible job won't trigger a new status announcement.
+            // A newer subscription status, message or account switch wins.
             if (
-              result.status === "ready" &&
+              status !== "failed" &&
+              previousStatusesRef.current[exportId] === status &&
               trayJobs.some(
-                (job) => job._id === result.exportId && job.status === "ready",
+                (job) => job._id === exportId && job.status === status,
               )
             ) {
+              const polite = {
+                ready: `The existing download for ${title} is ready.`,
+                queued: `Article audio for ${title} is already queued.`,
+                running: `Article audio for ${title} is already in progress.`,
+              }[status];
               setAnnouncements((current) =>
-                current === announcements
-                  ? {
-                      ...current,
-                      polite: `The existing download for ${title} is ready.`,
-                    }
-                  : current,
+                current === announcements ? { ...current, polite } : current,
               );
             }
           }}

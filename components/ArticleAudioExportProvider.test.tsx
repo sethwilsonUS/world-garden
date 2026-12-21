@@ -432,6 +432,8 @@ describe("ArticleAudioExportProvider auth bridge", () => {
     { status: "ready", action: "move away" },
     { status: "ready", action: "sign in" },
     { status: "queued", action: "stay" },
+    { status: "queued", action: "wait until the job starts" },
+    { status: "running", action: "stay" },
   ])(
     "handles Retry reusing another $status export when the reader chooses to $action",
     async ({ status, action }) => {
@@ -455,11 +457,23 @@ describe("ArticleAudioExportProvider auth bridge", () => {
         createdAt: 2,
         updatedAt: 2,
       };
+      mocks.recent.mockReturnValue([existing]);
+      await act(async () => root.render(<Harness />));
       mocks.recent.mockReturnValue([existing, failed]);
       await act(async () => root.render(<Harness />));
       const alert = container.querySelector('[role="alert"]')!;
       const polite = container.querySelector('[role="status"]')!;
       expect(alert.textContent).toBe("Article audio export failed for Bree.");
+      expect(polite.textContent).toBe("");
+      const messages: string[] = [];
+      const observer = new MutationObserver(() => {
+        if (polite.textContent) messages.push(polite.textContent);
+      });
+      observer.observe(polite, {
+        childList: true,
+        characterData: true,
+        subtree: true,
+      });
       const retry = Array.from(container.querySelectorAll("button")).find(
         (button) => button.textContent === "Retry export",
       )!;
@@ -480,7 +494,18 @@ describe("ArticleAudioExportProvider auth bridge", () => {
       if (action === "sign in") {
         await signInAs("alice");
         await reply();
+        observer.disconnect();
+        expect(messages).toEqual([]);
         expect(container.textContent).not.toContain("Bree");
+        return;
+      }
+      if (action === "wait until the job starts") {
+        mocks.recent.mockReturnValue([{ ...existing, status: "running" }]);
+        await act(async () => root.render(<Harness />));
+        await reply();
+        observer.disconnect();
+        expect(messages).toEqual([]);
+        expect(container.textContent).toContain("Preparing article audio");
         return;
       }
       const target =
@@ -490,14 +515,17 @@ describe("ArticleAudioExportProvider auth bridge", () => {
       mocks.recent.mockReturnValue([existing]);
       await act(async () => root.render(<Harness />));
       if (action === "move away") await reply();
+      observer.disconnect();
       expect(retry.isConnected).toBe(false);
       expect(document.activeElement).toBe(target);
       expect(alert.textContent).toBe("");
-      expect(polite.textContent).toBe(
+      expect(messages).toEqual([
         status === "ready"
           ? "The existing download for Bree is ready."
-          : "Article audio queued for Bree.",
-      );
+          : status === "queued"
+            ? "Article audio for Bree is already queued."
+            : "Article audio for Bree is already in progress.",
+      ]);
     },
   );
 
