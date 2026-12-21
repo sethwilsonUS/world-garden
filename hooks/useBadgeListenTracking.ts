@@ -465,14 +465,12 @@ export const useBadgeListenTracking = ({
     },
     [audioRef, resolveSectionDuration],
   );
-  const flushPendingRangesRef = useRef(flushPendingRanges);
   const flushAllPendingRangesRef = useRef(flushAllPendingRanges);
   const samplePlaybackRef = useRef(samplePlayback);
   useBrowserLayoutEffect(() => {
-    flushPendingRangesRef.current = flushPendingRanges;
     flushAllPendingRangesRef.current = flushAllPendingRanges;
     samplePlaybackRef.current = samplePlayback;
-  }, [flushAllPendingRanges, flushPendingRanges, samplePlayback]);
+  }, [flushAllPendingRanges, samplePlayback]);
 
   useEffect(() => {
     isPlayingRef.current = isPlaying;
@@ -503,7 +501,7 @@ export const useBadgeListenTracking = ({
       const startedAt = Date.now();
       listeningSessionStartedAtRef.current ??= startedAt;
       progressStartedAtRef.current ??= startedAt;
-      lastSampleRef.current = {
+      lastSampleRef.current ??= {
         currentTime: audio.currentTime,
         observedAt: performance.now(),
       };
@@ -591,34 +589,36 @@ export const useBadgeListenTracking = ({
     }
   }, [audioRef, flushPendingRanges, isPlaying, samplePlayback]);
 
+  // Time updates can replace the callbacks several times a second. Read the
+  // latest versions without restarting either clock on every player render.
   useEffect(() => {
     if (!trackingSectionKey || !isPlaying || !enabledRef.current) return;
 
     const intervalId = window.setInterval(() => {
-      samplePlayback(false);
+      samplePlaybackRef.current(false);
     }, SAMPLE_INTERVAL_MS);
 
     return () => {
       window.clearInterval(intervalId);
     };
-  }, [enabled, isPlaying, samplePlayback, trackingSectionKey]);
+  }, [listenerId, isPlaying, trackingSectionKey]);
 
   useEffect(() => {
     if (!trackingSectionKey || !enabledRef.current) return;
 
     const intervalId = window.setInterval(() => {
       if (isPlayingRef.current) {
-        samplePlayback(false);
+        samplePlaybackRef.current(false);
       }
       if (pendingBatchRef.current || queuedBatchesRef.current.length > 0) {
-        void flushAllPendingRanges();
+        void flushAllPendingRangesRef.current();
       }
     }, FLUSH_INTERVAL_MS);
 
     return () => {
       window.clearInterval(intervalId);
     };
-  }, [enabled, flushAllPendingRanges, samplePlayback, trackingSectionKey]);
+  }, [listenerId, trackingSectionKey]);
 
   useEffect(() => {
     const handlePageExit = () => {

@@ -178,9 +178,14 @@ const captureController = (value: ObservedController) => {
 const Harness = ({
   onChange,
   articleValue = article,
+  listenerId = Boolean(articleValue._id) ||
+  (mocks.auth.isSignedIn === true && mocks.convexAuth.isAuthenticated)
+    ? "reader-A"
+    : null,
 }: {
   onChange: (value: ObservedController) => void;
   articleValue?: TestArticle;
+  listenerId?: string | null;
 }) => {
   const {
     state,
@@ -189,11 +194,7 @@ const Harness = ({
   } = useArticleAudioController({
     slug: "An_Unexpected_Journey",
     article: articleValue,
-    listenerId:
-      Boolean(articleValue._id) ||
-      (mocks.auth.isSignedIn === true && mocks.convexAuth.isAuthenticated)
-        ? "reader-A"
-        : null,
+    listenerId,
     updateProgress: mocks.updateProgress,
     claimPlayback: mocks.claimPlayback,
   });
@@ -872,6 +873,84 @@ describe("useArticleAudioController", () => {
       });
     }
     expect(controller().state.finishedPlaying).toBe(true);
+  });
+
+  it("reports every five seconds during timeupdates and keeps one Play All element through reauthentication", async () => {
+    const longArticle = { ...article, _id: "article-42" };
+    const switchReader = async (listenerId: string | null) => {
+      await act(async () => {
+        root.render(
+          <Harness
+            onChange={captureController}
+            articleValue={longArticle}
+            listenerId={listenerId}
+          />,
+        );
+      });
+    };
+    const delayed = deferred<unknown>();
+    mocks.mutation
+      .mockReturnValueOnce(delayed.promise)
+      .mockResolvedValueOnce(undefined)
+      .mockRejectedValueOnce(new Error("Unauthorized"));
+    mocks.generateTts.mockImplementation(async ({ sectionKey }) =>
+      audioResult("blob:" + sectionKey),
+    );
+    await switchReader(null);
+    await act(async () => controller().actions.playAll());
+    const audio = container.querySelector("audio")!;
+    Object.defineProperty(audio, "duration", { value: 667 });
+    await act(async () => {
+      audio.dispatchEvent(new Event("loadedmetadata"));
+    });
+    const playUntil = async (time: number) => {
+      while (audio.currentTime < time) {
+        await act(async () => {
+          audio.currentTime += 0.25;
+          vi.advanceTimersByTime(250);
+          audio.dispatchEvent(new Event("timeupdate"));
+        });
+      }
+    };
+
+    await playUntil(2);
+    await switchReader("reader-A");
+    await playUntil(7);
+    expect(mocks.mutation).toHaveBeenCalledTimes(1);
+    await playUntil(12);
+    await switchReader(null);
+    await playUntil(14);
+    await switchReader("reader-B");
+    await playUntil(19);
+    await switchReader(null);
+    await playUntil(20);
+    await switchReader("reader-B");
+    await playUntil(25);
+    await switchReader("reader-A");
+    await act(async () => delayed.resolve({ awardedBadgeKeys: ["history"] }));
+    await playUntil(30);
+
+    expect(container.querySelector("audio")).toBe(audio);
+    expect(playSpy).toHaveBeenCalledOnce();
+    expect(controller().state.playback).toMatchObject({
+      status: "playing",
+      mode: "play_all",
+      sectionKey: "summary",
+    });
+    expect(
+      mocks.mutation.mock.calls.map(([batch]) => [
+        batch.expectedUserId,
+        batch.heardRanges,
+      ]),
+    ).toEqual([
+      ["reader-A", [{ startSecond: 2, endSecond: 7 }]],
+      ["reader-A", [{ startSecond: 7, endSecond: 12 }]],
+      ["reader-B", [{ startSecond: 14, endSecond: 19 }]],
+      ["reader-B", [{ startSecond: 20, endSecond: 25 }]],
+      ["reader-A", [{ startSecond: 25, endSecond: 30 }]],
+    ]);
+    expect(mocks.query).not.toHaveBeenCalled();
+    expect(mocks.showBadgeProgressToasts).not.toHaveBeenCalled();
   });
 
   it("ends Play All without completion or listening credit when the listener skips a failed final section", async () => {

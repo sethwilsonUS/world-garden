@@ -631,6 +631,45 @@ describe("useBadgeListenTracking", () => {
     ]);
   });
 
+  it("uses current callbacks without resetting samples or reports on quarter-second renders", async () => {
+    const audio = createAudioStub();
+    audio.playbackRate = 2;
+    const report = vi.fn().mockResolvedValue({ awardedBadgeKeys: ["history"] });
+    const resolve = vi.fn().mockResolvedValue([{ key: "history" }]);
+    const award = vi.fn();
+    const render = async (tick: number) => {
+      await act(async () => {
+        root.render(
+          <Harness
+            audio={audio}
+            durationSeconds={20}
+            trackingSectionKey="summary"
+            isPlaying
+            reportProgress={(batch) => report(tick, batch)}
+            resolveAwardedBadges={(keys) => resolve(tick, keys)}
+            onBadgesAwarded={(badges) => award(tick, badges)}
+          />,
+        );
+      });
+    };
+    await render(0);
+    for (let tick = 1; tick <= 40; tick++) {
+      audio.currentTime = tick / 2;
+      await act(async () => {
+        vi.advanceTimersByTime(250);
+      });
+      await render(tick);
+    }
+    expect(
+      report.mock.calls.map(([tick, batch]) => [tick, batch.heardRanges]),
+    ).toEqual([
+      [19, [{ startSecond: 0, endSecond: 10 }]],
+      [39, [{ startSecond: 10, endSecond: 20 }]],
+    ]);
+    expect(resolve.mock.calls.map(([tick]) => tick)).toEqual([19, 39]);
+    expect(award.mock.calls.map(([tick]) => tick)).toEqual([19, 39]);
+  });
+
   it("keeps one listening session across periodic five-second flushes", async () => {
     const audio = createAudioStub();
     const reportProgress = vi.fn().mockResolvedValue(undefined);
