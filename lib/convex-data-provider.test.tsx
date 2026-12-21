@@ -5,6 +5,7 @@ import { createRoot, type Root } from "react-dom/client";
 import { getFunctionName, type FunctionReference } from "convex/server";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { api } from "@/convex/_generated/api";
+import { useArticleVisit, useHistory } from "@/hooks/useHistory";
 import { useArticleGalleryImages } from "@/hooks/useArticleGalleryImages";
 import { useArticleSectionCounts } from "@/hooks/useArticleSectionMetadata";
 import { useData, type WikipediaRevisionIdentity } from "./data-context";
@@ -21,11 +22,22 @@ const { actionSpies, resetActionSpies } = vi.hoisted(() => {
   };
 });
 
+const auth = vi.hoisted(() => ({
+  clerk: null as string | null,
+  convex: null as string | null,
+}));
+
 vi.mock("@clerk/nextjs", () => ({
-  useAuth: () => ({ isSignedIn: false }),
+  useAuth: () => ({
+    isLoaded: true,
+    isSignedIn: !!auth.clerk,
+    userId: auth.clerk,
+  }),
 }));
 
 vi.mock("convex/react", () => ({
+  useConvexAuth: () => ({ isLoading: false, isAuthenticated: !!auth.convex }),
+  useQuery: () => (auth.convex ? { subject: auth.convex } : null),
   ConvexReactClient: class MockConvexReactClient {
     url: string;
     constructor(url: string) {
@@ -115,6 +127,8 @@ describe("ConvexDataProvider coalesced metadata", () => {
   beforeEach(() => {
     vi.stubEnv("NEXT_PUBLIC_CONVEX_URL", "https://example.convex.cloud");
     resetActionSpies();
+    auth.clerk = auth.convex = null;
+    localStorage.clear();
     container = document.createElement("div");
     document.body.appendChild(container);
     root = createRoot(container);
@@ -129,6 +143,87 @@ describe("ConvexDataProvider coalesced metadata", () => {
     vi.restoreAllMocks();
   });
 
+  it("isolates visits and resume points while accounts change without claiming old shared history", async () => {
+    const unowned = JSON.stringify([{ slug: "shared", title: "Old history" }]);
+    localStorage.setItem("curio-garden-history", unowned);
+    let history!: ReturnType<typeof useHistory>;
+    const Probe = () => {
+      history = useHistory();
+      return null;
+    };
+    const become = async (clerk: string | null, convex = clerk) => {
+      auth.clerk = clerk;
+      auth.convex = convex;
+      await act(async () => {
+        root.render(
+          <ConvexDataProvider>
+            <Probe />
+          </ConvexDataProvider>,
+        );
+      });
+    };
+
+    await become(null);
+    expect(history.entries).toEqual([]);
+    await act(async () => history.recordVisit("guest", "For guests"));
+    await become("A");
+    expect(history.entries).toEqual([]);
+    await act(async () => {
+      history.recordVisit("article", "A's visit");
+      history.updateProgress("article", "section-2", 2);
+    });
+    await become("B", "A");
+    expect(history.entries).toEqual([]);
+    await act(async () => history.recordVisit("pending", "During a switch"));
+    await become("B");
+    expect(history.entries).toEqual([]);
+    await act(async () => history.recordVisit("article", "B's visit"));
+    expect(history.getProgress("article")?.lastSectionKey).toBeUndefined();
+    await become(null);
+    expect(history.entries.map(({ slug }) => slug)).toEqual(["guest"]);
+    await act(async () => history.clearHistory());
+    await become("A");
+    expect(history.getProgress("article")).toMatchObject({
+      title: "A's visit",
+      lastSectionKey: "section-2",
+    });
+    expect(localStorage.getItem("curio-garden-history")).toBe(unowned);
+  });
+
+  it("hides the old resume prompt and does not transfer an in-flight visit across readers", async () => {
+    let history!: ReturnType<typeof useHistory>;
+    const Probe = ({ title }: { title?: string }) => {
+      history = useHistory();
+      const previousVisit = useArticleVisit("article", title);
+      return <p>{previousVisit?.lastSectionKey}</p>;
+    };
+    const visit = async (reader: string, title?: string, key = "first") => {
+      auth.clerk = auth.convex = reader;
+      await act(async () => {
+        root.render(
+          <ConvexDataProvider>
+            <Probe key={key} title={title} />
+          </ConvexDataProvider>,
+        );
+      });
+    };
+
+    await visit("A");
+    await act(async () => {
+      history.recordVisit("article", "A's visit");
+      history.updateProgress("article", "section-2", 2);
+    });
+    await visit("A", "Loaded article");
+    expect(container.textContent).toBe("section-2");
+    await visit("B", "Loaded article");
+    expect(container.textContent).toBe("");
+    expect(history.entries).toEqual([]);
+    await visit("A", undefined, "next");
+    await visit("B", "Delayed response", "next");
+    expect(container.textContent).toBe("");
+    expect(history.entries).toEqual([]);
+  });
+
   it("fires one coalesced getArticleMetadata Convex action when mounting counts and gallery hooks", async () => {
     let finishMetadata: ((data: WikipediaParsedPageData) => void) | undefined;
     const metadataSpy = vi.fn(
@@ -137,7 +232,10 @@ describe("ConvexDataProvider coalesced metadata", () => {
           finishMetadata = resolve;
         }),
     );
-    actionSpies.set(getFunctionName(api.articles.getArticleMetadata), metadataSpy);
+    actionSpies.set(
+      getFunctionName(api.articles.getArticleMetadata),
+      metadataSpy,
+    );
 
     let latestCounts: ReturnType<typeof useArticleSectionCounts> | undefined;
     let latestGallery: ReturnType<typeof useArticleGalleryImages> | undefined;
@@ -216,7 +314,10 @@ describe("ConvexDataProvider coalesced metadata", () => {
           description: "Mechanical computer",
         },
       ]);
-    actionSpies.set(getFunctionName(api.articles.getRelatedArticles), relatedSpy);
+    actionSpies.set(
+      getFunctionName(api.articles.getRelatedArticles),
+      relatedSpy,
+    );
 
     let dataApi: ReturnType<typeof useData> | undefined;
     const Probe = () => {

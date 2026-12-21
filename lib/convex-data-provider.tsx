@@ -2,11 +2,17 @@
 
 import { ReactNode, useMemo } from "react";
 import { useAuth } from "@clerk/nextjs";
-import { ConvexReactClient, useAction } from "convex/react";
+import {
+  ConvexReactClient,
+  useAction,
+  useConvexAuth,
+  useQuery,
+} from "convex/react";
 import { ConvexProviderWithClerk } from "convex/react-clerk";
 import { api } from "@/convex/_generated/api";
 import { ArticleAudioExportProvider } from "@/components/ArticleAudioExportProvider";
 import { BadgeProgressToastProvider } from "@/components/BadgeProgressToastProvider";
+import { ArticleReaderContext } from "@/hooks/useHistory";
 import { HybridBookmarkProvider } from "@/hooks/useBookmarks";
 import { PersonalPlaylistProvider } from "@/hooks/usePersonalPlaylist";
 import { normalizeMediaWikiNumericId } from "@/lib/wikipedia-utils";
@@ -66,6 +72,20 @@ const relatedCacheKey = (identity: WikipediaRevisionIdentity): string =>
   ]);
 
 const ConvexDataProviderInner = ({ children }: { children: ReactNode }) => {
+  const { isLoaded, isSignedIn, userId } = useAuth();
+  const { isLoading, isAuthenticated } = useConvexAuth();
+  const authReady = isLoaded && !isLoading && isSignedIn === isAuthenticated;
+  const viewer = useQuery(
+    api.auth.viewer,
+    authReady && isSignedIn ? {} : "skip",
+  );
+  const readerId = !authReady
+    ? undefined
+    : !isSignedIn && !userId
+      ? null
+      : userId && viewer?.subject === userId
+        ? userId
+        : undefined;
   const searchWithMetaAction = useAction(api.search.searchWithMeta);
   const suggestTitlesAction = useAction(api.search.suggestTitles);
   const fetchAndCacheBySlug = useAction(api.articles.fetchAndCacheBySlug);
@@ -158,8 +178,7 @@ const ConvexDataProviderInner = ({ children }: { children: ReactNode }) => {
           relatedArticlesCache.set(key, pending);
           if (relatedArticlesCache.size > MAX_CLIENT_RELATED_CACHE_ENTRIES) {
             const oldestKey = relatedArticlesCache.keys().next().value as
-              | string
-              | undefined;
+              string | undefined;
             if (oldestKey && oldestKey !== key) {
               relatedArticlesCache.delete(oldestKey);
             }
@@ -183,7 +202,11 @@ const ConvexDataProviderInner = ({ children }: { children: ReactNode }) => {
       <HybridBookmarkProvider>
         <PersonalPlaylistProvider>
           <ArticleAudioExportProvider>
-            <BadgeProgressToastProvider>{children}</BadgeProgressToastProvider>
+            <ArticleReaderContext.Provider value={readerId}>
+              <BadgeProgressToastProvider>
+                {children}
+              </BadgeProgressToastProvider>
+            </ArticleReaderContext.Provider>
           </ArticleAudioExportProvider>
         </PersonalPlaylistProvider>
       </HybridBookmarkProvider>
