@@ -2,6 +2,7 @@ import { mutation, query } from "./_generated/server";
 import { Id } from "./_generated/dataModel";
 import { v } from "convex/values";
 import { upsertTtsAudioVariant } from "./lib/ttsAudioVariants";
+import { assertPodcastAssets } from "./lib/podcastPublication";
 import { assertPublicAudioWriteAttestation } from "../lib/public-audio-write-attestation";
 import { hasPublicAudioMetadata } from "../lib/public-edge-audio-metadata";
 import {
@@ -236,10 +237,8 @@ export const saveTrendingBriefDraft = mutation({
       throw new Error("A ready Trending brief is required to cache a draft.");
     }
 
-    await ctx.db.patch(existing._id, {
-      draftBrief: args.draftBrief,
-      updatedAt: now,
-    });
+    // A ready episode's updatedAt is its RSS publication date.
+    await ctx.db.patch(existing._id, { draftBrief: args.draftBrief });
     return existing._id;
   },
 });
@@ -286,7 +285,7 @@ export const saveTrendingBriefResearchDraft = mutation({
 
     await ctx.db.patch(existing._id, {
       draftResearch: args.draftResearch,
-      updatedAt: now,
+      ...(existing.status === "ready" ? {} : { updatedAt: now }),
     });
     return existing._id;
   },
@@ -389,6 +388,12 @@ export const saveTrendingBrief = mutation({
       )
       .first();
 
+    // A repair's progress and errors belong to the job until publication.
+    if (existing?.status === "ready" && args.status !== "ready") {
+      return existing._id;
+    }
+    if (args.status === "ready") await assertPodcastAssets(ctx, args);
+
     const audioVariants = upsertTtsAudioVariant(
       existing?.audioVariants,
       {
@@ -436,7 +441,7 @@ export const saveTrendingBrief = mutation({
         ttsNormVersion: args.ttsNormVersion,
         audioVariants,
         lastError: args.lastError,
-        updatedAt: now,
+        updatedAt: existing.status === "ready" ? existing.updatedAt : now,
       });
       savedId = existing._id;
     } else {
@@ -522,7 +527,13 @@ export const finalizeTrendingBriefJob = mutation({
       )
       .first();
 
-    if (!existing || existing.leaseOwner !== args.owner) {
+    const now = Date.now();
+    if (
+      !existing ||
+      existing.status !== "running" ||
+      existing.leaseOwner !== args.owner ||
+      (existing.leaseExpiresAt ?? 0) <= now
+    ) {
       return { updated: false };
     }
 
@@ -531,7 +542,7 @@ export const finalizeTrendingBriefJob = mutation({
       lastError: args.lastError,
       leaseOwner: undefined,
       leaseExpiresAt: undefined,
-      updatedAt: Date.now(),
+      updatedAt: now,
     });
 
     return { updated: true };
