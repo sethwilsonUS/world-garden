@@ -558,19 +558,81 @@ describe("ArticleAudioExportProvider auth bridge", () => {
     expect(
       container
         .querySelector(
-          'a[aria-label="Download audio for Bree, narrated by Marin"]',
+          'a[aria-label="Download MP3 for Bree, narrated by Marin"]',
         )
         ?.getAttribute("href"),
     ).toBe("/api/article/audio-export/marin?download=1");
     expect(
       container
         .querySelector(
-          'a[aria-label="Download audio for Bree, narrated by Aria"]',
+          'a[aria-label="Download MP3 for Bree, narrated by Aria"]',
         )
         ?.getAttribute("href"),
     ).toBe("/api/article/audio-export/fallback?download=1");
     expect(container.textContent).toContain("Narrated by Aria");
     expect(container.textContent).toContain("Narrated by Marin");
+  });
+
+  it("keeps Dismiss focus on the next download, then the previous one, then the page", async () => {
+    const main = document.createElement("main");
+    main.id = "main-content";
+    main.tabIndex = -1;
+    container.prepend(main);
+    await act(async () => {
+      for (const title of ["Bree", "Dale", "Hobbiton"]) {
+        context().registerDirectDownload({ title, href: `/${title}.mp3` });
+      }
+    });
+    const [first, middle, last] = container.querySelectorAll<HTMLButtonElement>(
+      'button[aria-label^="Dismiss audio download"]',
+    );
+    middle.focus();
+    await act(async () => middle.click());
+    expect(document.activeElement).toBe(last);
+    await act(async () => last.click());
+    expect(document.activeElement).toBe(first);
+    await act(async () => first.click());
+    expect(document.activeElement).toBe(main);
+  });
+
+  it("leaves the reader's new focus alone when an export dismissal arrives late", async () => {
+    const outside = document.createElement("button");
+    container.prepend(outside);
+    mocks.recent.mockReturnValue([
+      {
+        _id: "export-1",
+        articleId: "article-1",
+        title: "Bree",
+        status: "ready",
+        access: "guest",
+        matchesCurrentRequest: true,
+        sectionCount: 1,
+        completedSectionCount: 1,
+        createdAt: 1,
+        updatedAt: 1,
+      },
+    ]);
+    await act(async () => root.render(<Harness />));
+    const dismiss = container.querySelector<HTMLButtonElement>(
+      'button[aria-label^="Dismiss audio download"]',
+    )!;
+    mocks.startExport.mockResolvedValueOnce({ dismissed: true });
+    dismiss.focus();
+    await act(async () => dismiss.click());
+    outside.focus();
+    mocks.recent.mockReturnValue([]);
+    await act(async () => root.render(<Harness />));
+    expect(dismiss.isConnected).toBe(false);
+    expect(document.activeElement).toBe(outside);
+  });
+
+  it("includes the visible Download again text and article in the direct download name", async () => {
+    await act(async () => {
+      context().registerDirectDownload({ title: "Bree", href: "/bree.mp3" });
+    });
+    const link = container.querySelector("a")!;
+    expect(link.textContent).toBe("Download again");
+    expect(link.getAttribute("aria-label")).toBe("Download again for Bree");
   });
 
   it("distinguishes unlabeled recordings by creation order without guessing the voice", async () => {
@@ -615,7 +677,7 @@ describe("ArticleAudioExportProvider auth bridge", () => {
     ]) {
       const label = `Bree, recording ${ordinal} of 3`;
       const link = container.querySelector(
-        `a[aria-label="Download audio for ${label}"]`,
+        `a[aria-label="Download MP3 for ${label}"]`,
       );
       expect(link?.getAttribute("href")).toBe(
         `/api/article/audio-export/${id}?download=1`,
