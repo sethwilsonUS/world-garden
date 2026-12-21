@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { edgeMp3 } from "@/test-utils/edge-tts-audio";
+import { edgeMp3, edgeSpeechResponse } from "@/test-utils/edge-tts-audio";
 import type { TodayWikipediaData } from "./today-snapshot";
 import { getTtsMetadata, getTtsProfile } from "./tts-profile";
 
@@ -12,7 +12,6 @@ const mocks = vi.hoisted(() => ({
   createAudioCacheReadAttestation: vi.fn(),
   createAudioCacheSaveAttestation: vi.fn(),
   createAudioCacheUploadAttestation: vi.fn(),
-  getTrustedTtsGenerationHeaders: vi.fn(),
   recordAudioCacheReadResultBestEffort: vi.fn(),
   recordAudioCacheWriteFailureBestEffort: vi.fn(),
   createAudioCacheLedgerAssetKey: vi.fn(),
@@ -29,11 +28,11 @@ vi.mock("@/convex/lib/storageUpload", () => ({
 vi.mock("@/lib/tts-client", () => ({
   generateTtsAudioWithMetadata: mocks.generateTtsAudioWithMetadata,
 }));
-vi.mock("@/lib/audio-server-headers", () => ({
+vi.mock("@/lib/audio-server-headers", async (original) => ({
+  ...(await original<typeof import("@/lib/audio-server-headers")>()),
   createAudioCacheReadAttestation: mocks.createAudioCacheReadAttestation,
   createAudioCacheSaveAttestation: mocks.createAudioCacheSaveAttestation,
   createAudioCacheUploadAttestation: mocks.createAudioCacheUploadAttestation,
-  getTrustedTtsGenerationHeaders: mocks.getTrustedTtsGenerationHeaders,
 }));
 vi.mock("@/lib/audio-cache-ledger", () => ({
   recordAudioCacheReadResultBestEffort:
@@ -114,7 +113,6 @@ describe("homepage summary audio production adapter", () => {
       nonce: "save",
       signature: "signature",
     });
-    mocks.getTrustedTtsGenerationHeaders.mockResolvedValue({});
     mocks.generateTtsAudioWithMetadata.mockResolvedValue({
       blob: new Blob([edgeMp3()], { type: "audio/mpeg" }),
       metadata: edgeMetadata,
@@ -165,6 +163,11 @@ describe("homepage summary audio production adapter", () => {
   });
 
   it("repairs only the matching short recording and stores the actual length with the ledger off", async () => {
+    const client =
+      await vi.importActual<typeof import("./tts-client")>("./tts-client");
+    mocks.generateTtsAudioWithMetadata.mockImplementationOnce(
+      client.generateTtsAudioWithMetadata,
+    );
     mocks.createAudioCacheLedgerAssetKey.mockReturnValue(undefined);
     mocks.fetchMutation
       .mockResolvedValueOnce({
@@ -177,13 +180,25 @@ describe("homepage summary audio production adapter", () => {
       .mockResolvedValueOnce("summary-record");
     vi.stubGlobal(
       "fetch",
-      vi.fn(async () => new Response(edgeMp3())),
+      vi.fn(async (input) =>
+        String(input) === "https://curiogarden.org/api/tts"
+          ? edgeSpeechResponse()
+          : new Response(edgeMp3()),
+      ),
     );
 
     const result = await warmHomepageArticleSummaries({
       baseUrl: "https://curiogarden.org",
       snapshot,
     });
+    const speech = vi
+      .mocked(fetch)
+      .mock.calls.find(
+        ([url]) => url === "https://curiogarden.org/api/tts",
+      )?.[1];
+    const headers = new Headers(speech?.headers);
+    expect(headers.get("X-Curio-TTS-Request")).toBeTruthy();
+    expect(headers.get("X-Curio-AI-Cost-Source")).toBe("featured_audio_warm");
 
     expect(result).toMatchObject({ generated: 1, reused: 0, failed: 0 });
     expect(mocks.fetchMutation.mock.calls.at(-1)?.[1]).toMatchObject({

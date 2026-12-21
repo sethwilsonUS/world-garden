@@ -1,7 +1,10 @@
 import { resolve } from "node:path";
 import { NextRequest } from "next/server";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { getTrustedTtsGenerationHeaders } from "@/lib/audio-server-headers";
+import {
+  getTrustedTtsGenerationHeaders,
+  getTrustedTtsGenerationOptions,
+} from "@/lib/audio-server-headers";
 import { TTS_AI_COST_SOURCES } from "@/lib/tts-source-attestation";
 import { generateTtsAudioWithMetadata } from "@/lib/tts-client";
 import { signTtsRequest } from "@/lib/tts-request-attestation";
@@ -245,18 +248,8 @@ it.each(TTS_AI_COST_SOURCES)(
       throw new Error("Unexpected destination");
     });
     const result = await generateTtsAudioWithMetadata(
-      {
-        provider: "edge",
-        text,
-        ...(source === "trending_podcast"
-          ? { voiceId: "en-US-AriaNeural" }
-          : {}),
-      },
-      {
-        apiBaseUrl: baseUrl,
-        signRequest: signTtsRequest,
-        headers: await getTrustedTtsGenerationHeaders(baseUrl, source),
-      },
+      { text },
+      getTrustedTtsGenerationOptions(baseUrl, source),
     );
     expect(result.blob.size).toBe(288);
     expect(recordAttempt).toHaveBeenCalledTimes(2);
@@ -292,11 +285,46 @@ it.each(TTS_AI_COST_SOURCES)(
     for (const [, init] of fetchMock.mock.calls) {
       const headers = new Headers(init?.headers);
       expect(headers.get("X-Curio-TTS-Request")).toBeTruthy();
+      expect(headers.get("X-Curio-AI-Cost-Source")).toBe(source);
       expect(headers.get("x-vercel-protection-bypass")).toBe("preview-pass");
       expect(init?.redirect).toBe("error");
     }
   },
 );
+
+it("signs the source and exact Aria identity afresh on late chunks of a long job", async () => {
+  vi.useFakeTimers({ toFake: ["Date"] });
+  vi.stubEnv("TTS_MAX_WORDS_PER_REQUEST", "1");
+  vi.stubEnv("NEXT_PUBLIC_TTS_CHUNK_CONCURRENCY", "1");
+  vi.spyOn(console, "info").mockImplementation(() => {});
+  fetchMock.mockImplementation(async (input, init) => {
+    const request = new NextRequest(String(input), {
+      method: "POST",
+      headers: init?.headers,
+      body: init?.body,
+    });
+    if (String(input) === baseUrl + "/api/tts/edge") return edge(request);
+    const response = await raw(request);
+    vi.setSystemTime(Date.now() + 301_000);
+    return response;
+  });
+  await generateTtsAudioWithMetadata(
+    { text: "One. Two." },
+    getTrustedTtsGenerationOptions(baseUrl, "featured_audio_warm"),
+  );
+  expect(recordAttempt.mock.calls.map(([attempt]) => attempt.source)).toEqual(
+    Array(4).fill("featured_audio_warm"),
+  );
+  for (const [, init] of fetchMock.mock.calls) {
+    expect(JSON.parse(String(init?.body))).toEqual({
+      text: expect.any(String),
+      voiceId: "en-US-AriaNeural",
+      provider: "edge",
+      expectedTtsCacheKey:
+        "tts:edge:edge-tts:en-US-AriaNeural:edge-default:ttsNorm:3",
+    });
+  }
+});
 
 it("keeps explicit local-mode listening on loopback without any speech credentials, even in a production build", async () => {
   vi.stubEnv("NODE_ENV", "production");

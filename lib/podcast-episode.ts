@@ -1,6 +1,5 @@
 import { isPublishedAudioIntact } from "@/lib/published-audio";
 import { readStoredEdgeSectionAudio } from "@/lib/edge-tts-audio";
-import { signTtsRequest } from "@/lib/tts-request-attestation";
 import { randomUUID } from "node:crypto";
 import { anyApi } from "convex/server";
 import { fetchAction, fetchMutation, fetchQuery } from "convex/nextjs";
@@ -27,7 +26,7 @@ import {
   createAudioCacheReadAttestation,
   createAudioCacheSaveAttestation,
   createAudioCacheUploadAttestation,
-  getTrustedTtsGenerationHeaders,
+  getTrustedTtsGenerationOptions,
 } from "@/lib/audio-server-headers";
 import {
   buildArticleNarrationHash,
@@ -516,19 +515,8 @@ export const syncFeaturedPodcastEpisode = async ({
           stage = `generating_section_audio:${section.sectionKey}`;
           try {
             const generatedAudio = await generateTtsAudioWithMetadata(
-              {
-                text: section.text,
-                provider: aria.provider,
-                voiceId: aria.voiceId,
-              },
-              {
-                apiBaseUrl: baseUrl,
-                signRequest: signTtsRequest,
-                headers: await getTrustedTtsGenerationHeaders(
-                  baseUrl,
-                  "featured_podcast",
-                ),
-              },
+              { text: section.text },
+              getTrustedTtsGenerationOptions(baseUrl, "featured_podcast"),
             );
             blob = generatedAudio.blob;
             metadata = generatedAudio.metadata;

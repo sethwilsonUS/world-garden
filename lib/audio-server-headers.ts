@@ -1,3 +1,5 @@
+import { isLocalSpeechMode } from "./runtime-mode";
+import { signTtsRequest } from "./tts-request-attestation";
 import {
   AUDIO_CACHE_READ_ATTESTATION_SCOPE,
   AUDIO_CACHE_READ_RESULT_ATTESTATION_SCOPE,
@@ -117,3 +119,22 @@ export const getTrustedTtsGenerationHeaders = async (
   }
   return headers;
 };
+
+/** Both the source and the exact serialized request need fresh proofs on
+ * every chunk. A recording can run longer than either proof is valid. */
+export const getTrustedTtsGenerationOptions = (
+  apiBaseUrl: string,
+  source: TtsAiCostSource,
+  signal?: AbortSignal,
+) => ({
+  apiBaseUrl,
+  signal,
+  async signRequest(url: string, body: string, headers: Headers) {
+    if (isLocalSpeechMode()) return;
+    const trusted = await getTrustedTtsGenerationHeaders(url, source);
+    for (const [name, value] of Object.entries(trusted)) {
+      headers.set(name, value);
+    }
+    await signTtsRequest(url, body, headers);
+  },
+});

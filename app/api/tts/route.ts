@@ -26,7 +26,10 @@ import {
   type AiCostProviderAttempt,
   type AiCostSource,
 } from "@/lib/ai-cost-ledger-contract";
-import { resolveTtsAiCostSource } from "@/lib/tts-source-attestation";
+import {
+  resolveTtsAiCostSource,
+  TTS_AI_COST_SOURCE_HEADER,
+} from "@/lib/tts-source-attestation";
 
 const countWords = (text: string): number =>
   text.split(/\s+/).filter(Boolean).length;
@@ -118,6 +121,8 @@ const getEdgeSpeechTarget = async (req: NextRequest, body: string) => {
     "Accept-Encoding": "identity",
     ...(isLocalSpeechMode() ? {} : getEdgeTtsGenerationHeaders(origin)),
   });
+  const source = req.headers.get(TTS_AI_COST_SOURCE_HEADER);
+  if (source) headers.set(TTS_AI_COST_SOURCE_HEADER, source);
   await signTtsRequest(url, body, headers);
   return { url, headers };
 };

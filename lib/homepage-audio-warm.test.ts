@@ -213,7 +213,7 @@ describe("homepage summary audio warmer", () => {
       sourceHash,
       edge,
     );
-    expect(dependencies.generateAudio).toHaveBeenCalledWith(text, edge);
+    expect(dependencies.generateAudio).toHaveBeenCalledWith(text);
   });
 
   it("uses the revision-bound summary track identity shared by article playback", async () => {

@@ -12,15 +12,17 @@ import { resolveCanonicalArticleNarrationTrack } from "@/lib/article-section-aud
 import { fetchArticleByTitle, slugToTitle } from "@/convex/lib/wikipedia";
 import {
   createAudioCacheReadAttestation,
-  getTrustedTtsGenerationHeaders,
+  getTrustedTtsGenerationOptions,
   createAudioCacheSaveAttestation,
   createAudioCacheUploadAttestation,
 } from "@/lib/audio-server-headers";
 import { getRequestAudioGenerationBaseUrl } from "@/lib/audio-generation-url";
 import { enforceRouteQuota } from "@/lib/route-rate-limit";
 import { isLocalSpeechMode } from "@/lib/runtime-mode";
-import { signTtsRequest } from "@/lib/tts-request-attestation";
-import { TtsTimeoutError } from "@/lib/tts-contract";
+import {
+  ArticleNarrationChangedError,
+  TtsTimeoutError,
+} from "@/lib/tts-contract";
 import { generateTtsAudioWithMetadata } from "@/lib/tts-client";
 import {
   createAudioCacheLedgerAssetKey,
@@ -378,18 +380,12 @@ export const POST = async (req: NextRequest) => {
 
     const apiBaseUrl = getRequestAudioGenerationBaseUrl(req.url);
     const generated = await generateTtsAudioWithMetadata(
-      { text: track.text, provider: "edge", voiceId: DEFAULT_EDGE_TTS_VOICE },
-      {
+      { text: track.text },
+      getTrustedTtsGenerationOptions(
         apiBaseUrl,
-        signRequest: signTtsRequest,
-        signal: req.signal,
-        headers: isLocalSpeechMode()
-          ? undefined
-          : await getTrustedTtsGenerationHeaders(
-              apiBaseUrl,
-              "interactive_article",
-            ),
-      },
+        "interactive_article",
+        req.signal,
+      ),
     );
     req.signal.throwIfAborted();
 
@@ -423,6 +419,12 @@ export const POST = async (req: NextRequest) => {
       (error instanceof DOMException && error.name === "AbortError")
     ) {
       return new NextResponse(null, { status: 499 });
+    }
+    if (error instanceof ArticleNarrationChangedError) {
+      return NextResponse.json(
+        { error: error.message },
+        { status: 409, headers: NO_STORE_HEADERS },
+      );
     }
     if (error instanceof TtsTimeoutError) {
       return NextResponse.json(

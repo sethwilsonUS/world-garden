@@ -1,4 +1,3 @@
-import { signTtsRequest } from "../../lib/tts-request-attestation";
 import { type Id } from "../_generated/dataModel";
 import { titleToSlug } from "./wikipedia";
 import { readStoredEdgeSectionAudio } from "../../lib/edge-tts-audio";
@@ -14,7 +13,7 @@ import {
 } from "../../lib/request-deadline";
 import {
   getEdgeTtsGenerationHeaders,
-  getTrustedTtsGenerationHeaders,
+  getTrustedTtsGenerationOptions,
 } from "../../lib/audio-server-headers";
 import type { TtsAiCostSource } from "../../lib/tts-source-attestation";
 import {
@@ -260,18 +259,8 @@ export const assembleArticleAudio = async <TStorageId = string>({
     )
       return;
     const generated = await generateTtsAudioWithMetadata(
-      {
-        text,
-        provider: metadata.provider,
-        voiceId: metadata.voiceId,
-        expectedTtsCacheKey: metadata.ttsCacheKey,
-      },
-      {
-        apiBaseUrl: baseUrl,
-        signRequest: signTtsRequest,
-        headers: await getTrustedTtsGenerationHeaders(baseUrl, aiCostSource),
-        signal,
-      },
+      { text },
+      getTrustedTtsGenerationOptions(baseUrl, aiCostSource, signal),
     );
     if (!doesTtsMetadataMatch(generated.metadata, metadata)) {
       throw new Error("The narrator changed during article assembly.");

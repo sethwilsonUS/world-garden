@@ -206,6 +206,7 @@ it("signs each canonical chunk for the configured destination without forwarding
     expect(proof).not.toContain("test-only");
     expect(proof).not.toContain("road goes");
     signatures.add(proof);
+    expect(headers.get("X-Curio-AI-Cost-Source")).toBe("interactive_article");
     expect(headers.has("cookie")).toBe(false);
     expect(headers.has("authorization")).toBe(false);
     expect(headers.get("x-vercel-protection-bypass")).toBe("preview-pass");

@@ -3,7 +3,6 @@ import {
   isEdgeMp3,
   readStoredEdgeSectionAudio,
 } from "@/lib/edge-tts-audio";
-import { signTtsRequest } from "@/lib/tts-request-attestation";
 import { anyApi } from "convex/server";
 import {
   fetchConvexActionWithTimeout,
@@ -33,7 +32,7 @@ import {
   createAudioCacheReadAttestation,
   createAudioCacheSaveAttestation,
   createAudioCacheUploadAttestation,
-  getTrustedTtsGenerationHeaders,
+  getTrustedTtsGenerationOptions,
 } from "@/lib/audio-server-headers";
 import { buildArticleNarrationTracks } from "@/lib/section-narration";
 import {
@@ -109,10 +108,7 @@ export type HomepageAudioWarmDependencies = {
   ) => Promise<CachedSummaryAudio>;
   fetchAudio: (url: string) => Promise<Response>;
   recordCacheReadResult: (input: AudioCacheReadResultInput) => Promise<void>;
-  generateAudio: (
-    text: string,
-    expected: TtsMetadata,
-  ) => Promise<TtsAudioResult>;
+  generateAudio: (text: string) => Promise<TtsAudioResult>;
   saveSummary: (args: SaveSummaryAudioArgs) => Promise<void>;
   now: () => number;
 };
@@ -240,20 +236,11 @@ const createProductionDependencies = (
     fetchAudio: (url) => fetch(url, { cache: "no-store", signal }),
     recordCacheReadResult: (input) =>
       recordAudioCacheReadResultBestEffort(input, signal),
-    async generateAudio(text, expected) {
-      const headers = await getTrustedTtsGenerationHeaders(
-        baseUrl,
-        "featured_audio_warm",
-      );
+    async generateAudio(text) {
       signal.throwIfAborted();
       return generateTtsAudioWithMetadata(
-        { text, provider: expected.provider, voiceId: expected.voiceId },
-        {
-          apiBaseUrl: baseUrl,
-          signRequest: signTtsRequest,
-          signal,
-          headers,
-        },
+        { text },
+        getTrustedTtsGenerationOptions(baseUrl, "featured_audio_warm", signal),
       );
     },
     async saveSummary({
@@ -433,9 +420,7 @@ export const warmHomepageArticleSummaries = async ({
         durationSeconds: 0,
       });
 
-      const generated = await run(() =>
-        dependencies.generateAudio(summary, expected),
-      );
+      const generated = await run(() => dependencies.generateAudio(summary));
       if (
         !doesTtsMetadataMatch(generated.metadata, expected) ||
         !isEdgeMp3(

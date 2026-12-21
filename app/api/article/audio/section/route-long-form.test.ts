@@ -139,3 +139,13 @@ it("returns the same retry message when the raw audio client times out", async (
     error: "Audio took too long to load. Please try again.",
   });
 });
+
+it("preserves a refresh instruction across deployments without caching a partial section", async () => {
+  const failed = await requestSectionWithBadMiddle(() =>
+    Response.json({ error: "Private provider details" }, { status: 409 }),
+  );
+  expect(failed.status).toBe(409);
+  expect(await failed.json()).toEqual({
+    error: "The narrator changed. Refresh the page to listen.",
+  });
+});
