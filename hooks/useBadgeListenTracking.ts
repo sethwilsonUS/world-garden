@@ -35,6 +35,7 @@ const useBrowserLayoutEffect =
   typeof window === "undefined" ? useEffect : useLayoutEffect;
 
 type ProgressReportArgs = {
+  expectedUserId: string;
   articleId: Id<"articles">;
   wikiPageId: string;
   slug: string;
@@ -58,6 +59,7 @@ const hasSameProgressTarget = (
   left: ProgressReportContext | null,
   right: ProgressReportContext | null,
 ): boolean =>
+  left?.expectedUserId === right?.expectedUserId &&
   left?.articleId === right?.articleId &&
   left?.wikiPageId === right?.wikiPageId &&
   left?.slug === right?.slug &&
@@ -106,7 +108,7 @@ type UseBadgeListenTrackingArgs = {
   trackingSectionKey: string | null;
   audioDurationSeconds: number;
   isPlaying: boolean;
-  enabled?: boolean;
+  listenerId: string | null | undefined;
   audioRef: RefObject<HTMLAudioElement | null>;
   reportProgress: ReportProgressFn;
   onBadgesAwarded?: (args: {
@@ -160,14 +162,16 @@ export const useBadgeListenTracking = ({
   trackingSectionKey,
   audioDurationSeconds,
   isPlaying,
-  enabled = true,
+  listenerId,
   audioRef,
   reportProgress,
   onBadgesAwarded,
   resolveAwardedBadges,
 }: UseBadgeListenTrackingArgs) => {
+  const readerSession = useRef(0);
+  const enabled = !!listenerId && !isLocal;
   const unauthorizedRef = useRef(false);
-  const enabledRef = useRef(!isLocal && enabled);
+  const enabledRef = useRef(enabled);
   const isPlayingRef = useRef(isPlaying);
   const currentSectionKeyRef = useRef<string | null>(trackingSectionKey);
   const pendingBatchRef = useRef<ProgressReportArgs | null>(null);
@@ -247,11 +251,12 @@ export const useBadgeListenTracking = ({
 
   const createProgressContext = useCallback(
     (sectionKey: string | null): ProgressReportContext | null => {
-      if (!articleId || !wikiPageId || !title || !sectionKey) {
+      if (!listenerId || !articleId || !wikiPageId || !title || !sectionKey) {
         return null;
       }
 
       return {
+        expectedUserId: listenerId,
         articleId,
         wikiPageId,
         slug,
@@ -263,6 +268,7 @@ export const useBadgeListenTracking = ({
     },
     [
       articleId,
+      listenerId,
       resolveSectionDuration,
       resolveTotalDuration,
       slug,
@@ -298,10 +304,14 @@ export const useBadgeListenTracking = ({
       }
       if (batches.length === 0) return;
 
+      const session = readerSession.current;
+      const stillCurrent = () =>
+        session === readerSession.current && enabledRef.current;
       await Promise.all(
         batches.map(async (batch) => {
           try {
             const rawResult = await reportProgress(batch);
+            if (!stillCurrent()) return;
             const result = coerceBadgeListenProgressResult(
               rawResult,
               batch.totalDurationSeconds,
@@ -320,13 +330,14 @@ export const useBadgeListenTracking = ({
               );
             }
 
-            if (awardedBadges.length > 0) {
+            if (stillCurrent() && awardedBadges.length > 0) {
               onBadgesAwarded?.({
                 articleTitle: batch.title,
                 badges: awardedBadges,
               });
             }
           } catch (error) {
+            if (!stillCurrent()) return;
             if (isUnauthorizedError(error)) {
               unauthorizedRef.current = true;
               enabledRef.current = false;
@@ -338,12 +349,10 @@ export const useBadgeListenTracking = ({
               return;
             }
 
-            if (enabledRef.current) {
-              queuedBatchesRef.current = enqueueProgressBatch(
-                queuedBatchesRef.current,
-                batch,
-              );
-            }
+            queuedBatchesRef.current = enqueueProgressBatch(
+              queuedBatchesRef.current,
+              batch,
+            );
           }
         }),
       );
@@ -469,22 +478,22 @@ export const useBadgeListenTracking = ({
     isPlayingRef.current = isPlaying;
   }, [isPlaying]);
 
+  // Keep the audio element and queue alive, but start a fresh sampling window
+  // for each reader. Late responses belong to the session that sent them.
   useBrowserLayoutEffect(() => {
-    if (!enabled) {
-      unauthorizedRef.current = false;
-    }
+    readerSession.current += 1;
+    unauthorizedRef.current = false;
+    pendingBatchRef.current = null;
+    queuedBatchesRef.current = [];
+    activeProgressContextRef.current = null;
+    lastSampleRef.current = null;
+    listeningSessionStartedAtRef.current = null;
+    progressStartedAtRef.current = null;
+  }, [listenerId]);
 
-    enabledRef.current = !isLocal && enabled && !unauthorizedRef.current;
-
-    if (!enabledRef.current) {
-      pendingBatchRef.current = null;
-      queuedBatchesRef.current = [];
-      activeProgressContextRef.current = null;
-      lastSampleRef.current = null;
-      listeningSessionStartedAtRef.current = null;
-      progressStartedAtRef.current = null;
-      return;
-    }
+  useBrowserLayoutEffect(() => {
+    enabledRef.current = enabled && !unauthorizedRef.current;
+    if (!enabledRef.current) return;
 
     const audio = audioRef.current;
     if (isPlaying && currentSectionKeyRef.current && audio) {
@@ -632,6 +641,7 @@ export const useBadgeListenTracking = ({
       document.removeEventListener("visibilitychange", handleVisibilityChange);
       window.removeEventListener("pagehide", handlePageExit);
       handlePageExit();
+      readerSession.current += 1;
     };
   }, []);
 };

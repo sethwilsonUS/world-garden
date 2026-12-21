@@ -86,7 +86,7 @@ type UseArticleAudioControllerArgs = {
   ownsMediaSession?: boolean;
   slug: string;
   article: ArticleAudioArticle | null;
-  badgeTrackingEnabled: boolean;
+  listenerId: string | null | undefined;
   updateProgress: UpdateProgress;
 };
 
@@ -128,7 +128,7 @@ const canUseViewportAudioWarm = (): boolean => {
 export const useArticleAudioController = ({
   slug,
   article,
-  badgeTrackingEnabled,
+  listenerId,
   updateProgress,
   claimPlayback,
   ownsMediaSession = true,
@@ -1153,7 +1153,7 @@ export const useArticleAudioController = ({
   });
 
   useBadgeListenTracking({
-    enabled: badgeTrackingEnabled,
+    listenerId,
     articleId,
     wikiPageId: article?.wikiPageId,
     revisionId: article?.revisionId,

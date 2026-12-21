@@ -78,7 +78,7 @@ const Player = ({
   } = useArticleAudioController({
     slug: article.title,
     article,
-    badgeTrackingEnabled: false,
+    listenerId: null,
     updateProgress: () => {},
   });
   return (

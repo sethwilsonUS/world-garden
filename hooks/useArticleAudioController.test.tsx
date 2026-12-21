@@ -187,9 +187,11 @@ const Harness = ({
   } = useArticleAudioController({
     slug: "An_Unexpected_Journey",
     article: articleValue,
-    badgeTrackingEnabled:
+    listenerId:
       Boolean(articleValue._id) ||
-      (mocks.auth.isSignedIn === true && mocks.convexAuth.isAuthenticated),
+      (mocks.auth.isSignedIn === true && mocks.convexAuth.isAuthenticated)
+        ? "reader-A"
+        : null,
     updateProgress: mocks.updateProgress,
     claimPlayback: mocks.claimPlayback,
   });
