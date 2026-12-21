@@ -598,6 +598,43 @@ describe("ArticleAudioExportProvider auth bridge", () => {
     },
   );
 
+  it("announces each Retry when two failures reuse the same download", async () => {
+    const ready = ownerJob("Bree", "ready", 3);
+    const first = ownerJob("Bree", "failed", 2);
+    const second = { ...ownerJob("Bree", "failed", 1), _id: "older-failure" };
+    mocks.recent.mockReturnValue([ready, first, second]);
+    await signInAs("alice");
+    const polite = container.querySelector('[role="status"]')!;
+    const messages: string[] = [];
+    const observer = new MutationObserver(() => {
+      if (polite.textContent) messages.push(polite.textContent);
+    });
+    observer.observe(polite, {
+      childList: true,
+      characterData: true,
+      subtree: true,
+    });
+    mocks.startExport.mockResolvedValue({
+      exportId: ready._id,
+      status: "ready",
+      access: "owner",
+      reused: true,
+    });
+    for (const remaining of [[second], []]) {
+      const retry = Array.from(container.querySelectorAll("button")).find(
+        (button) => button.textContent === "Retry export",
+      )!;
+      await act(async () => retry.click());
+      mocks.recent.mockReturnValue([ready, ...remaining]);
+      await act(async () => root.render(<Harness />));
+    }
+    observer.disconnect();
+    expect(messages).toEqual([
+      "The existing download for Bree is ready.",
+      "The existing download for Bree is ready.",
+    ]);
+  });
+
   it.each([
     ["ready", "Article audio for Bree is ready to download."],
     ["queued", "Article audio queued for Bree."],
@@ -615,6 +652,44 @@ describe("ArticleAudioExportProvider auth bridge", () => {
       mocks.recent.mockReturnValue([selected, ...recent.slice(0, 4)]);
       await act(async () => root.render(<Harness />));
       expect(polite.textContent).toBe(message);
+    },
+  );
+
+  it.each([false, true])(
+    "confirms reuse after an unrelated job finishes only in the original session (switched: %s)",
+    async (switched) => {
+      const ready = ownerJob("Bree", "ready", 2);
+      const failed = ownerJob("Bree", "failed", 1);
+      const other = ownerJob("Dale", "running", 3);
+      mocks.recent.mockReturnValue([other, ready, failed]);
+      await signInAs("alice");
+      const polite = () =>
+        container.querySelector('[role="status"]')!.textContent;
+      const retry = Array.from(container.querySelectorAll("button")).find(
+        (button) => button.textContent === "Retry export",
+      )!;
+      const pending = Promise.withResolvers<unknown>();
+      mocks.startExport.mockReturnValueOnce(pending.promise);
+      await act(async () => retry.click());
+      const complete = { ...other, status: "ready", completedSectionCount: 1 };
+      mocks.recent.mockReturnValue([complete, ready, failed]);
+      await act(async () => root.render(<Harness />));
+      expect(polite()).toBe("Article audio for Dale is ready to download.");
+      mocks.recent.mockReturnValue([complete, ready]);
+      if (switched) await signInAs("alice", "new-session");
+      else await act(async () => root.render(<Harness />));
+      const beforeReply = polite();
+      await act(async () => {
+        pending.resolve({
+          exportId: ready._id,
+          status: "ready",
+          access: "owner",
+          reused: true,
+        });
+      });
+      expect(polite()).toBe(
+        switched ? beforeReply : "The existing download for Bree is ready.",
+      );
     },
   );
 

@@ -139,6 +139,7 @@ export const ArticleAudioExportProvider = ({
     [],
   );
   const [announcements, setAnnouncements] = useState({
+    sessionVersion: 0,
     polite: "",
     failedId: "",
   });
@@ -157,10 +158,11 @@ export const ArticleAudioExportProvider = ({
     session.userId !== userId ||
     session.sessionId !== sessionId
   ) {
-    setSession({ access, userId, sessionId, version: session.version + 1 });
+    const version = session.version + 1;
+    setSession({ access, userId, sessionId, version });
     setStartingJobs([]);
     setDirectDownloads([]);
-    setAnnouncements({ polite: "", failedId: "" });
+    setAnnouncements({ sessionVersion: version, polite: "", failedId: "" });
   }
   useEffect(() => {
     previousTrayRef.current = [];
@@ -329,7 +331,11 @@ export const ArticleAudioExportProvider = ({
       if (cancelled) return;
       // Clear the opposite region so repeated failures and retries always
       // change its text, even when the same job fails twice in a row.
-      setAnnouncements({ polite: nextPolite, failedId });
+      setAnnouncements((current) => ({
+        ...current,
+        polite: nextPolite,
+        failedId,
+      }));
     });
 
     return () => {
@@ -493,13 +499,15 @@ export const ArticleAudioExportProvider = ({
             return dismissExport(exportId);
           }}
           onRetry={async (articleId, title, retryExportId) => {
+            // Two failed requests can resolve to exactly the same recording.
+            setAnnouncements((current) => ({ ...current, polite: "" }));
             const { exportId, status } = await queueExport({
               articleId,
               title,
               retryExportId,
             });
             // An unchanged visible job won't trigger a new status announcement.
-            // A newer subscription status, message or account switch wins.
+            // Ignore a stale job or session, even if the same reader returns.
             const matches = (job: TrayJob) =>
               job._id === exportId && job.status === status;
             if (
@@ -513,7 +521,9 @@ export const ArticleAudioExportProvider = ({
                 running: `Article audio for ${title} is already in progress.`,
               }[status];
               setAnnouncements((current) =>
-                current === announcements ? { ...current, polite } : current,
+                current.sessionVersion === session.version
+                  ? { ...current, polite }
+                  : current,
               );
             }
           }}
