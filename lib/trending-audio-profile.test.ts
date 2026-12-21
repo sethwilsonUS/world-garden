@@ -12,31 +12,30 @@ afterEach(() => {
 });
 
 describe("Trending podcast audio profile", () => {
-  it("pins new episodes to OpenAI Mini with Marin and a pipeline-qualified cache key", () => {
-    vi.stubEnv("OPENAI_TTS_MODEL", "different-model");
-    vi.stubEnv("OPENAI_TTS_VOICE", "alloy");
+  it("pins Aria for synthesis and qualifies only the episode key with the new script", () => {
+    vi.stubEnv("EDGE_TTS_VOICE_ID", "en-US-GuyNeural");
+    vi.stubEnv("NEXT_PUBLIC_EDGE_TTS_VOICE_ID", "en-US-JennyNeural");
 
     expect(getTrendingTtsProfile()).toMatchObject({
-      provider: "openai",
-      model: "gpt-4o-mini-tts",
-      voiceId: "marin",
-      promptVersion: "curio-warm-narrator-v1",
+      provider: "edge",
+      model: "edge-tts",
+      voiceId: "en-US-AriaNeural",
+      promptVersion: "edge-default",
       ttsNormVersion: "ttsNorm:3",
-      ttsCacheKey:
-        "tts:openai:gpt-4o-mini-tts:marin:curio-warm-narrator-v1:ttsNorm:3",
+      ttsCacheKey: "tts:edge:edge-tts:en-US-AriaNeural:edge-default:ttsNorm:3",
     });
     expect(getTrendingAudioCacheKey()).toBe(
-      "tts:openai:gpt-4o-mini-tts:marin:curio-warm-narrator-v1:ttsNorm:3:trending-script:ai-disclosure-v1",
+      "tts:edge:edge-tts:en-US-AriaNeural:edge-default:ttsNorm:3:trending-script:ai-disclosure-v2",
     );
     expect(getTrendingTtsMetadata()).toMatchObject({
-      provider: "openai",
-      model: "gpt-4o-mini-tts",
-      voiceId: "marin",
+      provider: "edge",
+      model: "edge-tts",
+      voiceId: "en-US-AriaNeural",
       ttsCacheKey: getTrendingTtsProfile().ttsCacheKey,
     });
   });
 
-  it("accepts only the complete current Trending Mini metadata", () => {
+  it("accepts only the complete current Trending Aria metadata", () => {
     const current = getTrendingTtsMetadata();
     const persisted = {
       ...current,
@@ -47,23 +46,19 @@ describe("Trending podcast audio profile", () => {
     expect(() =>
       assertExactCurrentTrendingAudioMetadata(current),
     ).not.toThrow();
-    expect(
-      isExactCurrentTrendingAudioMetadata(
-        persisted,
-        getTrendingAudioCacheKey(),
-      ),
-    ).toBe(true);
+    expect(isExactCurrentTrendingAudioMetadata(persisted, "episode")).toBe(
+      true,
+    );
     expect(() =>
-      assertExactCurrentTrendingAudioMetadata(
-        persisted,
-        getTrendingAudioCacheKey(),
-      ),
+      assertExactCurrentTrendingAudioMetadata(persisted, "episode"),
     ).not.toThrow();
 
+    expect(isExactCurrentTrendingAudioMetadata(current, "episode")).toBe(false);
+
     for (const incompatible of [
-      { ...current, provider: "edge" },
-      { ...current, model: "edge-tts" },
-      { ...current, voiceId: "alloy" },
+      { ...current, provider: "openai" },
+      { ...current, model: "different-model" },
+      { ...current, voiceId: "en-US-GuyNeural" },
       { ...current, promptVersion: "different-prompt" },
       { ...current, ttsNormVersion: "ttsNorm:2" },
       { ...current, ttsCacheKey: "different-key" },
@@ -73,7 +68,7 @@ describe("Trending podcast audio profile", () => {
       expect(isExactCurrentTrendingAudioMetadata(incompatible)).toBe(false);
       expect(() =>
         assertExactCurrentTrendingAudioMetadata(incompatible),
-      ).toThrow("current Trending OpenAI TTS profile");
+      ).toThrow("current Trending Aria profile");
     }
   });
 });

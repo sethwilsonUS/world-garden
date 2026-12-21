@@ -851,6 +851,12 @@ test("default audio player controls stay inside a nested mobile surface", async 
     name: "Audio player for Why these topics are trending",
   });
   await expect(player).toBeVisible();
+  const briefing = page.getByRole("region", {
+    name: "Why these topics are trending",
+  });
+  await expect(briefing).toContainText("used OpenAI gpt-test to write");
+  await expect(briefing).toContainText("The voice is synthetic");
+  await expect(briefing).toContainText("not written by Wikipedia");
   const speed = player.getByRole("group", { name: "Playback speed" });
   await expect(speed).toContainText("1.75x");
 

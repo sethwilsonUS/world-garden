@@ -69,7 +69,7 @@ export const DailyTrendingBriefPlayer = ({
 
         <div className="min-w-[min(100%,10rem)] flex-[1_1_10rem] break-words [overflow-wrap:anywhere]">
           <p className="m-0 text-[0.8125rem] font-semibold tracking-[0.01em] text-muted">
-            AI-generated daily audio briefing
+            Written with OpenAI and read by a synthetic voice
           </p>
           <p className="m-0 mt-1 font-display text-sm font-semibold leading-snug text-foreground">
             {title}

@@ -5,7 +5,8 @@ import { fetchMutation, fetchQuery } from "convex/nextjs";
 import { zodTextFormat } from "openai/helpers/zod";
 import { z } from "zod";
 import type { Id } from "@/convex/_generated/dataModel";
-import { addMp3MetadataToBlob } from "@/lib/audio-metadata";
+import { addMp3MetadataToBlob, stripLeadingId3Tag } from "@/lib/audio-metadata";
+import { InvalidEdgeAudioError, isEdgeMp3 } from "@/lib/edge-tts-audio";
 import { refreshPublishedEpisodeArtwork } from "@/lib/podcast-episode-artwork";
 import {
   TRENDING_AI_AUDIO_DISCLOSURE,
@@ -36,6 +37,7 @@ import {
   type PublicAudioWriteOperation,
 } from "@/lib/public-audio-write-attestation";
 import {
+  assertExactCurrentTrendingAudioMetadata,
   getTrendingAudioCacheKey,
   getTrendingTtsMetadata,
   getTrendingTtsProfile,
@@ -90,8 +92,10 @@ const withTrendingWriteAttestation = async <
   }),
 });
 
-export const getTrendingAudioScript = (spokenSummary: string): string =>
-  `${TRENDING_AI_AUDIO_DISCLOSURE} ${spokenSummary.trim()}`;
+export const getTrendingAudioScript = (spokenSummary: string): string => {
+  const prose = spokenSummary.replaceAll(TRENDING_AI_AUDIO_DISCLOSURE, "").trim();
+  return `${TRENDING_AI_AUDIO_DISCLOSURE} ${prose}`;
+};
 
 export const getTrendingBriefModel = (): string => "gpt-6-luna";
 
@@ -1110,7 +1114,6 @@ const generateTrendingBriefRecord = async ({
   let stage = "checking_publication";
   let generatedLedgerAssetKey: string | undefined;
   let generatedLedgerGeneratedAt: number | undefined;
-  let generatedAudioReady = false;
   let generatedAudioProvider: TtsMetadata["provider"] | undefined;
 
   const claim = await fetchMutation(
@@ -1333,8 +1336,10 @@ const generateTrendingBriefRecord = async ({
     }
 
     const existingContentMatchesCurrent = Boolean(
+      cachedBriefContent &&
       existing?.model === model &&
-      existing?.briefPromptVersion === briefPromptVersion,
+      existing.briefPromptVersion === briefPromptVersion &&
+      existing.spokenSummary === brief.spokenSummary,
     );
     const existingAudioMatchesCurrentTrending =
       isExactCurrentTrendingAudioMetadata(
@@ -1346,7 +1351,7 @@ const generateTrendingBriefRecord = async ({
           ttsNormVersion: existing?.ttsNormVersion,
           ttsCacheKey: existing?.ttsCacheKey,
         },
-        getTrendingAudioCacheKey(),
+        "episode",
       );
     const canReuseStoredAssets = Boolean(
       !previousReadyBrief &&
@@ -1357,6 +1362,26 @@ const generateTrendingBriefRecord = async ({
       existingContentMatchesCurrent &&
       existingAudioMatchesCurrentTrending,
     );
+
+    if (canReuseStoredAssets) {
+      stage = "validating_stored_audio";
+      if (!existing?.audioUrl) throw new InvalidEdgeAudioError();
+      const response = await fetch(existing.audioUrl, {
+        cache: "no-store",
+        signal: AbortSignal.timeout(30_000),
+      });
+      if (response.status !== 200) {
+        void response.body?.cancel().catch(() => {});
+        throw new InvalidEdgeAudioError();
+      }
+      const bytes = new Uint8Array(await response.arrayBuffer());
+      if (
+        bytes.length !== existing.byteLength ||
+        !isEdgeMp3(stripLeadingId3Tag(bytes))
+      ) {
+        throw new InvalidEdgeAudioError();
+      }
+    }
 
     const assetState = canReuseStoredAssets
       ? {
@@ -1378,6 +1403,9 @@ const generateTrendingBriefRecord = async ({
             articleTitles,
             imageUrls,
           });
+          if (!artwork.data.byteLength) {
+            throw new Error("Trending publication requires episode artwork.");
+          }
           stage = "generating_tts_audio";
           const audioScript = getTrendingAudioScript(brief.spokenSummary);
           generatedLedgerAssetKey = createAudioCacheLedgerAssetKey();
@@ -1387,7 +1415,6 @@ const generateTrendingBriefRecord = async ({
               text: audioScript,
               provider: trendingTtsProfile.provider,
               voiceId: trendingTtsProfile.voiceId,
-              fallbackPolicy: "forbid",
               expectedTtsCacheKey: trendingTtsProfile.ttsCacheKey,
             },
             {
@@ -1396,18 +1423,12 @@ const generateTrendingBriefRecord = async ({
               headers: await getTrustedTtsGenerationHeaders(
                 baseUrl,
                 "trending_podcast",
-                { bypassOpenAiQuota: true },
               ),
             },
           );
-          if (!isExactCurrentTrendingAudioMetadata(generatedAudio.metadata)) {
-            throw new Error(
-              "Trending narration returned a non-Mini TTS profile.",
-            );
-          }
+          assertExactCurrentTrendingAudioMetadata(generatedAudio.metadata);
           generatedAudioProvider = generatedAudio.metadata.provider;
           generatedLedgerGeneratedAt = Date.now();
-          generatedAudioReady = true;
           const metadata = {
             ...generatedAudio.metadata,
             ttsCacheKey: getTrendingAudioCacheKey(),
@@ -1426,6 +1447,8 @@ const generateTrendingBriefRecord = async ({
               album: TRENDING_PODCAST_TITLE,
               artwork,
             },
+            // Validated Edge frames contain no tags. Preserve every audio byte.
+            { stripExistingId3Tags: false },
           );
           stage = "requesting_upload_urls";
           const [audioUploadUrl, artworkUploadUrl] = await Promise.all([
@@ -1505,11 +1528,11 @@ const generateTrendingBriefRecord = async ({
       error,
     );
 
-    if (generatedAudioReady && generatedLedgerAssetKey && !committedReady) {
+    if (generatedAudioProvider && generatedLedgerAssetKey && !committedReady) {
       await recordAudioCacheWriteFailureBestEffort({
         ledgerAssetKey: generatedLedgerAssetKey,
         source: "trending_podcast",
-        provider: generatedAudioProvider ?? "openai",
+        provider: generatedAudioProvider,
       });
     }
 
