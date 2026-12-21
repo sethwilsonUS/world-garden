@@ -209,77 +209,36 @@ describe("shouldReuseExistingFeaturedEpisode", () => {
     ).toBe(true);
   });
 
-  it("does not reuse ready audio from a different TTS cache key", () => {
-    expect(
-      shouldReuseExistingFeaturedEpisode({
-        force: false,
-        regenArt: false,
-        existingEpisode: {
-          status: "ready",
-          wikiPageId: "123",
-          title: "Example article",
-          artworkVersion: 2,
-          audioUrl: "https://cdn.example.test/episode.mp3",
-          narrationHash,
-          ...edge,
-          ttsCacheKey: getTtsProfile("openai").ttsCacheKey,
-        } as Parameters<
-          typeof shouldReuseExistingFeaturedEpisode
-        >[0]["existingEpisode"],
-        article,
-      }),
-    ).toBe(false);
-  });
-
   it.each([
-    ["provider", "openai"],
-    ["model", "gpt-4o-mini-tts"],
-    ["voiceId", "alloy"],
-    ["promptVersion", "curio-warm-narrator-v1"],
+    [
+      "an earlier voice",
+      { ...edge, voiceId: "en-US-JennyNeural", ttsCacheKey: "earlier-key" },
+    ],
+    ["a different provider", { provider: "openai", voiceId: "marin" }],
+    ["an older normalization version", { ttsNormVersion: "ttsNorm:1" }],
+    ["no voice metadata", {}],
   ] as const)(
-    "does not reuse an Edge-keyed episode with spoofed %s metadata",
-    (field, spoofedValue) => {
+    "leaves published speech with %s in place",
+    (_label, metadata) => {
+      const existingEpisode = {
+        status: "ready" as const,
+        wikiPageId: "123",
+        title: "Example article",
+        artworkVersion: 2,
+        audioUrl: "https://cdn.example.test/episode.mp3",
+        narrationHash,
+        ...metadata,
+      };
       expect(
         shouldReuseExistingFeaturedEpisode({
           force: false,
           regenArt: false,
-          existingEpisode: {
-            status: "ready",
-            wikiPageId: "123",
-            title: "Example article",
-            artworkVersion: 2,
-            audioUrl: "https://cdn.example.test/episode.mp3",
-            narrationHash,
-            ...edge,
-            [field]: spoofedValue,
-          },
+          existingEpisode,
           article,
         }),
-      ).toBe(false);
+      ).toBe(true);
     },
   );
-
-  it("does not reuse ready audio from an older normalization version", () => {
-    expect(
-      shouldReuseExistingFeaturedEpisode({
-        force: false,
-        regenArt: false,
-        existingEpisode: {
-          status: "ready",
-          wikiPageId: "123",
-          title: "Example article",
-          artworkVersion: 2,
-          audioUrl: "https://cdn.example.test/episode.mp3",
-          narrationHash,
-          ...edge,
-          ttsNormVersion: "ttsNorm:1",
-        } as Parameters<
-          typeof shouldReuseExistingFeaturedEpisode
-        >[0]["existingEpisode"],
-        article,
-      }),
-    ).toBe(false);
-  });
 
   it("does not reuse ready audio from older narration text", () => {
     expect(

@@ -39,7 +39,7 @@ import {
   createPublicAudioWriteAttestation,
   type PublicAudioWriteOperation,
 } from "@/lib/public-audio-write-attestation";
-import { isExactCurrentEdgeAudioMetadata } from "@/lib/public-edge-audio-metadata";
+import { refreshPublishedEpisodeArtwork } from "@/lib/podcast-episode-artwork";
 import {
   recordAudioCacheReadResultBestEffort,
   recordAudioCacheWriteFailureBestEffort,
@@ -233,23 +233,16 @@ export const shouldReuseExistingFeaturedEpisode = ({
     | "wikiPageId"
     | "title"
     | "artworkVersion"
-    | "provider"
-    | "model"
-    | "voiceId"
-    | "promptVersion"
-    | "ttsNormVersion"
-    | "ttsCacheKey"
     | "narrationHash"
   > | null;
   article: FetchAndCacheResult;
 }): boolean => {
-  const expected = getTtsMetadata(getTtsProfile("edge"));
   return (
     !force &&
     existingEpisode?.status === "ready" &&
     Boolean(existingEpisode.audioUrl?.trim()) &&
-    isExactCurrentEdgeAudioMetadata(existingEpisode, expected.ttsCacheKey) &&
-    existingEpisode.narrationHash === buildArticleNarrationHash(article) &&
+    (existingEpisode.narrationHash == null ||
+      existingEpisode.narrationHash === buildArticleNarrationHash(article)) &&
     (!regenArt || hasCurrentFeaturedArtworkVersion(existingEpisode)) &&
     doesFeaturedEpisodeMatchArticle(existingEpisode, article)
   );
@@ -317,18 +310,14 @@ export const syncFeaturedPodcastEpisode = async ({
   const existingEpisode = await getExistingEpisode(feedDateIso);
   const previousReadyEpisode =
     existingEpisode?.status === "ready" ? existingEpisode : null;
-  const previousReadyEpisodeMatchesArticle = previousReadyEpisode
-    ? doesFeaturedEpisodeMatchArticle(previousReadyEpisode, article)
-    : false;
   const previousReusableReadyEpisode =
     previousReadyEpisode &&
-    previousReadyEpisodeMatchesArticle &&
-    Boolean(previousReadyEpisode.audioUrl?.trim()) &&
-    previousReadyEpisode.narrationHash === narrationHash &&
-    isExactCurrentEdgeAudioMetadata(
-      previousReadyEpisode,
-      expectedTtsMetadata.ttsCacheKey,
-    )
+    shouldReuseExistingFeaturedEpisode({
+      force: false,
+      regenArt: false,
+      existingEpisode: previousReadyEpisode,
+      article,
+    })
       ? previousReadyEpisode
       : null;
   const repairedExisting = Boolean(
@@ -339,13 +328,10 @@ export const syncFeaturedPodcastEpisode = async ({
   let stage = "initializing";
 
   if (
-    shouldReuseExistingFeaturedEpisode({
-      force,
-      regenArt,
-      existingEpisode: previousReusableReadyEpisode,
-      article,
-    }) &&
-    previousReusableReadyEpisode
+    previousReusableReadyEpisode &&
+    !force &&
+    (!regenArt ||
+      hasCurrentFeaturedArtworkVersion(previousReusableReadyEpisode))
   ) {
     return {
       status: "already_exists",
@@ -360,6 +346,10 @@ export const syncFeaturedPodcastEpisode = async ({
         regeneratedArtwork: false,
       },
     };
+  }
+
+  if (regenArt && !previousReadyEpisode?.audioUrl?.trim()) {
+    throw new Error("Artwork refresh requires a playable recording.");
   }
 
   const claimArgs = {
@@ -410,13 +400,63 @@ export const syncFeaturedPodcastEpisode = async ({
   let committedReadyEpisode = false;
 
   try {
+    if (regenArt && previousReadyEpisode?.audioUrl) {
+      stage = "rendering_artwork";
+      const artwork = await renderFeaturedPodcastArtworkPng({
+        featuredDate: feedDateIso,
+        title: previousReadyEpisode.title,
+        imageUrl: previousReadyEpisode.imageUrl ?? article.thumbnailUrl,
+      });
+      stage = "refreshing_artwork";
+      await refreshPublishedEpisodeArtwork({
+        pipeline: "featured",
+        date: feedDateIso,
+        owner,
+        episode: previousReadyEpisode,
+        title: previousReadyEpisode.title,
+        artwork,
+        artworkVersion: FEATURED_EPISODE_ARTWORK_VERSION,
+      });
+      committedReadyEpisode = true;
+
+      stage = "finalizing_job";
+      await finalizeJob({
+        featuredDate: feedDateIso,
+        articleId,
+        owner,
+        status: "ready",
+      });
+
+      stage = "reloading_saved_episode";
+      const savedEpisode = await getExistingEpisode(feedDateIso);
+      if (!savedEpisode) {
+        throw new Error(
+          "Featured podcast episode artwork was regenerated but could not be reloaded",
+        );
+      }
+
+      return {
+        status: "created",
+        episode: savedEpisode,
+        generatedSectionCount: 0,
+        reusedSectionCount: 0,
+        totalSectionCount: 0,
+        source,
+        publication: {
+          reusedExisting: false,
+          repairedExisting: false,
+          regeneratedArtwork: true,
+        },
+      };
+    }
+
     if (sections.length === 0) {
       throw new Error(
         "Featured article does not contain any narratable source tracks",
       );
     }
 
-    if (!previousReusableReadyEpisode) {
+    if (!previousReadyEpisode) {
       const pendingEpisodeArgs = {
         featuredDate: feedDateIso,
         articleId,
@@ -445,107 +485,6 @@ export const syncFeaturedPodcastEpisode = async ({
     console.info(
       `[podcast:featured ${feedDateIso} run=${runId}] start force=${force} regenArt=${regenArt} existingStatus=${existingEpisode?.status ?? "missing"} sections=${sections.length}`,
     );
-
-    if (
-      regenArt &&
-      previousReusableReadyEpisode &&
-      previousReusableReadyEpisode.audioUrl &&
-      isExactCurrentEdgeAudioMetadata(
-        previousReusableReadyEpisode,
-        expectedTtsMetadata.ttsCacheKey,
-      ) &&
-      previousReusableReadyEpisode.narrationHash === narrationHash
-    ) {
-      stage = "reusing_existing_audio";
-      const audioBlob = await fetchBlobFromUrl(
-        previousReusableReadyEpisode.audioUrl,
-      );
-      stage = "rendering_artwork";
-      const artwork = await renderFeaturedPodcastArtworkPng({
-        featuredDate: feedDateIso,
-        title: article.title,
-        imageUrl: article.thumbnailUrl,
-      });
-      stage = "tagging_audio";
-      const taggedBlob = await tagPodcastEpisodeAudio({
-        audioBlob,
-        title: article.title,
-        artwork,
-      });
-      const artworkBlob = new Blob([Buffer.from(artwork.data)], {
-        type: artwork.mimeType,
-      });
-      const [uploadUrl, artworkUploadUrl] = await Promise.all([
-        generateFeaturedUploadUrl(),
-        generateFeaturedUploadUrl(),
-      ]);
-      stage = "uploading_assets";
-      const [storageId, artworkStorageId] = await Promise.all([
-        uploadBlobToConvexStorage(uploadUrl, taggedBlob),
-        uploadBlobToConvexStorage(artworkUploadUrl, artworkBlob),
-      ]);
-
-      stage = "saving_episode";
-      const readyEpisodeArgs = {
-        featuredDate: feedDateIso,
-        articleId,
-        owner,
-        wikiPageId: article.wikiPageId,
-        slug: titleToSlug(article.title),
-        title: article.title,
-        description,
-        imageUrl: article.thumbnailUrl,
-        storageId,
-        artworkStorageId,
-        artworkVersion: FEATURED_EPISODE_ARTWORK_VERSION,
-        durationSeconds: previousReusableReadyEpisode.durationSeconds,
-        byteLength: taggedBlob.size,
-        ttsNormVersion: previousReusableReadyEpisode.ttsNormVersion,
-        ttsCacheKey: previousReusableReadyEpisode.ttsCacheKey,
-        provider: previousReusableReadyEpisode.provider,
-        model: previousReusableReadyEpisode.model,
-        voiceId: previousReusableReadyEpisode.voiceId,
-        promptVersion: previousReusableReadyEpisode.promptVersion,
-        narrationHash,
-        status: "ready",
-        publishedAt,
-      } as const;
-      await fetchMutation(
-        anyApi.podcast.saveFeaturedEpisode,
-        await withFeaturedWriteAttestation("save-record", readyEpisodeArgs),
-      );
-      committedReadyEpisode = true;
-
-      stage = "finalizing_job";
-      await finalizeJob({
-        featuredDate: feedDateIso,
-        articleId,
-        owner,
-        status: "ready",
-      });
-
-      stage = "reloading_saved_episode";
-      const savedEpisode = await getExistingEpisode(feedDateIso);
-      if (!savedEpisode) {
-        throw new Error(
-          "Featured podcast episode artwork was regenerated but could not be reloaded",
-        );
-      }
-
-      return {
-        status: "created",
-        episode: savedEpisode,
-        generatedSectionCount: 0,
-        reusedSectionCount: 0,
-        totalSectionCount: 0,
-        source,
-        publication: {
-          reusedExisting: false,
-          repairedExisting,
-          regeneratedArtwork: true,
-        },
-      };
-    }
 
     const loadSectionAudio = async (): Promise<{
       audioChunks: Blob[];
@@ -823,7 +762,7 @@ export const syncFeaturedPodcastEpisode = async ({
 
     let cleanupError: unknown;
     try {
-      if (!previousReusableReadyEpisode && !committedReadyEpisode) {
+      if (!previousReadyEpisode && !committedReadyEpisode) {
         const failedEpisodeArgs = {
           featuredDate: feedDateIso,
           articleId,

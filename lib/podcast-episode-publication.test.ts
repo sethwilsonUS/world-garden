@@ -92,6 +92,7 @@ const getAttestedWriteArgs = async (
     | "claim-job"
     | "finalize-job"
     | "generate-upload-url"
+    | "refresh-artwork"
     | "save-record",
 ) => {
   const mutationArgs = mocks.fetchMutation.mock.calls[callIndex]?.[1] as
@@ -361,7 +362,19 @@ describe("syncFeaturedPodcastEpisode publication attestations", () => {
     });
   });
 
-  it("attests artwork-regeneration uploads and replacement save", async () => {
+  it("never starts narration when an artwork-only request cannot read the original", async () => {
+    mocks.fetchQuery.mockResolvedValue({ status: "ready", audioUrl: null });
+    await expect(
+      syncFeaturedPodcastEpisode({
+        baseUrl: "https://curio.example.test",
+        regenArt: true,
+      }),
+    ).rejects.toThrow("Artwork refresh requires a playable recording");
+    expect(mocks.fetchMutation).not.toHaveBeenCalled();
+    expect(mocks.generateTtsAudioWithMetadata).not.toHaveBeenCalled();
+  });
+
+  it("attests an artwork-only refresh without replacing older speech metadata", async () => {
     const narrationHash = buildArticleNarrationHash(article);
     const existingEpisode = {
       _id: "episode-1",
@@ -370,10 +383,11 @@ describe("syncFeaturedPodcastEpisode publication attestations", () => {
       wikiPageId: article.wikiPageId,
       title: article.title,
       artworkVersion: 1,
+      storageId: "original-storage",
       audioUrl: "https://cache.example.test/episode.mp3",
       narrationHash,
       durationSeconds: 24,
-      ...edgeMetadata,
+      ttsNormVersion: "ttsNorm:1",
     };
     mocks.fetchQuery
       .mockResolvedValueOnce(existingEpisode)
@@ -413,15 +427,18 @@ describe("syncFeaturedPodcastEpisode publication attestations", () => {
     await expect(
       getAttestedWriteArgs(2, "generate-upload-url"),
     ).resolves.toEqual({});
-    await expect(getAttestedWriteArgs(3, "save-record")).resolves.toMatchObject(
-      {
-        storageId: "audio-storage-2",
-        artworkStorageId: "artwork-storage-2",
-        artworkVersion: 2,
-        owner,
-        status: "ready",
-      },
-    );
+    expect(mocks.generateTtsAudioWithMetadata).not.toHaveBeenCalled();
+    await expect(getAttestedWriteArgs(3, "refresh-artwork")).resolves.toEqual({
+      pipeline: "featured",
+      date: "2026-07-26",
+      sourceStorageId: "original-storage",
+      sourceByteLength: 12,
+      storageId: "audio-storage-2",
+      artworkStorageId: "artwork-storage-2",
+      artworkVersion: 2,
+      byteLength: 12,
+      owner,
+    });
     await expect(
       getAttestedWriteArgs(4, "finalize-job"),
     ).resolves.toMatchObject({ status: "ready", owner });
@@ -435,6 +452,7 @@ describe("syncFeaturedPodcastEpisode publication attestations", () => {
       wikiPageId: article.wikiPageId,
       title: article.title,
       artworkVersion: 1,
+      storageId: "original-storage",
       audioUrl: "https://cache.example.test/episode.mp3",
       narrationHash: buildArticleNarrationHash(article),
       durationSeconds: 24,
@@ -477,6 +495,7 @@ describe("syncFeaturedPodcastEpisode publication attestations", () => {
       wikiPageId: article.wikiPageId,
       title: article.title,
       artworkVersion: 1,
+      storageId: "original-storage",
       audioUrl: "https://cache.example.test/episode.mp3",
       narrationHash: buildArticleNarrationHash(article),
       durationSeconds: 24,
@@ -510,8 +529,8 @@ describe("syncFeaturedPodcastEpisode publication attestations", () => {
     });
   });
 
-  it("regenerates audio instead of trusting spoofed metadata during artwork repair", async () => {
-    const narrationHash = buildArticleNarrationHash(article);
+  it("repairs a changed narration under the same ID without unpublishing it", async () => {
+    const narrationHash = "older-text";
     const existingEpisode = {
       _id: "episode-1",
       status: "ready",
@@ -519,11 +538,11 @@ describe("syncFeaturedPodcastEpisode publication attestations", () => {
       wikiPageId: article.wikiPageId,
       title: article.title,
       artworkVersion: 1,
-      audioUrl: "https://cache.example.test/spoofed-episode.mp3",
+      audioUrl: "https://cache.example.test/original-episode.mp3",
       narrationHash,
       durationSeconds: 24,
-      ...edgeMetadata,
       provider: "openai",
+      voiceId: "marin",
     };
     mocks.fetchQuery
       .mockResolvedValueOnce(existingEpisode)
@@ -534,7 +553,6 @@ describe("syncFeaturedPodcastEpisode publication attestations", () => {
       });
     mocks.fetchMutation
       .mockResolvedValueOnce({ claimed: true, attempts: 1 })
-      .mockResolvedValueOnce("pending-episode")
       .mockResolvedValueOnce({
         urls: { summary: "https://cache.example.test/summary.mp3" },
         metadata: { summary: edgeMetadata },
@@ -560,7 +578,6 @@ describe("syncFeaturedPodcastEpisode publication attestations", () => {
     await expect(
       syncFeaturedPodcastEpisode({
         baseUrl: "https://curio.example.test",
-        regenArt: true,
       }),
     ).resolves.toMatchObject({
       status: "created",
@@ -572,29 +589,23 @@ describe("syncFeaturedPodcastEpisode publication attestations", () => {
       existingEpisode.audioUrl,
       expect.anything(),
     );
-    await expect(getAttestedWriteArgs(1, "save-record")).resolves.toMatchObject(
-      {
-        ...edgeMetadata,
-        owner,
-        status: "pending",
-      },
-    );
-    await expect(getAttestedWriteArgs(5, "save-record")).resolves.toMatchObject(
-      { ...edgeMetadata, owner },
+    expect(mocks.fetchMutation).toHaveBeenCalledTimes(6);
+    await expect(getAttestedWriteArgs(4, "save-record")).resolves.toMatchObject(
+      { ...edgeMetadata, owner, status: "ready", storageId: "audio-storage-3" },
     );
   });
 
   it.each([
     [
-      "spoofed metadata",
+      "changed narration",
       {
-        audioUrl: "https://cache.example.test/spoofed-episode.mp3",
-        voiceId: "alloy",
+        audioUrl: "https://cache.example.test/episode.mp3",
+        narrationHash: "older-text",
       },
     ],
     ["missing audio", { audioUrl: null }],
   ] as const)(
-    "marks a ready episode with %s failed when Edge repair fails",
+    "keeps a ready row intact after a failed repair for %s",
     async (_condition, incompatibleFields) => {
       const existingEpisode = {
         _id: "episode-1",
@@ -611,12 +622,10 @@ describe("syncFeaturedPodcastEpisode publication attestations", () => {
       mocks.fetchQuery.mockResolvedValueOnce(existingEpisode);
       mocks.fetchMutation
         .mockResolvedValueOnce({ claimed: true, attempts: 1 })
-        .mockResolvedValueOnce("pending-episode")
         .mockResolvedValueOnce({
           urls: { summary: "https://cache.example.test/summary.mp3" },
           metadata: { summary: edgeMetadata },
         })
-        .mockResolvedValueOnce("failed-episode")
         .mockResolvedValueOnce({ updated: true });
       mocks.concatenateMp3Blobs.mockRejectedValue(
         new Error("repair concatenation failed"),
@@ -629,27 +638,12 @@ describe("syncFeaturedPodcastEpisode publication attestations", () => {
       await expect(
         syncFeaturedPodcastEpisode({
           baseUrl: "https://curio.example.test",
-          regenArt: true,
         }),
       ).rejects.toThrow("repair concatenation failed");
 
-      expect(mocks.fetchMutation).toHaveBeenCalledTimes(5);
+      expect(mocks.fetchMutation).toHaveBeenCalledTimes(3);
       await expect(
-        getAttestedWriteArgs(1, "save-record"),
-      ).resolves.toMatchObject({
-        ...edgeMetadata,
-        owner,
-        status: "pending",
-      });
-      await expect(
-        getAttestedWriteArgs(3, "save-record"),
-      ).resolves.toMatchObject({
-        ...edgeMetadata,
-        owner,
-        status: "failed",
-      });
-      await expect(
-        getAttestedWriteArgs(4, "finalize-job"),
+        getAttestedWriteArgs(2, "finalize-job"),
       ).resolves.toMatchObject({
         owner,
         status: "failed",

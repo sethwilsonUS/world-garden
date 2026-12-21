@@ -6,6 +6,7 @@ import {
   finalizeFeaturedEpisodeJob,
   generateUploadUrl,
   MAX_FEATURED_EPISODE_JOB_LEASE_MS,
+  refreshPublishedEpisodeArtwork,
   saveFeaturedEpisode,
   savePodcastShowAsset,
   upsertFeaturedEpisodeJob,
@@ -37,7 +38,22 @@ const createContext = (
 
   return {
     ctx: {
-      db: { query, insert, patch },
+      db: {
+        query,
+        insert,
+        patch,
+        system: {
+          get: async (_table: string, id: string) => {
+            if (id === "storage-1")
+              return { size: 4096, contentType: "audio/mpeg" };
+            if (id === "art-1")
+              return { size: 1024, contentType: "image/jpeg" };
+            if (id === "published")
+              return { size: 2048, contentType: "audio/mpeg" };
+            return null;
+          },
+        },
+      },
       storage: { generateUploadUrl },
     },
     first,
@@ -108,6 +124,8 @@ const writeCases = [
       title: "Featured article",
       narrationHash: "narration-hash",
       storageId: "storage-1",
+      artworkStorageId: "art-1",
+      byteLength: 4096,
       ...edgeMetadata,
       status: "ready" as const,
       publishedAt: 1_774_700_800_000,
@@ -121,6 +139,8 @@ const writeCases = [
       title: "Poisoned title",
       narrationHash: "narration-hash",
       storageId: "storage-1",
+      artworkStorageId: "art-1",
+      byteLength: 4096,
       ...edgeMetadata,
       status: "ready" as const,
       publishedAt: 1_774_700_800_000,
@@ -402,6 +422,111 @@ describe("Featured podcast publication writes", () => {
     },
   );
 
+  it.each(["pending", "failed", "ready"])(
+    "keeps a published episode's original date on a %s repair save",
+    async (status) => {
+      vi.stubEnv("TTS_QUOTA_BYPASS_SECRET", "publication-secret");
+      const args = {
+        featuredDate: "2026-07-26",
+        articleId: "article-1",
+        owner: "worker-1",
+        wikiPageId: "123",
+        slug: "featured-article",
+        title: "Featured article",
+        narrationHash: "new-narration-hash",
+        ...(status === "ready"
+          ? {
+              storageId: "storage-1",
+              artworkStorageId: "art-1",
+              byteLength: 4096,
+            }
+          : {}),
+        ...edgeMetadata,
+        status,
+        publishedAt: 5_000,
+      };
+      const attestation = await createPublicAudioWriteAttestation({
+        pipeline: "featured",
+        operation: "save-record",
+        args,
+      });
+      const original = {
+        _id: "episode-1",
+        status: "ready",
+        storageId: "published",
+        publishedAt: 1_000,
+        updatedAt: 2_000,
+      };
+      const { ctx, patch } = createContext([
+        {
+          status: "running",
+          leaseOwner: args.owner,
+          leaseExpiresAt: Date.now() + 60_000,
+        },
+        original,
+      ]);
+      await expect(
+        getHandler(saveFeaturedEpisode)(ctx, { ...args, attestation }),
+      ).resolves.toBe("episode-1");
+      if (status === "ready") {
+        expect(patch).toHaveBeenCalledWith(
+          "episode-1",
+          expect.objectContaining({
+            status: "ready",
+            storageId: "storage-1",
+            artworkStorageId: "art-1",
+            publishedAt: 1_000,
+            updatedAt: 2_000,
+          }),
+        );
+      } else {
+        expect(patch).not.toHaveBeenCalled();
+      }
+    },
+  );
+
+  it.each([
+    { storageId: "missing", artworkStorageId: "art-1", byteLength: 4096 },
+    { storageId: "storage-1", artworkStorageId: undefined, byteLength: 4096 },
+    { storageId: "storage-1", artworkStorageId: "missing", byteLength: 4096 },
+    { storageId: "storage-1", artworkStorageId: "art-1", byteLength: 5000 },
+  ])(
+    "rejects incomplete assets for a signed Featured repair with $artworkStorageId and $byteLength bytes",
+    async (assets) => {
+      vi.stubEnv("TTS_QUOTA_BYPASS_SECRET", "publication-secret");
+      const args = {
+        featuredDate: "2026-07-26",
+        articleId: "article-1",
+        owner: "worker-1",
+        wikiPageId: "123",
+        slug: "featured-article",
+        title: "Featured article",
+        narrationHash: "changed",
+        ...edgeMetadata,
+        ...assets,
+        status: "ready",
+        publishedAt: 1000,
+      };
+      const attestation = await createPublicAudioWriteAttestation({
+        pipeline: "featured",
+        operation: "save-record",
+        args,
+      });
+      const { ctx, patch } = createContext([
+        {
+          status: "running",
+          leaseOwner: args.owner,
+          leaseExpiresAt: Date.now() + 60_000,
+        },
+        { _id: "episode-1", status: "ready", storageId: "published" },
+      ]);
+      await expect(
+        getHandler(saveFeaturedEpisode)(ctx, { ...args, attestation }),
+      ).rejects.toThrow("complete audio and artwork");
+      expect(patch).not.toHaveBeenCalled();
+    },
+  );
+
   it("does not finalize an expired matching lease", async () => {
     vi.stubEnv("TTS_QUOTA_BYPASS_SECRET", "publication-secret");
     const args = {
@@ -456,4 +581,111 @@ describe("Featured podcast publication writes", () => {
       }),
     );
   });
+});
+
+describe("refreshing artwork on a published recording", () => {
+  const args = {
+    date: "2026-07-26",
+    owner: "worker-1",
+    sourceStorageId: "published",
+    sourceByteLength: 2048,
+    storageId: "storage-1",
+    artworkStorageId: "art-1",
+    artworkVersion: 2,
+    byteLength: 4096,
+  };
+  const lease = {
+    status: "running",
+    leaseOwner: args.owner,
+    leaseExpiresAt: Number.MAX_SAFE_INTEGER,
+  };
+  const episode = {
+    _id: "episode-1",
+    status: "ready",
+    storageId: "published",
+    updatedAt: 1000,
+    voiceId: "marin",
+  };
+  it.each(["featured", "trending"] as const)(
+    "replaces only %s file pointers and artwork metadata",
+    async (pipeline) => {
+      vi.stubEnv("TTS_QUOTA_BYPASS_SECRET", "publication-secret");
+      const { ctx, patch } = createContext([lease, episode]);
+      const payload = { ...args, pipeline };
+      const attestation = await createPublicAudioWriteAttestation({
+        pipeline,
+        operation: "refresh-artwork",
+        args: payload,
+      });
+      await expect(
+        getHandler(refreshPublishedEpisodeArtwork)(ctx, {
+          ...payload,
+          attestation,
+        }),
+      ).resolves.toBe("episode-1");
+      expect(patch).toHaveBeenCalledWith("episode-1", {
+        storageId: "storage-1",
+        artworkStorageId: "art-1",
+        artworkVersion: 2,
+        byteLength: 4096,
+      });
+    },
+  );
+
+  it.each([
+    [
+      "expired lease",
+      { ...lease, leaseExpiresAt: 0 },
+      episode,
+      args,
+      "lease was lost",
+    ],
+    [
+      "newer repair",
+      lease,
+      { ...episode, storageId: "newer" },
+      args,
+      "recording changed",
+    ],
+    [
+      "unfinished episode",
+      lease,
+      { ...episode, status: "pending" },
+      args,
+      "recording changed",
+    ],
+    [
+      "partial recording",
+      lease,
+      episode,
+      { ...args, sourceByteLength: 8 },
+      "complete published recording",
+    ],
+    [
+      "missing artwork",
+      lease,
+      episode,
+      { ...args, artworkStorageId: "missing" },
+      "complete audio and artwork",
+    ],
+  ] as const)(
+    "rejects artwork writes after %s",
+    async (_case, job, current, fields, message) => {
+      vi.stubEnv("TTS_QUOTA_BYPASS_SECRET", "publication-secret");
+      const { ctx, patch } = createContext([job, current]);
+      const payload = { ...fields, pipeline: "trending" };
+      const attestation = await createPublicAudioWriteAttestation({
+        pipeline: "trending",
+        operation: "refresh-artwork",
+        args: payload,
+      });
+      await expect(
+        getHandler(refreshPublishedEpisodeArtwork)(ctx, {
+          ...payload,
+          attestation,
+        }),
+      ).rejects.toThrow(message);
+      expect(patch).not.toHaveBeenCalled();
+    },
+  );
 });

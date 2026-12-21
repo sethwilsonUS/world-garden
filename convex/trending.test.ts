@@ -24,6 +24,15 @@ const getHandler = (registeredFunction: unknown) =>
     }
   )._handler;
 
+const system = {
+  get: async (_table: string, id: string) => {
+    if (id === "storage-1") return { size: 2048, contentType: "audio/mpeg" };
+    if (id === "mini-storage") return { size: 4096, contentType: "audio/mpeg" };
+    if (id === "art-1") return { size: 128, contentType: "image/png" };
+    return null;
+  },
+};
+
 afterEach(() => {
   vi.restoreAllMocks();
   vi.unstubAllEnvs();
@@ -303,60 +312,98 @@ describe("Trending publication write attestations", () => {
         { ...draftArgs, attestation: validAttestation },
       ),
     ).resolves.toBe("brief-1");
-    expect(patch).toHaveBeenCalledWith("brief-1", {
-      draftBrief,
-      updatedAt: 1_000,
-    });
+    // The feed uses updatedAt as the publication time.
+    expect(patch).toHaveBeenCalledWith("brief-1", { draftBrief });
   });
 
-  it("caches repair research only under the active publication lease", async () => {
-    vi.stubEnv("TTS_QUOTA_BYPASS_SECRET", "server-secret");
-    vi.spyOn(Date, "now").mockReturnValue(1_000);
-    const draftResearch = {
-      text: "Topic 1: Example\nTrigger: supported.",
-      sources: [{ title: "News", url: "https://news.example/story" }],
-      model: "gpt-6-luna",
-      briefPromptVersion: "trending-brief-deep-research-v1",
-      articleTitles: ["Example"],
-    };
-    const draftArgs = {
-      trendingDate: "2026-08-24",
-      owner: "worker-1",
-      draftResearch,
-    };
-    const attestation = await createPublicAudioWriteAttestation({
-      pipeline: "trending",
-      operation: "save-record",
-      args: draftArgs,
-    });
-    const query = vi.fn((table: string) => {
-      const chain = {
-        withIndex: vi.fn(() => chain),
-        first: vi.fn(async () =>
-          table === "trendingBriefJobs"
-            ? {
-                status: "running",
-                leaseOwner: "worker-1",
-                leaseExpiresAt: 60_000,
-              }
-            : { _id: "brief-1", status: "failed" },
-        ),
+  it.each(["failed", "ready"])(
+    "saves research on a %s brief without republishing it",
+    async (status) => {
+      vi.stubEnv("TTS_QUOTA_BYPASS_SECRET", "server-secret");
+      vi.spyOn(Date, "now").mockReturnValue(1_000);
+      const draftResearch = {
+        text: "Topic 1: Example\nTrigger: supported.",
+        sources: [{ title: "News", url: "https://news.example/story" }],
+        model: "gpt-6-luna",
+        briefPromptVersion: "trending-brief-deep-research-v1",
+        articleTitles: ["Example"],
       };
-      return chain;
-    });
-    const patch = vi.fn();
+      const draftArgs = {
+        trendingDate: "2026-08-24",
+        owner: "worker-1",
+        draftResearch,
+      };
+      const attestation = await createPublicAudioWriteAttestation({
+        pipeline: "trending",
+        operation: "save-record",
+        args: draftArgs,
+      });
+      const query = vi.fn((table: string) => {
+        const chain = {
+          withIndex: vi.fn(() => chain),
+          first: vi.fn(async () =>
+            table === "trendingBriefJobs"
+              ? {
+                  status: "running",
+                  leaseOwner: "worker-1",
+                  leaseExpiresAt: 60_000,
+                }
+              : { _id: "brief-1", status },
+          ),
+        };
+        return chain;
+      });
+      const patch = vi.fn();
 
-    await expect(
-      getHandler(saveTrendingBriefResearchDraft)(
-        { db: { query, patch } },
-        { ...draftArgs, attestation },
-      ),
-    ).resolves.toBe("brief-1");
-    expect(patch).toHaveBeenCalledWith("brief-1", {
-      draftResearch,
-      updatedAt: 1_000,
-    });
-  });
+      await expect(
+        getHandler(saveTrendingBriefResearchDraft)(
+          { db: { query, patch } },
+          { ...draftArgs, attestation },
+        ),
+      ).resolves.toBe("brief-1");
+      expect(patch).toHaveBeenCalledWith("brief-1", {
+        draftResearch,
+        ...(status === "ready" ? {} : { updatedAt: 1_000 }),
+      });
+    },
+  );
+
+  it.each(["pending", "failed"])(
+    "ignores a %s save over a published brief",
+    async (status) => {
+      vi.stubEnv("TTS_QUOTA_BYPASS_SECRET", "server-secret");
+      const args = { trendingDate: "2026-07-26", owner: "worker-1", status };
+      const attestation = await createPublicAudioWriteAttestation({
+        pipeline: "trending",
+        operation: "save-record",
+        args,
+      });
+      const episode = {
+        _id: "brief-1",
+        status: "ready",
+        storageId: "original",
+        updatedAt: 1_000,
+      };
+      const job = {
+        status: "running",
+        leaseOwner: args.owner,
+        leaseExpiresAt: Date.now() + 60_000,
+      };
+      const query = (table: string) => ({
+        withIndex: () => ({
+          first: async () => (table === "trendingBriefJobs" ? job : episode),
+        }),
+      });
+      const patch = vi.fn();
+      await expect(
+        getHandler(saveTrendingBrief)(
+          { db: { query, patch } },
+          { ...args, attestation },
+        ),
+      ).resolves.toBe("brief-1");
+      expect(patch).not.toHaveBeenCalled();
+    },
+  );
 
   it("accepts exact Trending Mini metadata and rejects Edge for new ready publication", async () => {
     vi.stubEnv("TTS_QUOTA_BYPASS_SECRET", "server-secret");
@@ -369,6 +416,8 @@ describe("Trending publication write attestations", () => {
       owner: "worker-1",
       status: "ready" as const,
       storageId: "storage-1",
+      artworkStorageId: "art-1",
+      byteLength: 2048,
       provider: mini.provider,
       ttsModel: mini.model,
       voiceId: mini.voiceId,
@@ -434,9 +483,25 @@ describe("Trending publication write attestations", () => {
       return chain;
     });
 
+    const missingArt = { ...saveArgs, artworkStorageId: "missing-art" };
     await expect(
       handler(
-        { db: { query: matchingQuery, insert, patch } },
+        { db: { query: matchingQuery, insert, patch, system } },
+        {
+          ...missingArt,
+          attestation: await createPublicAudioWriteAttestation({
+            pipeline: "trending",
+            operation: "save-record",
+            args: missingArt,
+          }),
+        },
+      ),
+    ).rejects.toThrow("complete audio and artwork");
+    expect(insert).not.toHaveBeenCalled();
+
+    await expect(
+      handler(
+        { db: { query: matchingQuery, insert, patch, system } },
         { ...saveArgs, attestation: staleAttestation },
       ),
     ).resolves.toBeUndefined();
@@ -464,6 +529,7 @@ describe("Trending publication write attestations", () => {
       owner: "worker-1",
       status: "ready" as const,
       storageId: "storage-1",
+      artworkStorageId: "art-1",
       durationSeconds: 12,
       byteLength: 2_048,
       provider: mini.provider,
@@ -500,7 +566,12 @@ describe("Trending publication write attestations", () => {
     await expect(
       getHandler(saveTrendingBrief)(
         {
-          db: { query, insert: vi.fn(async () => "brief-1"), patch: vi.fn() },
+          db: {
+            query,
+            insert: vi.fn(async () => "brief-1"),
+            patch: vi.fn(),
+            system,
+          },
           scheduler: { runAfter },
         },
         { ...saveArgs, attestation },
@@ -523,7 +594,7 @@ describe("Trending publication write attestations", () => {
     });
   });
 
-  it("preserves a historical Edge variant and clears the committed replacement draft", async () => {
+  it("preserves the original RSS date and historical variant when committing the replacement draft", async () => {
     vi.stubEnv("TTS_QUOTA_BYPASS_SECRET", "server-secret");
     const mini = {
       ...getTrendingTtsMetadata(),
@@ -536,6 +607,7 @@ describe("Trending publication write attestations", () => {
       owner: "worker-1",
       status: "ready" as const,
       storageId: "mini-storage",
+      artworkStorageId: "art-1",
       durationSeconds: 120,
       byteLength: 4_096,
       provider: mini.provider,
@@ -562,6 +634,8 @@ describe("Trending publication write attestations", () => {
               }
             : {
                 _id: "brief-1",
+                status: "ready",
+                updatedAt: 1_700_000_000_000,
                 draftBrief: {
                   headline: "Replacement headline",
                   summary: "Replacement summary",
@@ -593,13 +667,14 @@ describe("Trending publication write attestations", () => {
 
     await expect(
       getHandler(saveTrendingBrief)(
-        { db: { query, insert: vi.fn(), patch } },
+        { db: { query, insert: vi.fn(), patch, system } },
         { ...saveArgs, attestation },
       ),
     ).resolves.toBe("brief-1");
     expect(patch).toHaveBeenCalledWith(
       "brief-1",
       expect.objectContaining({
+        updatedAt: 1_700_000_000_000,
         audioVariants: [
           expect.objectContaining({
             storageId: "edge-storage",
@@ -644,6 +719,8 @@ describe("Trending publication write attestations", () => {
     const first = vi.fn(async () => ({
       _id: "job-1",
       leaseOwner: "worker-1",
+      status: "running",
+      leaseExpiresAt: Date.now() + 60_000,
     }));
     const query = vi.fn(() => {
       const chain = {
@@ -660,6 +737,17 @@ describe("Trending publication write attestations", () => {
       handler(ctx, { ...finalizeArgs, attestation: tamperedAttestation }),
     ).rejects.toThrow("A valid server attestation is required");
     expect(query).not.toHaveBeenCalled();
+
+    first.mockResolvedValueOnce({
+      _id: "job-1",
+      leaseOwner: "worker-1",
+      status: "running",
+      leaseExpiresAt: Date.now() - 1,
+    });
+    await expect(
+      handler(ctx, { ...finalizeArgs, attestation: validAttestation }),
+    ).resolves.toEqual({ updated: false });
+    expect(patch).not.toHaveBeenCalled();
 
     await expect(
       handler(ctx, { ...finalizeArgs, attestation: validAttestation }),
