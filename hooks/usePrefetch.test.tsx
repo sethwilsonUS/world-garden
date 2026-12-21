@@ -433,6 +433,120 @@ describe("article audio prefetch", () => {
     expect(audio.play).toHaveBeenCalledTimes(2);
   });
 
+  it("rejoins a cold Play All after Stop without duplicating live section requests", async () => {
+    const { playAll, audio } = await renderPlayer("Eastfold");
+    const gate = Promise.withResolvers<void>();
+    const requests: string[] = [];
+    const signals: AbortSignal[] = [];
+    vi.mocked(fetch).mockImplementation(async (_url, init) => {
+      const { sectionKey } = JSON.parse(String(init?.body));
+      requests.push(sectionKey);
+      const signal = init?.signal;
+      if (!signal) throw new Error("Section requests need a deadline");
+      signals.push(signal);
+      await gate.promise;
+      signal.throwIfAborted();
+      return respondWithAudio();
+    });
+
+    await act(async () => playAll.click());
+    const initialWindow = ["summary", "section-0", "section-1"];
+    expect(requests).toEqual(initialWindow);
+    await act(async () => playAll.click()); // Stop while loading.
+    expect(playAll.textContent).toContain("Play all");
+    await act(async () => playAll.click());
+    expect(requests).toEqual(initialWindow);
+    expect(signals.every((signal) => !signal.aborted)).toBe(true);
+    await act(async () => gate.resolve());
+    expect(audio.play).toHaveBeenCalledOnce();
+    await act(async () => {
+      audio.dispatchEvent(new Event("ended"));
+    });
+    expect(audio.play).toHaveBeenCalledTimes(2);
+    expect(requests).toEqual([...initialWindow, "section-2"]);
+  });
+
+  it("drops timed-out work while stopped and lets a later Play All start fresh", async () => {
+    vi.useFakeTimers();
+    try {
+      vi.stubEnv("NEXT_PUBLIC_ARTICLE_SECTION_AUDIO_TIMEOUT_MS", "25");
+      const { playAll, audio } = await renderPlayer("Edoras");
+      const signals: AbortSignal[] = [];
+      vi.mocked(fetch).mockImplementation(async (_url, init) => {
+        const signal = init?.signal;
+        if (!signal) throw new Error("Section requests need a deadline");
+        signals.push(signal);
+        return new Promise<Response>((_, reject) => {
+          signal.addEventListener("abort", () => reject(signal.reason));
+        });
+      });
+      await act(async () => playAll.click());
+      await act(async () => playAll.click());
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(25);
+      });
+      expect(signals).toHaveLength(3);
+      expect(signals.every((signal) => signal.aborted)).toBe(true);
+      expect(container.querySelector("output")?.textContent).toBe("");
+      expect(audio.play).not.toHaveBeenCalled();
+
+      vi.mocked(fetch).mockClear().mockImplementation(respondWithAudio);
+      await act(async () => playAll.click());
+      expect(fetch).toHaveBeenCalledTimes(3);
+      expect(audio.play).toHaveBeenCalledOnce();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("rejoins a pending summary after the listener switches to a section and back", async () => {
+    const { summary, firstSection, audio } = await renderPlayer("Snowbourn");
+    const gate = Promise.withResolvers<void>();
+    const requests: string[] = [];
+    vi.mocked(fetch).mockImplementation(async (_url, init) => {
+      requests.push(JSON.parse(String(init?.body)).sectionKey);
+      await gate.promise;
+      return respondWithAudio();
+    });
+    await act(async () => summary.click());
+    await act(async () => firstSection.click());
+    await act(async () => summary.click());
+    await act(async () => gate.resolve());
+    expect(requests).toEqual(["summary", "section-0"]);
+    expect(audio.play).toHaveBeenCalledOnce();
+  });
+
+  it("waits for Retry after a rejoined foreground request fails", async () => {
+    const { playAll, audio } = await renderPlayer("Westfold");
+    const summary = Promise.withResolvers<Response>();
+    const requests: string[] = [];
+    vi.mocked(fetch).mockImplementation(async (_url, init) => {
+      const { sectionKey } = JSON.parse(String(init?.body));
+      requests.push(sectionKey);
+      if (requests.length === 1) return summary.promise;
+      return respondWithAudio();
+    });
+    await act(async () => playAll.click());
+    await act(async () => playAll.click());
+    await act(async () => playAll.click());
+    await act(async () =>
+      summary.resolve(
+        Response.json({ error: "Try again in 42 seconds." }, { status: 429 }),
+      ),
+    );
+    expect(requests).toEqual(["summary", "section-0", "section-1"]);
+    expect(container.querySelector("output")?.textContent).toBe(
+      "Try again in 42 seconds.",
+    );
+    expect(audio.play).not.toHaveBeenCalled();
+    await act(async () =>
+      container.querySelector<HTMLButtonElement>("#retry-listening")!.click(),
+    );
+    expect(requests).toEqual(["summary", "section-0", "section-1", "summary"]);
+    expect(audio.play).toHaveBeenCalledOnce();
+    expect(container.querySelector("output")?.textContent).toBe("");
+  });
+
   it("tries fast-failing lookahead once per Play All run and leaves playback and Retry available", async () => {
     const summary = Promise.withResolvers<Response>();
     const requests: string[] = [];

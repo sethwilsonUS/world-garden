@@ -213,9 +213,10 @@ export const useArticleAudioController = ({
   const pendingAutoPlay = useRef(false);
   const [warmRegion, setWarmRegion] = useState<HTMLDivElement | null>(null);
   const viewportWarmedArticleKey = useRef<string | null>(null);
-  const activeAudioRequestKey = useRef<string | null>(null);
   const slowLoadingTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const ttsCache = useRef<Map<string, TtsAudioUrlResult>>(new Map());
+  // Stop and navigation invalidate playback via requestId. Keep pending
+  // public clips joinable until their deadline, failure or a narration change.
   const ttsRequestCache = useRef(createAudioRequestCache());
   const refreshRequired = useRef<ArticleNarrationChangedError | null>(null);
   const seededStartupPath = useRef<Map<string, AudioStartupPath>>(new Map());
@@ -293,13 +294,6 @@ export const useArticleAudioController = ({
         clearTimeout(playbackRateTrackRef.current);
         playbackRateTrackRef.current = null;
       }
-      if (activeAudioRequestKey.current) {
-        clearAudioRequest(
-          ttsRequestCache.current,
-          activeAudioRequestKey.current,
-        );
-      }
-      activeAudioRequestKey.current = null;
       pendingAutoPlay.current = false;
     },
     [clearSlowLoadingTimer],
@@ -714,7 +708,6 @@ export const useArticleAudioController = ({
       refreshRequired.current = null;
       seededStartupPath.current.clear();
       playAllQueue.current = [];
-      activeAudioRequestKey.current = null;
       pendingAutoPlay.current = false;
       viewportWarmedArticleKey.current = null;
       setTrackingSectionKey(null);
@@ -815,11 +808,6 @@ export const useArticleAudioController = ({
         setPausedForOtherMedia(false);
         claimPlayback?.();
       }
-      const previousRequestKey = activeAudioRequestKey.current;
-      if (previousRequestKey && previousRequestKey !== sectionKey) {
-        clearAudioRequest(ttsRequestCache.current, previousRequestKey);
-      }
-      activeAudioRequestKey.current = sectionKey;
       const replaceBrokenAudio =
         source === "retry" && failedMedia?.sectionKey === sectionKey;
       if (!replaceBrokenAudio) setFailedMedia(null);
@@ -886,8 +874,7 @@ export const useArticleAudioController = ({
       const prefetchedAudio = replaceBrokenAudio
         ? null
         : getPrefetchedAudio(sectionKey);
-      // Lookahead already has the section request's own deadline. Join it
-      // through completion rather than charging again after a short wait.
+      // Both lookahead and a previous Play have their own deadline.
       const inflightAudio =
         replaceBrokenAudio || prefetchedAudio
           ? null
@@ -962,7 +949,6 @@ export const useArticleAudioController = ({
       return;
     }
 
-    activeAudioRequestKey.current = null;
     pendingAutoPlay.current = false;
     setTrackingSectionKey(null);
     resetAudioPlayback();
@@ -994,10 +980,6 @@ export const useArticleAudioController = ({
 
   const handleStopPlayAll = useCallback(() => {
     requestId.current += 1;
-    if (activeAudioRequestKey.current) {
-      clearAudioRequest(ttsRequestCache.current, activeAudioRequestKey.current);
-    }
-    activeAudioRequestKey.current = null;
     playAllQueue.current = [];
     pendingAutoPlay.current = false;
     setTrackingSectionKey(null);
@@ -1008,10 +990,6 @@ export const useArticleAudioController = ({
   const handleSkipSection = useCallback(() => {
     if (!isPlayingAll) return;
     requestId.current += 1;
-    if (activeAudioRequestKey.current) {
-      clearAudioRequest(ttsRequestCache.current, activeAudioRequestKey.current);
-    }
-    activeAudioRequestKey.current = null;
     pendingAutoPlay.current = false;
     clearSlowLoadingTimer();
     // Skipping is an explicit request to hear this article again.
@@ -1049,13 +1027,6 @@ export const useArticleAudioController = ({
       const target = narrationTracks[trackIndex];
       if (!target) return;
       requestId.current += 1;
-      if (activeAudioRequestKey.current) {
-        clearAudioRequest(
-          ttsRequestCache.current,
-          activeAudioRequestKey.current,
-        );
-      }
-      activeAudioRequestKey.current = null;
       pendingAutoPlay.current = false;
       clearSlowLoadingTimer();
       // Choosing a section is an explicit request to hear this article.
