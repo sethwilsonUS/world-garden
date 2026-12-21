@@ -224,6 +224,29 @@ describe("NowPlayingBar", () => {
     expect(duplicateAnnouncement()).toBeNull();
   });
 
+  it("hands focus to Retry if the next requested section also fails immediately", () => {
+    const failed = makeProps({
+      playback: playback({ mode: "play_all", status: "error" }),
+      error: "Play all paused at History. Audio playback failed.",
+      onRetry: vi.fn(),
+    });
+    act(() => root.render(<NowPlayingBar {...failed} />));
+    const skip = button(container, "Skip History");
+    skip.focus();
+    act(() => skip.click());
+    act(() =>
+      root.render(
+        <NowPlayingBar
+          {...failed}
+          playback={{ ...failed.playback, sectionKey: "section-1", sectionIdx: 1 }}
+          sectionTitle="Legacy"
+          error="Play all paused at Legacy. Audio playback failed."
+        />,
+      ),
+    );
+    expect(document.activeElement).toBe(button(container, "Retry Legacy"));
+  });
+
   it("moves focus from a disabled seek control to Retry without stealing outside focus", () => {
     const props = makeProps({
       playback: playback({ mode: "play_all" }),

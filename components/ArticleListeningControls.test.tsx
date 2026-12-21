@@ -128,6 +128,23 @@ describe("Article listening controls keyboard focus", () => {
     expect(document.activeElement).toBe(skip);
   });
 
+  it("focuses Retry when skipping directly into another failed section", () => {
+    render({
+      playback: {
+        ...playing,
+        status: "error",
+        sectionKey: "summary",
+        sectionIdx: null,
+        label: "Summary",
+      },
+    });
+    const skip = control("Skip Summary");
+    skip.focus();
+    act(() => skip.click());
+    render({ playback: { ...playing, status: "error" } });
+    expect(document.activeElement).toBe(control("Retry History"));
+  });
+
   it("hands focus from the pending download to its ready link", () => {
     render({ downloading: true, downloadStatus: "queued" });
     const pending = control("Queued article download");

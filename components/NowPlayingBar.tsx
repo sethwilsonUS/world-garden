@@ -233,7 +233,7 @@ export const NowPlayingBar = ({
     ) {
       primaryRef.current?.focus();
     }
-  }, [playback.status, error, navigation?.canGoToNext]);
+  }, [playback.status, playback.sectionKey, error, navigation?.canGoToNext]);
 
   useLayoutEffect(() => {
     // A route unmount never runs this update. An outside control keeps focus.
@@ -445,6 +445,7 @@ export const NowPlayingBar = ({
             </button>
             {playAllFailed && canGoToNext && (
               <button
+                key={playback.sectionKey}
                 type="button"
                 aria-label={`Skip ${displayTitle}`}
                 className={controlClass}

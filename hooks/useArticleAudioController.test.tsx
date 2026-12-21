@@ -1133,7 +1133,9 @@ describe("useArticleAudioController", () => {
     expect(controller().state.finishedPlaying).toBe(false);
     expect(controller().state.navigation.next).toBeNull();
 
+    mocks.claimPlayback.mockClear();
     await act(async () => controller().actions.skipSection());
+    expect(mocks.claimPlayback).not.toHaveBeenCalled();
     expect(controller().state.playback.status).toBe("idle");
     expect(controller().state.finishedPlaying).toBe(false);
     expect(controller().state.error).toBeNull();

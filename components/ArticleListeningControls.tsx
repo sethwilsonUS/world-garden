@@ -308,7 +308,7 @@ export const ArticleListeningControls = ({
 
         {isPlayingAll && (!summaryOnly || failedSection) && onSkipSection && (
           <button
-            key={failedSection ? "skip-failed" : "skip"}
+            key={failedSection ? playback.sectionKey : "skip"}
             type="button"
             ref={retainActionFocus}
             onClick={onSkipSection}
