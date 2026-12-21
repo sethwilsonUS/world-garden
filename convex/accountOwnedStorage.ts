@@ -110,8 +110,16 @@ export const sweepAccountOwnedStorageOrphansForCtx = async (
       .first();
     // A worker can die after registering a private upload but before
     // publishing it. The ledger alone cannot establish that it became ready.
+    // A prior voice may survive as a non-primary playlist variant.
+    const episodeId =
+      ledger?.kind === "personal_playlist_episode"
+        ? ctx.db.normalizeId("personalPlaylistEpisodes", ledger.parentId)
+        : null;
+    const episode = episodeId ? await ctx.db.get(episodeId) : null;
     if (
-      (ledger && ledger.kind !== "article_audio_export") ||
+      episode?.audioVariants?.some(
+        (variant) => variant.storageId === file._id,
+      ) ||
       (await isPublishedArticleAudioForCtx(ctx, file._id))
     ) {
       preserved += 1;

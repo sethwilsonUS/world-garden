@@ -656,7 +656,11 @@ describe("article audio export worker leases", () => {
     const db = {
       get: vi.fn(async () => currentRecord),
       query: vi.fn((tableName: string) => {
-        if (tableName === "sectionAudio" || tableName === "articleAudioExports")
+        if (
+          tableName === "personalPlaylistEpisodes" ||
+          tableName === "sectionAudio" ||
+          tableName === "articleAudioExports"
+        )
           return createEmptyOwnedStorageQueryChain();
         if (tableName === "accountOwnedStorage") {
           return createEmptyOwnedStorageQueryChain();
@@ -1052,7 +1056,11 @@ describe("article audio export worker leases", () => {
       if (tableName === "accountDeletionRequests") {
         return createAccountDeletionQueryChain([viewerTokenIdentifier]);
       }
-      if (tableName === "sectionAudio" || tableName === "articleAudioExports")
+      if (
+        tableName === "personalPlaylistEpisodes" ||
+        tableName === "sectionAudio" ||
+        tableName === "articleAudioExports"
+      )
         return createEmptyOwnedStorageQueryChain();
       if (tableName === "accountOwnedStorage") {
         return createOwnedStorageQueryChain([
@@ -1121,7 +1129,11 @@ describe("article audio export worker leases", () => {
       if (tableName === "accountDeletionRequests") {
         return createAccountDeletionQueryChain();
       }
-      if (tableName === "sectionAudio" || tableName === "accountOwnedStorage") {
+      if (
+        tableName === "personalPlaylistEpisodes" ||
+        tableName === "sectionAudio" ||
+        tableName === "accountOwnedStorage"
+      ) {
         return createEmptyOwnedStorageQueryChain();
       }
       if (tableName === "articleAudioExports") {
@@ -1364,7 +1376,11 @@ describe("article audio export worker leases", () => {
       if (tableName === "accountDeletionRequests") {
         return createAccountDeletionQueryChain([viewerTokenIdentifier]);
       }
-      if (tableName === "sectionAudio" || tableName === "articleAudioExports")
+      if (
+        tableName === "personalPlaylistEpisodes" ||
+        tableName === "sectionAudio" ||
+        tableName === "articleAudioExports"
+      )
         return createEmptyOwnedStorageQueryChain();
       if (tableName === "accountOwnedStorage") {
         return createEmptyOwnedStorageQueryChain();
@@ -1998,6 +2014,7 @@ describe("getArticleAudioExportForServer", () => {
       articleId: article._id,
       clientId: "client-1",
       title: article.title,
+      byteLength: 123,
       status: "ready",
       storageId: "storage-openai",
       narrationHash: buildArticleNarrationHash(article as never),
@@ -2038,6 +2055,7 @@ describe("getArticleAudioExportForServer", () => {
     ).resolves.toEqual({
       _id: "export-1",
       title: "Owner-only article",
+      byteLength: 123,
       status: "ready",
       access: "owner",
       ttsProvider: "openai",

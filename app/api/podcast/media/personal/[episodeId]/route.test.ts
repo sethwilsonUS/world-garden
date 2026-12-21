@@ -41,6 +41,7 @@ describe("GET /api/podcast/media/personal/[episodeId]", () => {
 
   afterEach(() => {
     vi.useRealTimers();
+    vi.restoreAllMocks();
     vi.unstubAllGlobals();
   });
 
@@ -242,6 +243,71 @@ describe("GET /api/podcast/media/personal/[episodeId]", () => {
     ]);
   });
 
+  it.each([20, 18_000])(
+    "streams the final %i bytes with one authorized storage request",
+    async (suffix) => {
+      const byteLength = 5_866_294;
+      const start = byteLength - suffix;
+      fetchMutation.mockResolvedValue({
+        title: "Mars",
+        audioUrl: "https://storage.example/private.mp3",
+        byteLength,
+      });
+      const data = new Uint8Array(suffix).fill(42);
+      upstreamFetch.mockResolvedValue(
+        new Response(data, {
+          status: 206,
+          headers: {
+            "Content-Range": `bytes ${start}-5866293/${byteLength}`,
+            "Content-Length": String(suffix),
+            "Content-Type": "application/vnd.curiogarden.account-audio",
+          },
+        }),
+      );
+      const { GET } = await import("./route");
+      const response = await GET(
+        new NextRequest(
+          `https://curiogarden.org/api/podcast/media/personal/episode-1?token=${VALID_FEED_TOKEN}`,
+          { headers: { Range: `bytes=-${suffix}`, Cookie: "private" } },
+        ),
+        { params: Promise.resolve({ episodeId: "episode-1" }) },
+      );
+      expect(fetchMutation).toHaveBeenCalledOnce();
+      expect(upstreamFetch).toHaveBeenCalledOnce();
+      expect([...upstreamFetch.mock.calls[0][1].headers]).toEqual([
+        ["range", `bytes=${start}-5866293`],
+      ]);
+      expect(response.status).toBe(206);
+      expect(response.headers.get("Content-Type")).toBe("audio/mpeg");
+      expectPrivateMediaHeaders(response);
+      expect(Buffer.from(await response.arrayBuffer())).toEqual(
+        Buffer.from(data),
+      );
+    },
+  );
+
+  it("rejects a seek beyond the authorized episode without contacting storage", async () => {
+    fetchMutation.mockResolvedValue({
+      title: "Mars",
+      audioUrl: "https://storage.example/private.mp3",
+      byteLength: 5_866_294,
+    });
+    const { GET } = await import("./route");
+    const response = await GET(
+      new NextRequest(
+        `https://curiogarden.org/api/podcast/media/personal/episode-1?token=${VALID_FEED_TOKEN}&download=1`,
+        { headers: { Range: "bytes=5866304-" } },
+      ),
+      { params: Promise.resolve({ episodeId: "episode-1" }) },
+    );
+    expect(fetchMutation).toHaveBeenCalledOnce();
+    expect(upstreamFetch).not.toHaveBeenCalled();
+    expect(response.status).toBe(416);
+    expect(response.headers.get("Content-Range")).toBe("bytes */5866294");
+    expect(response.body).toBeNull();
+    expectPrivateMediaHeaders(response);
+  });
+
   it("rechecks the token before every request and skips storage after revocation", async () => {
     fetchMutation
       .mockResolvedValueOnce({
@@ -266,7 +332,7 @@ describe("GET /api/podcast/media/personal/[episodeId]", () => {
       routeContext,
     );
     const afterRevocation = await GET(
-      new NextRequest(requestUrl),
+      new NextRequest(requestUrl, { headers: { Range: "bytes=-20" } }),
       routeContext,
     );
 
@@ -282,9 +348,12 @@ describe("GET /api/podcast/media/personal/[episodeId]", () => {
     expect(upstreamFetch).toHaveBeenCalledTimes(1);
   });
 
-  it("does not expose backend failures", async () => {
+  it("keeps backend details and URLs out of responses and logs", async () => {
+    const log = vi.spyOn(console, "error").mockImplementation(() => {});
     fetchMutation.mockRejectedValue(
-      new Error("Convex deployment and storage internals"),
+      new Error(
+        "Convex deployment https://storage.example/private?token=secret",
+      ),
     );
 
     const { GET } = await import("./route");
@@ -299,6 +368,12 @@ describe("GET /api/podcast/media/personal/[episodeId]", () => {
     expect(response.status).toBe(500);
     expect(body).toContain("Personal podcast audio is unavailable");
     expect(body).not.toContain("Convex deployment");
+    expect(JSON.stringify(log.mock.calls)).not.toMatch(
+      /storage\.example|secret|Convex deployment/,
+    );
+    expect(log.mock.calls.flat().some((arg) => arg instanceof Error)).toBe(
+      false,
+    );
     expectPrivateMediaHeaders(response);
   });
 

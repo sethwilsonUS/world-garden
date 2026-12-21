@@ -61,7 +61,10 @@ const mockReadyEdgeExport = () => {
     });
 };
 
-const mockReadyPrivateExport = (provider: "openai" | "edge" = "openai") => {
+const mockReadyPrivateExport = (
+  provider: "openai" | "edge" = "openai",
+  byteLength?: number,
+) => {
   mocks.fetchQuery.mockResolvedValueOnce({
     exportId: "export-1",
     ttsCacheKey:
@@ -76,6 +79,7 @@ const mockReadyPrivateExport = (provider: "openai" | "edge" = "openai") => {
     status: "ready",
     ttsProvider: provider,
     access: "owner",
+    byteLength,
     audioUrl: "https://storage.example.com/private-export.mp3",
   });
 };
@@ -264,6 +268,36 @@ describe("article audio export download route", () => {
       ]);
     },
   );
+
+  it("normalizes an owned suffix download after authorizing the export", async () => {
+    mocks.auth.mockResolvedValue({
+      userId: "user-1",
+      getToken: mocks.getToken,
+    });
+    mocks.getToken.mockResolvedValue("convex-jwt");
+    mockReadyPrivateExport("edge", 50);
+    const upstream = vi
+      .spyOn(globalThis, "fetch")
+      .mockResolvedValue(
+        new Response("hello", {
+          status: 206,
+          headers: { "Content-Range": "bytes 45-49/50", "Content-Length": "5" },
+        }),
+      );
+    const response = await GET(
+      request("export-1?download=1", { headers: { Range: "bytes=-5" } }),
+      context(),
+    );
+    expect(mocks.fetchMutation).toHaveBeenCalledOnce();
+    expect(upstream).toHaveBeenCalledOnce();
+    expect([...new Headers(upstream.mock.calls[0][1]?.headers)]).toEqual([
+      ["range", "bytes=45-49"],
+    ]);
+    expect(response.status).toBe(206);
+    expect(response.headers.get("Cache-Control")).toBe("private, no-store");
+    expect(response.headers.get("Content-Disposition")).toContain("attachment");
+    expect(await response.text()).toBe("hello");
+  });
 
   it("keeps the private storage error body out of rejected range responses", async () => {
     mocks.auth.mockResolvedValue({

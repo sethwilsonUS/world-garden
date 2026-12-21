@@ -307,11 +307,15 @@ export default defineSchema({
     ttsNormVersion: v.optional(v.string()),
     audioVariants: v.optional(v.array(ttsAudioVariant)),
     lastError: v.optional(v.string()),
+    recoveryWorkerId: v.optional(v.id("_scheduled_functions")),
     leaseOwner: v.optional(v.string()),
     leaseExpiresAt: v.optional(v.number()),
     createdAt: v.number(),
     updatedAt: v.number(),
   })
+    .index("by_storageId", ["storageId"])
+    .index("by_recovery", ["status", "removedAt", "leaseExpiresAt"])
+    .index("by_viewer_queue", ["viewerTokenIdentifier", "removedAt", "status"])
     .index("by_viewerTokenIdentifier", ["viewerTokenIdentifier"])
     .index("by_viewerTokenIdentifier_articleId", [
       "viewerTokenIdentifier",
@@ -1315,6 +1319,8 @@ export default defineSchema({
     viewerTokenIdentifier: v.string(),
     storageId: v.id("_storage"),
     kind: accountOwnedStorageKind,
+    // A stale worker must never discard a new upload for the same episode.
+    playlistLeaseOwner: v.optional(v.string()),
     parentId: v.string(),
     createdAt: v.number(),
     updatedAt: v.number(),

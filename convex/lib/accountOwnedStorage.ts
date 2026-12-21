@@ -18,6 +18,7 @@ export type RegisterAccountOwnedStorageArgs = {
   viewerTokenIdentifier: string;
   storageId: Id<"_storage">;
   kind: AccountOwnedStorageKind;
+  playlistLeaseOwner?: string;
   parentId: string;
 };
 
@@ -34,7 +35,7 @@ export const isPublishedArticleAudioForCtx = async (
   ctx: Pick<MutationCtx, "db">,
   storageId: Id<"_storage">,
 ): Promise<boolean> => {
-  const [clip, download] = await Promise.all([
+  const [clip, download, episode] = await Promise.all([
     ctx.db
       .query("sectionAudio")
       .withIndex("by_storageId", (q) => q.eq("storageId", storageId))
@@ -43,8 +44,12 @@ export const isPublishedArticleAudioForCtx = async (
       .query("articleAudioExports")
       .withIndex("by_storageId", (q) => q.eq("storageId", storageId))
       .first(),
+    ctx.db
+      .query("personalPlaylistEpisodes")
+      .withIndex("by_storageId", (q) => q.eq("storageId", storageId))
+      .first(),
   ]);
-  return Boolean(clip || download);
+  return Boolean(clip || download || episode);
 };
 
 export const hasAccountOwnedAudioStorageMarkerForCtx = async (

@@ -17,6 +17,7 @@ import {
 type PersonalPlaylistEpisode = {
   title: string;
   audioUrl: string;
+  byteLength?: number;
 };
 
 const PERSONAL_PODCAST_MEDIA_UPSTREAM_TIMEOUT_MS = 15_000;
@@ -64,6 +65,7 @@ export const GET = async (
     const response = isPodcastDownloadRequest(req)
       ? await createPodcastAttachmentResponse({
           audioUrl: episode.audioUrl,
+          byteLength: episode.byteLength,
           title: episode.title,
           fallbackFilename: "personal-playlist-episode.mp3",
           cacheControl: PERSONAL_PODCAST_CACHE_CONTROL,
@@ -72,6 +74,7 @@ export const GET = async (
         })
       : await createPodcastInlineResponse({
           audioUrl: episode.audioUrl,
+          byteLength: episode.byteLength,
           cacheControl: PERSONAL_PODCAST_CACHE_CONTROL,
           request: req,
           upstreamTimeoutMs: PERSONAL_PODCAST_MEDIA_UPSTREAM_TIMEOUT_MS,
@@ -81,8 +84,7 @@ export const GET = async (
   } catch (error) {
     console.error(
       "[personal-podcast-media] Private episode request failed.",
-      { episodeId },
-      error,
+      error instanceof Error ? "Error" : typeof error,
     );
     return NextResponse.json(
       { error: "Personal podcast audio is unavailable" },

@@ -1,6 +1,7 @@
 // @vitest-environment jsdom
 
 import { act } from "react";
+import { ConvexError } from "convex/values";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { PrivateFeedAccessControls } from "./PrivateFeedAccessControls";
@@ -34,8 +35,8 @@ describe("PrivateFeedAccessControls", () => {
     feedStatus = "active",
     feedUrl = "https://curiogarden.org/api/podcast/personal.xml?token=private-token",
     isUpdating = false,
-    onRotate = vi.fn().mockResolvedValue(undefined),
-    onRevoke = vi.fn().mockResolvedValue(undefined),
+    onRotate = vi.fn().mockResolvedValue(true),
+    onRevoke = vi.fn().mockResolvedValue(true),
   }: Partial<Parameters<typeof PrivateFeedAccessControls>[0]> = {}) => {
     await act(async () => {
       root.render(
@@ -125,8 +126,8 @@ describe("PrivateFeedAccessControls", () => {
     let resolveRotation: (() => void) | undefined;
     const onRotate = vi.fn(
       () =>
-        new Promise<void>((resolve) => {
-          resolveRotation = resolve;
+        new Promise<boolean>((resolve) => {
+          resolveRotation = () => resolve(true);
         }),
     );
     await renderControls({ onRotate });
@@ -167,7 +168,7 @@ describe("PrivateFeedAccessControls", () => {
   });
 
   it("explains revocation, invokes it, and restores focus on completion", async () => {
-    const onRevoke = vi.fn().mockResolvedValue(undefined);
+    const onRevoke = vi.fn().mockResolvedValue(true);
     await renderControls({ onRevoke });
     const opener = findButton(container, "Turn off feed");
 
@@ -183,6 +184,19 @@ describe("PrivateFeedAccessControls", () => {
 
     expect(onRevoke).toHaveBeenCalledTimes(1);
     expect(document.activeElement).toBe(opener);
+  });
+
+  it("keeps the refresh instruction visible for a failed account check", async () => {
+    const refresh =
+      "Your playlist account has changed. Refresh the page and try again.";
+    const error = new ConvexError(refresh);
+    error.message = "[CONVEX] Server Error";
+    await renderControls({ onRevoke: vi.fn().mockRejectedValue(error) });
+    await act(async () => findButton(container, "Turn off feed").click());
+    await act(async () => findButton(container, "Yes, turn off feed").click());
+    expect(container.querySelector('[role="alert"]')?.textContent).toBe(
+      refresh,
+    );
   });
 
   it("creates a new feed directly and reports failures accessibly", async () => {

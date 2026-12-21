@@ -97,6 +97,7 @@ export const GET = async (
     if (isPodcastDownloadRequest(req)) {
       return await createPodcastAttachmentResponse({
         audioUrl: articleExport.audioUrl,
+        byteLength: articleExport.byteLength,
         title: articleExport.title,
         fallbackFilename: "article-audio-export.mp3",
         cacheControl,
@@ -107,6 +108,7 @@ export const GET = async (
     if (articleExport.access === "owner") {
       return await createPodcastInlineResponse({
         audioUrl: articleExport.audioUrl,
+        byteLength: articleExport.byteLength,
         cacheControl,
         request: req,
       });

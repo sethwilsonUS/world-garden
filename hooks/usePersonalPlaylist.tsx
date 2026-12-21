@@ -11,10 +11,12 @@ import {
   type ReactNode,
 } from "react";
 import { useAction, useConvexAuth, useMutation, useQuery } from "convex/react";
-import { ConvexError } from "convex/values";
+import {
+  PLAYLIST_FEED_FAILURES,
+  playlistErrorMessage,
+} from "@/lib/personal-playlist-messages";
 import { api } from "@/convex/_generated/api";
 import { type Id } from "@/convex/_generated/dataModel";
-import { getTtsMetadata, getTtsProfile } from "@/lib/tts-profile";
 
 const isLocal = process.env.NEXT_PUBLIC_LOCAL_MODE === "true";
 
@@ -51,8 +53,8 @@ type PersonalPlaylistContextValue = {
   isFeedUpdating: boolean;
   isLoaded: boolean;
   addBySlug: (args: { slug: string; title: string }) => Promise<void>;
-  rotateFeed: () => Promise<void>;
-  revokeFeed: () => Promise<void>;
+  rotateFeed: () => Promise<boolean>;
+  revokeFeed: () => Promise<boolean>;
   remove: (episodeId: string, title: string) => Promise<void>;
   moveUp: (episodeId: string, title: string) => Promise<void>;
   moveDown: (episodeId: string, title: string) => Promise<void>;
@@ -60,11 +62,6 @@ type PersonalPlaylistContextValue = {
   isAdding: (slug: string) => boolean;
   isInPlaylist: (slug: string) => boolean;
 };
-
-const queueErrorMessage = (error: unknown, fallback: string) =>
-  error instanceof ConvexError && typeof error.data === "string"
-    ? error.data
-    : fallback;
 
 const PersonalPlaylistContext =
   createContext<PersonalPlaylistContextValue | null>(null);
@@ -139,25 +136,29 @@ export const PersonalPlaylistProvider = ({
 }) => {
   const { isLoaded: isClerkLoaded, isSignedIn, userId, sessionId } = useAuth();
   const { isLoading: isConvexAuthLoading, isAuthenticated } = useConvexAuth();
-  const canUseAccountApi = Boolean(isSignedIn && isAuthenticated);
+  const expectedUserId =
+    isClerkLoaded &&
+    isSignedIn &&
+    !isConvexAuthLoading &&
+    isAuthenticated &&
+    userId
+      ? userId
+      : undefined;
+  const canUseAccountApi = expectedUserId !== undefined;
 
   const { addingSlugs, isFeedUpdating, politeMessage, alert, updateActivity } =
     usePlaylistActivity({ userId, sessionId, canUseAccountApi });
   const alertMessage = typeof alert === "string" ? alert : "";
   const visibleAlert =
     canUseAccountApi && typeof alert === "object" ? alert : null;
-  const personalPlaylistTtsMetadata = useMemo(
-    () => getTtsMetadata(getTtsProfile("openai")),
-    [],
-  );
 
   const entries = useQuery(
     api.personalPlaylist.listViewerPlaylistEpisodes,
-    canUseAccountApi ? {} : "skip",
+    canUseAccountApi ? { expectedUserId } : "skip",
   ) as PlaylistEntry[] | undefined;
   const feedState = useQuery(
     api.personalPlaylist.getViewerFeedState,
-    canUseAccountApi ? {} : "skip",
+    canUseAccountApi ? { expectedUserId } : "skip",
   ) as PersonalFeedState | undefined;
 
   const addEpisodeBySlug = useAction(
@@ -208,10 +209,7 @@ export const PersonalPlaylistProvider = ({
       }));
 
       try {
-        const result = await addEpisodeBySlug({
-          slug,
-          ttsMetadata: personalPlaylistTtsMetadata,
-        });
+        const result = await addEpisodeBySlug({ slug, expectedUserId });
 
         updateActivity({
           politeMessage: result.added
@@ -221,7 +219,7 @@ export const PersonalPlaylistProvider = ({
       } catch (error) {
         updateActivity({
           alert: {
-            message: queueErrorMessage(
+            message: playlistErrorMessage(
               error,
               `Could not add ${title} to your playlist.`,
             ),
@@ -239,134 +237,104 @@ export const PersonalPlaylistProvider = ({
     [
       addEpisodeBySlug,
       canUseAccountApi,
+      expectedUserId,
       isSignedIn,
       updateActivity,
-      personalPlaylistTtsMetadata,
     ],
   );
 
-  const remove = useCallback(
-    async (episodeId: string, title: string) => {
-      updateActivity({ alert: null });
-      await removeEpisode({
-        episodeId: episodeId as Id<"personalPlaylistEpisodes">,
-      });
-      updateActivity({ politeMessage: `${title} removed from your playlist.` });
-    },
-    [removeEpisode, updateActivity],
-  );
-
-  const moveUp = useCallback(
-    async (episodeId: string, title: string) => {
-      const result = await moveEpisode({
-        episodeId: episodeId as Id<"personalPlaylistEpisodes">,
-        direction: "up",
-      });
-      if (result.moved) {
-        updateActivity({
-          politeMessage: `${title} moved earlier in your playlist.`,
-        });
-      }
-    },
-    [moveEpisode, updateActivity],
-  );
-
-  const moveDown = useCallback(
-    async (episodeId: string, title: string) => {
-      const result = await moveEpisode({
-        episodeId: episodeId as Id<"personalPlaylistEpisodes">,
-        direction: "down",
-      });
-      if (result.moved) {
-        updateActivity({
-          politeMessage: `${title} moved later in your playlist.`,
-        });
-      }
-    },
-    [moveEpisode, updateActivity],
-  );
-
-  const retry = useCallback(
-    async (episodeId: string, title: string) => {
+  const changeEpisode = useCallback(
+    async (
+      action: "remove" | "up" | "down" | "retry",
+      episodeId: string,
+      title: string,
+    ) => {
+      if (!expectedUserId) return;
       const trigger = document.activeElement;
-      updateActivity({ alert: null });
+      updateActivity({ alert: null, politeMessage: "" });
+      const args = {
+        expectedUserId,
+        episodeId: episodeId as Id<"personalPlaylistEpisodes">,
+      };
+      const verb = action === "up" || action === "down" ? "move" : action;
+      const fallback = `Could not ${verb} ${title} right now.`;
       try {
-        const result = await retryEpisode({
-          episodeId: episodeId as Id<"personalPlaylistEpisodes">,
-          ttsMetadata: personalPlaylistTtsMetadata,
-        });
-
-        if (result.queued) {
-          updateActivity({
-            politeMessage: `${title} is queued for regeneration.`,
-          });
-          return;
+        if (action === "retry") {
+          const result = await retryEpisode(args);
+          updateActivity(
+            result.queued
+              ? { politeMessage: `${title} is queued for regeneration.` }
+              : { alert: { message: fallback, trigger } },
+          );
+        } else if (action === "remove") {
+          const result = await removeEpisode(args);
+          if (result.removed)
+            updateActivity({
+              politeMessage: `${title} removed from your playlist.`,
+            });
+        } else {
+          const result = await moveEpisode({ ...args, direction: action });
+          if (result.moved) {
+            const position = action === "up" ? "earlier" : "later";
+            updateActivity({
+              politeMessage: `${title} moved ${position} in your playlist.`,
+            });
+          }
         }
-
-        updateActivity({ alert: `Could not retry ${title} right now.` });
       } catch (error) {
         updateActivity({
-          alert: {
-            message: queueErrorMessage(
-              error,
-              `Could not retry ${title} right now.`,
-            ),
-            trigger,
-          },
+          alert: { message: playlistErrorMessage(error, fallback), trigger },
         });
       }
     },
-    [personalPlaylistTtsMetadata, retryEpisode, updateActivity],
+    [expectedUserId, moveEpisode, removeEpisode, retryEpisode, updateActivity],
   );
 
-  const rotateFeed = useCallback(async () => {
-    if (!canUseAccountApi) {
-      throw new Error("Private feeds are only available for signed-in users.");
-    }
-
-    updateActivity({ alert: null, isFeedUpdating: true });
-    try {
-      await rotateFeedToken({});
-      updateActivity({
-        politeMessage:
-          feedState?.status === "active"
-            ? "Your private feed URL was replaced. The old address no longer works. Copy the new address into your podcast app."
-            : "A new private feed URL is ready.",
-      });
-    } catch (error) {
-      const message =
-        error instanceof Error
-          ? error.message
-          : "Could not update your private feed URL.";
-      updateActivity({ alert: message });
-      throw error;
-    } finally {
-      updateActivity({ isFeedUpdating: false });
-    }
-  }, [canUseAccountApi, feedState, rotateFeedToken, updateActivity]);
-
-  const revokeFeed = useCallback(async () => {
-    if (!canUseAccountApi) {
-      throw new Error("Private feeds are only available for signed-in users.");
-    }
-
-    updateActivity({ alert: null, isFeedUpdating: true });
-    try {
-      await revokeFeedToken({});
-      updateActivity({
-        politeMessage: "Your private feed is off. Your playlist is still here.",
-      });
-    } catch (error) {
-      const message =
-        error instanceof Error
-          ? error.message
-          : "Could not turn off your private feed.";
-      updateActivity({ alert: message });
-      throw error;
-    } finally {
-      updateActivity({ isFeedUpdating: false });
-    }
-  }, [canUseAccountApi, revokeFeedToken, updateActivity]);
+  // One session-scoped alert handles both the visible error and its announcement.
+  // Leave a failed confirmation open so the reader can try again or cancel.
+  const changeFeed = useCallback(
+    async (action: "rotate" | "revoke") => {
+      if (!expectedUserId) return false;
+      const trigger = document.activeElement;
+      const replacing = feedState?.status === "active";
+      updateActivity({ alert: null, politeMessage: "", isFeedUpdating: true });
+      try {
+        if (action === "revoke") {
+          await revokeFeedToken({ expectedUserId });
+          updateActivity({
+            politeMessage:
+              "Your private feed is off. Your playlist is still here.",
+          });
+        } else {
+          await rotateFeedToken({ expectedUserId });
+          updateActivity({
+            politeMessage: replacing
+              ? "Your private feed URL was replaced. The old address no longer works. Copy the new address into your podcast app."
+              : "A new private feed URL is ready.",
+          });
+        }
+        return true;
+      } catch (error) {
+        const fallback =
+          PLAYLIST_FEED_FAILURES[
+            action === "rotate" && !replacing ? "create" : action
+          ];
+        updateActivity({
+          alert: { message: playlistErrorMessage(error, fallback), trigger },
+        });
+        return false;
+      } finally {
+        updateActivity({ isFeedUpdating: false });
+      }
+    },
+    [
+      expectedUserId,
+      feedState?.status,
+      revokeFeedToken,
+      rotateFeedToken,
+      updateActivity,
+    ],
+  );
 
   const value = useMemo<PersonalPlaylistContextValue>(
     () => ({
@@ -385,12 +353,12 @@ export const PersonalPlaylistProvider = ({
           (!canUseAccountApi ||
             (entries !== undefined && feedState !== undefined))),
       addBySlug,
-      rotateFeed,
-      revokeFeed,
-      remove,
-      moveUp,
-      moveDown,
-      retry,
+      rotateFeed: () => changeFeed("rotate"),
+      revokeFeed: () => changeFeed("revoke"),
+      remove: (id, title) => changeEpisode("remove", id, title),
+      moveUp: (id, title) => changeEpisode("up", id, title),
+      moveDown: (id, title) => changeEpisode("down", id, title),
+      retry: (id, title) => changeEpisode("retry", id, title),
       isAdding: (slug) => addingSlugs.has(slug),
       isInPlaylist: (slug) =>
         (entries ?? []).some((entry) => entry.slug === slug),
@@ -404,12 +372,8 @@ export const PersonalPlaylistProvider = ({
       isClerkLoaded,
       isFeedUpdating,
       isConvexAuthLoading,
-      moveDown,
-      moveUp,
-      remove,
-      revokeFeed,
-      retry,
-      rotateFeed,
+      changeEpisode,
+      changeFeed,
     ],
   );
 
@@ -474,8 +438,8 @@ export const PersonalPlaylistFallbackProvider = ({
       isFeedUpdating: false,
       isLoaded: true,
       addBySlug: async () => {},
-      rotateFeed: async () => {},
-      revokeFeed: async () => {},
+      rotateFeed: async () => false,
+      revokeFeed: async () => false,
       remove: async () => {},
       moveUp: async () => {},
       moveDown: async () => {},

@@ -114,7 +114,10 @@ const createCtx = ({
     if (tableName === "sectionAudio" || tableName === "articleAudioExports") {
       return { withIndex: () => ({ first: async () => null }) };
     }
-    if (tableName === "accountOwnedStorage") {
+    if (
+      tableName === "accountOwnedStorage" ||
+      tableName === "personalPlaylistEpisodes"
+    ) {
       const chain = {
         withIndex: (
           indexName: string,
@@ -128,7 +131,8 @@ const createCtx = ({
             eq: (field: string, value: string) => {
               expect(field).toBe("storageId");
               storageId = value;
-              ledgerLookups.push(value);
+              if (tableName === "accountOwnedStorage")
+                ledgerLookups.push(value);
               return queryBuilder;
             },
           };
@@ -191,7 +195,7 @@ describe("account-owned storage orphan sweep", () => {
     vi.restoreAllMocks();
   });
 
-  it("deletes only old, exactly marked, unledgered storage", async () => {
+  it("deletes only old, exactly marked, unpublished storage", async () => {
     const now = 20_000_000;
     const cutoff = now - ACCOUNT_OWNED_AUDIO_ORPHAN_GRACE_MS;
     const state: SweepState = {

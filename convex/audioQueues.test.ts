@@ -124,28 +124,69 @@ const setup = async () => {
       internal.personalPlaylist.markViewerPlaylistEpisodeRunningInternal,
       {
         episodeId,
-        owner: "worker",
+        owner: "aria:worker",
       },
     );
 
-  const completeEpisode = async (episodeId: Id<"personalPlaylistEpisodes">) => {
+  const completeEpisode = async (
+    episodeId: Id<"personalPlaylistEpisodes">,
+    fault?:
+      | "wrong account"
+      | "wrong voice"
+      | "wrong storage type"
+      | "short upload"
+      | "missing track"
+      | "source changed",
+  ) => {
     const episode = await t.query(
       internal.personalPlaylist.getPersonalPlaylistEpisodeInternal,
       { episodeId },
     );
-    if (!episode?.narrationHash) throw new Error("Missing playlist narration");
+    if (!episode?.narrationHash || !episode.sectionCount || !episode.leaseOwner)
+      throw new Error("Missing playlist narration");
+    const owner = episode.leaseOwner;
+    if (fault !== "missing track") {
+      await t.mutation(
+        internal.personalPlaylist.updateViewerPlaylistEpisodeProgressInternal,
+        {
+          episodeId,
+          owner,
+          stage: "packaging",
+          completedSectionCount: episode.sectionCount,
+          sectionCount: episode.sectionCount,
+        },
+      );
+    }
+    if (fault === "source changed") {
+      await t.run((ctx) =>
+        ctx.db.patch(episode.articleId, { summary: "A changed introduction." }),
+      );
+    }
     const storageId = await t.run((ctx) =>
-      ctx.storage.store(new Blob(["audio"])),
+      ctx.storage.store(
+        new Blob(["audio"], {
+          type:
+            fault === "wrong storage type"
+              ? "audio/mpeg"
+              : "application/vnd.curiogarden.account-audio",
+        }),
+      ),
     );
     return t.mutation(
       internal.personalPlaylist.completeViewerPlaylistEpisodeInternal,
       {
         episodeId,
-        owner: "worker",
+        owner,
         storageId,
-        byteLength: 5,
+        viewerTokenIdentifier:
+          fault === "wrong account"
+            ? "issuer|owner-b"
+            : episode.viewerTokenIdentifier,
+        byteLength: fault === "short upload" ? 6 : 5,
         durationSeconds: 1,
-        ...getTtsMetadata(getTtsProfile("edge")),
+        ...getTtsMetadata(
+          getTtsProfile(fault === "wrong voice" ? "openai" : "edge"),
+        ),
         narrationHash: episode.narrationHash,
       },
     );
@@ -153,7 +194,7 @@ const setup = async () => {
   const failEpisode = (episodeId: Id<"personalPlaylistEpisodes">) =>
     t.mutation(internal.personalPlaylist.failViewerPlaylistEpisodeInternal, {
       episodeId,
-      owner: "worker",
+      owner: "aria:worker",
       lastError: "Generation interrupted",
     });
   const retry = (episodeId: Id<"personalPlaylistEpisodes">) =>
@@ -875,6 +916,260 @@ describe("Article Export queues", () => {
 });
 
 describe("Personal Playlist queues", () => {
+  it("rejects a stale voice request with a refresh instruction and pins new and retried episodes to Aria", async () => {
+    const { t, account, articles, add, retry, immediateWorkers } =
+      await setup();
+    const ttsMetadata = getTtsMetadata(getTtsProfile("openai"));
+    await expect(
+      account().action(api.personalPlaylist.addViewerPlaylistEpisodeBySlug, {
+        slug: articles[0].slug,
+        ttsMetadata,
+      }),
+    ).rejects.toMatchObject({ data: expect.stringMatching(/refresh/i) });
+    expect(await immediateWorkers()).toHaveLength(0);
+
+    const { episodeId } = await add(0);
+    const read = () =>
+      t.query(internal.personalPlaylist.getPersonalPlaylistEpisodeInternal, {
+        episodeId,
+      });
+    const aria = { provider: "edge", voiceId: "en-US-AriaNeural" };
+    await expect(read()).resolves.toMatchObject({
+      requestedTtsMetadata: aria,
+      viewerTokenIdentifier: "issuer|owner-a",
+    });
+    await t.run((ctx) =>
+      ctx.db.patch(episodeId, {
+        status: "failed",
+        requestedTtsMetadata: ttsMetadata,
+      }),
+    );
+    await expect(
+      account().mutation(api.personalPlaylist.retryViewerPlaylistEpisode, {
+        episodeId,
+        ttsMetadata,
+      }),
+    ).rejects.toMatchObject({ data: expect.stringMatching(/refresh/i) });
+    await expect(read()).resolves.toMatchObject({ status: "failed" });
+    await expect(retry(episodeId)).resolves.toEqual({ queued: true });
+    await expect(read()).resolves.toMatchObject({
+      _id: episodeId,
+      requestedTtsMetadata: aria,
+      status: "queued",
+    });
+  });
+
+  it("claims a stranded episode once in Aria, resetting stale progress while preserving the current queue order", async () => {
+    const { t, account, add, immediateWorkers } = await setup();
+    const first = await add(0);
+    const second = await add(1);
+    const { episodeId } = second;
+    await account().mutation(api.personalPlaylist.moveViewerPlaylistEpisode, {
+      episodeId,
+      direction: "up",
+    });
+    await t.run((ctx) =>
+      ctx.db.patch(episodeId, {
+        status: "running",
+        stage: "packaging",
+        leaseOwner: "abandoned",
+        leaseExpiresAt: Date.now(),
+        requestedTtsMetadata: getTtsMetadata(getTtsProfile("openai")),
+        completedSectionCount: 14,
+        sectionCount: 14,
+        narrationHash: "old",
+      }),
+    );
+    const claim = (owner: string) =>
+      t.mutation(
+        internal.personalPlaylist.markViewerPlaylistEpisodeRunningInternal,
+        { episodeId, owner },
+      );
+    await expect(claim("old-worker")).resolves.toMatchObject({
+      claimed: false,
+    });
+    await expect(
+      t.mutation(internal.personalPlaylist.failViewerPlaylistEpisodeInternal, {
+        episodeId,
+        owner: "abandoned",
+        lastError: "Too late",
+      }),
+    ).resolves.toEqual({ failed: false });
+
+    const attempts = await Promise.all([claim("aria:one"), claim("aria:two")]);
+    expect(attempts.filter(({ claimed }) => claimed)).toHaveLength(1);
+    const resumed = await t.query(
+      internal.personalPlaylist.getPersonalPlaylistEpisodeInternal,
+      { episodeId },
+    );
+    expect(resumed).toMatchObject({
+      _id: episodeId,
+      status: "running",
+      stage: "rendering_audio",
+      position: 0,
+      viewerTokenIdentifier: "issuer|owner-a",
+      completedSectionCount: 0,
+      sectionCount: 1,
+      requestedTtsMetadata: { provider: "edge", voiceId: "en-US-AriaNeural" },
+    });
+    expect(resumed?.narrationHash).not.toBe("old");
+    const watchdogs = await t.run((ctx) =>
+      ctx.db.system.query("_scheduled_functions").collect(),
+    );
+    expect(
+      watchdogs.filter(
+        (job) =>
+          job.name ===
+            getFunctionName(
+              internal.personalPlaylist.processViewerPlaylistEpisode,
+            ) && job.scheduledTime >= resumed!.leaseExpiresAt!,
+      ),
+    ).toHaveLength(1);
+    const beforeFailure = await immediateWorkers();
+    await t.mutation(
+      internal.personalPlaylist.failViewerPlaylistEpisodeInternal,
+      {
+        episodeId,
+        owner: resumed!.leaseOwner!,
+        lastError: "Unavailable",
+      },
+    );
+    expect(
+      (await immediateWorkers()).slice(beforeFailure.length),
+    ).toMatchObject([{ args: [{ episodeId: first.episodeId }] }]);
+  });
+
+  it("repairs only stranded playlist heads once without reviving removed, deleted, or failed work", async () => {
+    const { t, add, account, immediateWorkers, remove } = await setup();
+    const queued = await add(0);
+    await add(1);
+    const expired = await add(2, "owner-b");
+    await add(3, "owner-b");
+    const live = await add(4, "owner-c");
+    await add(5, "owner-c");
+    const failed = await add(6, "owner-d");
+    const removed = await add(7);
+    await remove(removed.episodeId);
+    await add(8, "owner-e");
+    await account("owner-e").mutation(
+      api.accountDeletion.initiateAccountDeletion,
+      {
+        clerkUserId: "owner-e",
+      },
+    );
+    await t.run(async (ctx) => {
+      await ctx.db.patch(expired.episodeId, {
+        status: "running",
+        leaseOwner: "gone",
+      });
+      await ctx.db.patch(live.episodeId, {
+        status: "running",
+        leaseOwner: "legacy",
+        leaseExpiresAt: Date.now() + 60_000,
+      });
+      await ctx.db.patch(failed.episodeId, { status: "failed" });
+    });
+
+    const before = await immediateWorkers();
+    const repair = internal.personalPlaylist.recoverPersonalPlaylistEpisodes;
+    await Promise.all([t.mutation(repair, {}), t.mutation(repair, {})]);
+    for (const job of (await immediateWorkers()).slice(before.length)) {
+      if (job.name === getFunctionName(repair))
+        await t.mutation(repair, job.args[0]);
+    }
+    const woke = (await immediateWorkers())
+      .slice(before.length)
+      .filter(
+        (job) =>
+          job.name ===
+          getFunctionName(
+            internal.personalPlaylist.processViewerPlaylistEpisode,
+          ),
+      );
+    expect(woke.map((job) => job.args[0].episodeId)).toEqual([
+      queued.episodeId,
+      expired.episodeId,
+    ]);
+    await expect(
+      t.query(internal.personalPlaylist.getPersonalPlaylistEpisodeInternal, {
+        episodeId: live.episodeId,
+      }),
+    ).resolves.toMatchObject({ status: "running", leaseOwner: "legacy" });
+    await expect(
+      account("owner-d").query(
+        api.personalPlaylist.listViewerPlaylistEpisodes,
+        {},
+      ),
+    ).resolves.toMatchObject([{ _id: failed.episodeId, status: "failed" }]);
+  });
+
+  it.each([
+    "wrong account",
+    "wrong voice",
+    "wrong storage type",
+    "short upload",
+    "missing track",
+    "source changed",
+  ] as const)(
+    "keeps an invalid playlist completion out of the private feed after %s",
+    async (fault) => {
+      const { t, account, add, claimEpisode, completeEpisode } = await setup();
+      const { episodeId } = await add(0);
+      await claimEpisode(episodeId);
+      await expect(completeEpisode(episodeId, fault)).resolves.toMatchObject({
+        completed: false,
+      });
+      const { feedToken } = await account().query(
+        api.personalPlaylist.getViewerFeedState,
+        {},
+      );
+      await expect(
+        t.query(api.personalPlaylist.getFeedEpisodesByToken, {
+          feedToken: feedToken!,
+        }),
+      ).resolves.toMatchObject({ episodes: [] });
+    },
+  );
+
+  it("never hands out a feed token or changes the playlist while accounts disagree", async () => {
+    const { account, add } = await setup();
+    const { episodeId } = await add(0);
+    const viewer = account();
+    const dashboard = api.personalPlaylist;
+    const before = await viewer.query(dashboard.getViewerFeedState, {});
+    const switched = { expectedUserId: "owner-b" };
+    await expect(
+      viewer.query(dashboard.getViewerFeedState, switched),
+    ).resolves.toMatchObject({ feedToken: null });
+    await expect(
+      viewer.query(dashboard.listViewerPlaylistEpisodes, switched),
+    ).resolves.toEqual([]);
+    await expect(
+      viewer.mutation(dashboard.rotateViewerFeedToken, switched),
+    ).rejects.toThrow(/refresh/i);
+    await expect(
+      viewer.mutation(dashboard.revokeViewerFeedToken, switched),
+    ).rejects.toThrow(/refresh/i);
+    await expect(
+      viewer.action(dashboard.addViewerPlaylistEpisodeBySlug, {
+        ...switched,
+        slug: "article-1",
+      }),
+    ).rejects.toThrow(/refresh/i);
+    await expect(
+      viewer.mutation(dashboard.removeViewerPlaylistEpisode, {
+        ...switched,
+        episodeId,
+      }),
+    ).rejects.toThrow(/refresh/i);
+    await expect(
+      viewer.query(dashboard.getViewerFeedState, {}),
+    ).resolves.toEqual(before);
+    await expect(
+      viewer.query(dashboard.listViewerPlaylistEpisodes, {}),
+    ).resolves.toMatchObject([{ _id: episodeId }]);
+  });
+
   it("shares five slots across queued and running episodes, independently of exports and other accounts", async () => {
     const { add, account, claimEpisode, start } = await setup();
     const first = await add(0);
