@@ -66,7 +66,10 @@ import {
 } from "@/lib/section-narration";
 import { TTS_NORM_VERSION } from "@/lib/tts-normalize";
 import type { TtsAudioUrlResult } from "@/lib/tts-client";
-import { generateArticleSectionAudioUrlWithMetadata } from "@/lib/article-section-audio-client";
+import {
+  ArticleNarrationChangedError,
+  generateArticleSectionAudioUrlWithMetadata,
+} from "@/lib/article-section-audio-client";
 
 const PLAY_ALL_WARM_WINDOW = 2;
 const SLOW_TTS_LOADING_NUDGE_MS = 8_000;
@@ -215,6 +218,7 @@ export const useArticleAudioController = ({
   const slowLoadingTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const ttsCache = useRef<Map<string, TtsAudioUrlResult>>(new Map());
   const ttsRequestCache = useRef(createAudioRequestCache());
+  const refreshRequired = useRef<ArticleNarrationChangedError | null>(null);
   const seededStartupPath = useRef<Map<string, AudioStartupPath>>(new Map());
   const activeAudioIdentityRef = useRef<string | null>(null);
 
@@ -302,6 +306,7 @@ export const useArticleAudioController = ({
     ): Promise<TtsAudioUrlResult> => {
       const ready = ttsCache.current.get(sectionKey);
       if (!options.force && isReusableArticleAudio(ready)) return ready;
+      if (refreshRequired.current) throw refreshRequired.current;
 
       const narrationTrack = narrationTracks.find(
         (track) => track.sectionKey === sectionKey,
@@ -321,6 +326,16 @@ export const useArticleAudioController = ({
             sectionKey,
             sourceHash: narrationTrack.sourceHash,
             localText: text,
+          }).catch((error) => {
+            // Let loaded audio finish. A speculative 409 is permanent for this
+            // narration and must not trigger the usual foreground retry.
+            if (
+              error instanceof ArticleNarrationChangedError &&
+              requestCache === ttsRequestCache.current
+            ) {
+              refreshRequired.current = error;
+            }
+            throw error;
           });
           if (!isReusableArticleAudio(clip)) {
             throw new Error(
@@ -686,6 +701,7 @@ export const useArticleAudioController = ({
       clearSlowLoadingTimer();
       ttsCache.current.clear();
       ttsRequestCache.current = createAudioRequestCache();
+      refreshRequired.current = null;
       seededStartupPath.current.clear();
       playAllQueue.current = [];
       activeAudioRequestKey.current = null;

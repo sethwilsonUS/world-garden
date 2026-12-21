@@ -111,6 +111,7 @@ const Player = ({
       <button id="retry-listening" onClick={actions.retry}>
         Retry
       </button>
+      <output>{state.error}</output>
       <audio ref={audioRef} src={audioSrc ?? undefined} />
     </>
   );
@@ -317,6 +318,38 @@ describe("article audio prefetch", () => {
     await act(async () => playAll.click());
     expect(fetch).not.toHaveBeenCalled();
   });
+
+  it.each(["before", "after"])(
+    "finishes loaded audio and surfaces one refresh instruction when lookahead returns 409 %s the transition",
+    async (when) => {
+      const requests: string[] = [];
+      const stale = Promise.withResolvers<Response>();
+      const message = "The narrator changed. Refresh the page to listen.";
+      vi.mocked(fetch).mockImplementation(async (_url, init) => {
+        const { sectionKey } = JSON.parse(String(init?.body));
+        requests.push(sectionKey);
+        return sectionKey === "section-0" ? stale.promise : respondWithAudio();
+      });
+
+      const { playAll, audio } = await renderPlayer("Stale-" + when);
+      await act(async () => playAll.click());
+      const finish = async () =>
+        act(async () => {
+          audio.dispatchEvent(new Event("ended"));
+        });
+      if (when === "after") await finish();
+      await act(async () => {
+        stale.resolve(Response.json({ error: message }, { status: 409 }));
+      });
+      if (when === "before") {
+        expect(container.querySelector("output")?.textContent).toBe("");
+        await finish();
+      }
+      expect(audio.play).toHaveBeenCalledTimes(1);
+      expect(requests.filter((key) => key === "section-0")).toHaveLength(1);
+      expect(container.querySelector("output")?.textContent).toBe(message);
+    },
+  );
 
   it("never requests speech when the listening controls enter the viewport or receive focus", async () => {
     const enterViewport = observeViewport();

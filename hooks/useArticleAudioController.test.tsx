@@ -95,11 +95,13 @@ vi.mock("@/lib/audio-prefetch", () => ({
   primeSummaryAudio: vi.fn(),
 }));
 
-vi.mock("@/lib/article-section-audio-client", () => {
-  return {
+vi.mock(
+  import("@/lib/article-section-audio-client"),
+  async (importOriginal) => ({
+    ...(await importOriginal()),
     generateArticleSectionAudioUrlWithMetadata: mocks.generateTts,
-  };
-});
+  }),
+);
 
 Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
 

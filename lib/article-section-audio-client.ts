@@ -14,6 +14,8 @@ import {
 export const ARTICLE_SECTION_AUDIO_ROUTE = "/api/article/audio/section";
 const DEFAULT_ARTICLE_SECTION_AUDIO_TIMEOUT_MS = 180_000;
 
+export class ArticleNarrationChangedError extends Error {}
+
 type ArticleSectionAudioRequest = {
   slug: string;
   sectionKey: string;
@@ -60,7 +62,13 @@ export const generateArticleSectionAudioUrlWithMetadata = async (
         signal: deadline.signal,
       });
 
-      if (!response.ok) throw await readTtsError(response);
+      if (!response.ok) {
+        const error = await readTtsError(response);
+        if (response.status === 409) {
+          throw new ArticleNarrationChangedError(error.message);
+        }
+        throw error;
+      }
 
       const audio = new Uint8Array(await response.arrayBuffer());
       deadline.signal.throwIfAborted();
