@@ -66,6 +66,12 @@ const boundedProviderIdentifier = (value: string): string | null => {
 const getErrorMessage = (error: unknown): string =>
   error instanceof Error ? error.message : "Audio generation failed";
 
+class StaleNarratorError extends Error {
+  constructor() {
+    super("The narrator changed. Refresh the page to listen.");
+  }
+}
+
 class TtsUpstreamTimeoutError extends Error {
   constructor(message: string) {
     super(message);
@@ -523,15 +529,24 @@ const generateEdgeSpeech = async (
         method: "POST",
         headers: {
           "Content-Type": "application/json",
+          "Accept-Encoding": "identity",
           ...target.protectionHeaders,
         },
         body: JSON.stringify({ text, voiceId: profile.voiceId }),
         signal: deadline.signal,
       });
       if (!response.ok) {
+        // Proxies may return HTML or private diagnostics. Keep the status
+        // actionable without forwarding an arbitrary upstream error body.
+        void response.body?.cancel().catch(() => {});
+        if (response.status === 504) {
+          httpFailure = "timeout";
+          throw new TtsUpstreamTimeoutError("Edge TTS generation timed out");
+        }
         httpFailure =
           response.status >= 500 ? "provider_http_5xx" : "provider_http_4xx";
-        throw new Error(await readErrorBody(response));
+        if (response.status === 409) throw new StaleNarratorError();
+        throw new Error("Edge TTS generation failed");
       }
       const { audio, metadata } = await readEdgeTtsAudio(response);
       if (metadata.ttsCacheKey !== profile.ttsCacheKey) {
@@ -925,6 +940,12 @@ export const POST = async (req: NextRequest) => {
     }
   } catch (err) {
     if (req.signal.aborted) return new NextResponse(null, { status: 499 });
+    const statusCode =
+      err instanceof StaleNarratorError
+        ? 409
+        : effectiveProvider === "edge" && err instanceof TtsUpstreamTimeoutError
+          ? 504
+          : 500;
     console.error(
       `${effectiveProvider === "edge" ? "Edge" : "OpenAI"} TTS generation failed:`,
       err,
@@ -936,11 +957,14 @@ export const POST = async (req: NextRequest) => {
       fallback: usedFallback,
       fallbackReason: effectiveFallbackReason,
       status: "error",
-      statusCode: 500,
+      statusCode,
       quotaMode: quotaDecision?.mode,
       quotaExceeded: quotaDecision?.exceeded,
       wordCount,
     });
-    return NextResponse.json({ error: getErrorMessage(err) }, { status: 500 });
+    return NextResponse.json(
+      { error: getErrorMessage(err) },
+      { status: statusCode },
+    );
   }
 };

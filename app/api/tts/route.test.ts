@@ -103,12 +103,39 @@ describe("POST /api/tts", () => {
     ).toEqual(["interactive_article", "interactive_article"]);
   });
 
+  it("requests identity encoding and verifies decoded audio if a proxy compresses it", async () => {
+    auth.mockResolvedValue({ userId: null });
+    // Fetch exposes decoded bytes while preserving the compressed wire length.
+    const upstream = edgeSpeechResponse();
+    upstream.headers.set("Content-Type", "Audio/MPEG; charset=binary");
+    upstream.headers.set("Content-Encoding", "gzip");
+    upstream.headers.set("Content-Length", "42");
+    const fetchMock = vi.fn<typeof fetch>().mockResolvedValue(upstream);
+    vi.stubGlobal("fetch", fetchMock);
+    const { POST } = await import("./route");
+    const response = await POST(
+      new NextRequest("https://curiogarden.org/api/tts", {
+        method: "POST",
+        body: JSON.stringify({ text: "Silver lanterns." }),
+      }),
+    );
+    expect(response.status).toBe(200);
+    expect(new Uint8Array(await response.arrayBuffer())).toEqual(edgeMp3());
+    expect(
+      new Headers(fetchMock.mock.calls[0][1]?.headers).get("Accept-Encoding"),
+    ).toBe("identity");
+  });
+
   it.each([
     "truncated",
     "invalid",
     "missing metadata",
     "other voice",
     "wrong length",
+    "wrong wire length",
+    "wrong identity length",
+    "compressed, missing decoded length",
+    "compressed, wrong decoded length",
   ])(
     "fails closed on %s Edge responses before returning audio",
     async (fault) => {
@@ -124,6 +151,17 @@ describe("POST /api/tts", () => {
         upstream.headers.set("X-Curio-TTS-Voice", "en-US-GuyNeural");
       if (fault === "wrong length")
         upstream.headers.set("X-Curio-TTS-Audio-Bytes", "432");
+      if (fault === "wrong wire length" || fault === "wrong identity length")
+        upstream.headers.set("Content-Length", "42");
+      if (fault === "wrong identity length")
+        upstream.headers.set("Content-Encoding", "identity");
+      if (fault.startsWith("compressed,")) {
+        upstream.headers.set("Content-Encoding", "br");
+        upstream.headers.set("Content-Length", "42");
+        if (fault.includes("missing"))
+          upstream.headers.delete("X-Curio-TTS-Audio-Bytes");
+        else upstream.headers.set("X-Curio-TTS-Audio-Bytes", "432");
+      }
       vi.stubGlobal("fetch", vi.fn().mockResolvedValue(upstream));
       const { POST } = await import("./route");
       const response = await POST(
@@ -142,6 +180,38 @@ describe("POST /api/tts", () => {
           failureCategory: "invalid_response",
           state: "failed_after_dispatch",
         }),
+      );
+    },
+  );
+
+  it.each([
+    [409, "The narrator changed. Refresh the page to listen."],
+    [504, "Edge TTS generation timed out"],
+  ] as const)(
+    "preserves Edge status %i with a safe message",
+    async (status, error) => {
+      auth.mockResolvedValue({ userId: null });
+      const upstream = Response.json(
+        { error: "Private upstream details" },
+        { status },
+      );
+      vi.stubGlobal("fetch", vi.fn().mockResolvedValue(upstream));
+      const { POST } = await import("./route");
+      const response = await POST(
+        new NextRequest("https://curiogarden.org/api/tts", {
+          method: "POST",
+          body: JSON.stringify({
+            text: "Silver lanterns.",
+            provider: "edge",
+            voiceId: status === 409 ? "en-US-GuyNeural" : "en-US-AriaNeural",
+          }),
+        }),
+      );
+      expect(response.status).toBe(status);
+      expect(await response.json()).toEqual({ error });
+      expect(track).toHaveBeenCalledWith(
+        "TTS Route",
+        expect.objectContaining({ status: "error", statusCode: status }),
       );
     },
   );
@@ -172,7 +242,7 @@ describe("POST /api/tts", () => {
       await vi.waitFor(() => expect(upstream.bodyUsed).toBe(true));
       if (reason === "cancelled") caller.abort();
       await vi.advanceTimersByTimeAsync(350);
-      expect((await pending).ok).toBe(false);
+      expect((await pending).status).toBe(reason === "cancelled" ? 499 : 504);
       expect(fetch).toHaveBeenCalledOnce();
       expect(recordProviderAttempt).toHaveBeenLastCalledWith(
         expect.objectContaining({
@@ -1431,7 +1501,7 @@ describe("POST /api/tts", () => {
     await vi.advanceTimersByTimeAsync(200);
     const response = await responsePromise;
 
-    expect(response.status).toBe(500);
+    expect(response.status).toBe(504);
     await expect(response.json()).resolves.toEqual({
       error: "TTS upstream request timed out after 25ms",
     });
@@ -1444,7 +1514,7 @@ describe("POST /api/tts", () => {
         fallback: true,
         fallbackReason: "openai_error",
         status: "error",
-        statusCode: 500,
+        statusCode: 504,
       }),
     );
 

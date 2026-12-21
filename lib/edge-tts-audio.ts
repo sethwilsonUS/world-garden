@@ -10,6 +10,8 @@ import {
  * Raw Edge output is MPEG-2 Layer III at 24 kHz mono, 48 kbps.
  * Every 576-sample frame is 144 bytes. Transport completion and the
  * declared length must also be verified, since a drop can align with a frame.
+ * Keep this narrow for concatenation. Tags and other encodings belong outside
+ * the raw synthesis contract.
  */
 export const EDGE_MP3_FRAME_BYTES = 144;
 export const MAX_EDGE_TTS_RESPONSE_BYTES = 4 * 1024 * 1024;
@@ -46,14 +48,19 @@ export const validateEdgeTtsAudio = (
   audio: Uint8Array,
 ): TtsMetadata => {
   const metadata = parseTtsMetadataFromHeaders(headers);
-  const contentLength = headers.get("Content-Length");
+  // Fetch decodes compressed responses, but Content-Length may still be
+  // the size on the wire. The required audio count is always decoded bytes.
+  const encoding = headers.get("Content-Encoding")?.trim().toLowerCase();
+  const contentLength =
+    !encoding || encoding === "identity" ? headers.get("Content-Length") : null;
   if (
     !metadata ||
     !doesTtsMetadataMatch(
       metadata,
       getEdgeTtsProfile(DEFAULT_EDGE_TTS_VOICE),
     ) ||
-    headers.get("Content-Type")?.split(";")[0].trim() !== "audio/mpeg" ||
+    headers.get("Content-Type")?.split(";")[0].trim().toLowerCase() !==
+      "audio/mpeg" ||
     headers.get("X-Curio-TTS-Audio-Bytes") !== String(audio.length) ||
     (contentLength !== null && contentLength !== String(audio.length)) ||
     audio.length > MAX_EDGE_TTS_RESPONSE_BYTES ||

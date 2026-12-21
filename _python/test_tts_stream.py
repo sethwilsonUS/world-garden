@@ -1,5 +1,6 @@
 """Exercise the real Edge client against interrupted WebSocket turns."""
 
+import asyncio
 import json
 import unittest
 from http.client import HTTPConnection
@@ -88,6 +89,44 @@ class EdgeSpeechTests(unittest.TestCase):
                 status, _, body = post(text="Silver lanterns.")
                 self.assertEqual(status, 502)
                 self.assertNotIn(data, body)
+
+    def test_stalled_socket_leaves_time_for_one_fresh_attempt(self):
+        for phase in ("connect", "receive"):
+            attempts = 0
+
+            def ws_connect(session, _url, *, timeout, phase=phase, **_kwargs):
+                nonlocal attempts
+                attempts += 1
+                if attempts > 1:
+                    return turn(audio(SILENCE * 2), TURN_END)
+
+                # Simulate a peer that never responds, using the timeouts
+                # the installed Edge client actually passed to aiohttp.
+                async def no_connection():
+                    await asyncio.wait_for(
+                        asyncio.Event().wait(), session.timeout.sock_connect
+                    )
+
+                async def no_more_audio():
+                    yield audio(SILENCE)
+                    await asyncio.wait_for(asyncio.Event().wait(), timeout.ws_receive)
+
+                stalled = turn()
+                if phase == "connect":
+                    stalled.__aenter__.side_effect = no_connection
+                else:
+                    stalled.__aiter__.side_effect = no_more_audio
+                return stalled
+
+            with (
+                self.subTest(phase=phase),
+                patch.dict("os.environ", {"EDGE_TTS_TIMEOUT_MS": "2200"}),
+                patch.object(ClientSession, "ws_connect", ws_connect),
+            ):
+                status, _, data = post(text="Silver lanterns.")
+                self.assertEqual(status, 200)
+                self.assertEqual(data, SILENCE * 2)
+                self.assertEqual(attempts, 2)
 
     def test_deadline_expires_before_second_attempt_after_partial_audio(self):
         with (

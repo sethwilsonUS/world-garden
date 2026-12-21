@@ -89,8 +89,9 @@ async def _generate(text: str, connection=None) -> bytes:
         _positive_int("TTS_UPSTREAM_TIMEOUT_MS", 45_000),
         _positive_int("NEXT_PUBLIC_TTS_CLIENT_TIMEOUT_MS", 65_000),
     )
-    task = asyncio.create_task(_synthesize(text))
     loop = asyncio.get_running_loop()
+    budget_seconds = budget_ms * 0.9 / 1000
+    task = asyncio.create_task(_synthesize(text, loop.time() + budget_seconds))
     watching = False
 
     def client_readable():
@@ -109,15 +110,15 @@ async def _generate(text: str, connection=None) -> bytes:
         except NotImplementedError:
             pass  # Windows ProactorEventLoop has no socket reader callbacks.
     try:
-        return await asyncio.wait_for(task, timeout=budget_ms * 0.9 / 1000)
+        return await asyncio.wait_for(task, timeout=budget_seconds)
     finally:
         if watching:
             loop.remove_reader(connection)
 
 
-async def _synthesize(text: str) -> bytes:
+async def _synthesize(text: str, deadline: float) -> bytes:
     try:
-        return await _read_turns(text)
+        return await _read_turns(text, deadline)
     except (
         TimeoutError,
         edge_tts.exceptions.ConnectionClosedBeforeAudio,
@@ -127,13 +128,24 @@ async def _synthesize(text: str) -> bytes:
         aiohttp.ClientPayloadError,
     ):
         await asyncio.sleep(0.25)
-        return await _read_turns(text)
+        return await _read_turns(text, deadline)
 
 
-async def _read_turns(text: str) -> bytes:
+async def _read_turns(text: str, deadline: float) -> bytes:
     # The whole bounded request has one retry. Disable the package's two
     # pre-audio retries per turn. Its single 403 clock refresh still applies.
-    communicate = edge_tts.Communicate(text, DEFAULT_VOICE, max_retries=0)
+    remaining = deadline - asyncio.get_running_loop().time()
+    if remaining <= 0:
+        raise TimeoutError
+    # edge-tts accepts whole seconds. Bound idle sockets so a stalled peer
+    # leaves room for recovery. The outer deadline also covers shorter budgets.
+    communicate = edge_tts.Communicate(
+        text,
+        DEFAULT_VOICE,
+        max_retries=0,
+        connect_timeout=max(1, min(10, int(remaining / 3))),
+        receive_timeout=max(1, min(12, int(remaining / 2))),
+    )
     data = bytearray()
     async for chunk in communicate.stream():
         if chunk["type"] == "audio":
