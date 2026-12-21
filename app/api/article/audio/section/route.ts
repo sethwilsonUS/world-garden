@@ -238,8 +238,8 @@ export const POST = async (req: NextRequest) => {
     }
 
     const expectedMetadata = ARIA_TTS_METADATA;
-    // Older tabs sent a voice preference. Let compatible ones keep playing,
-    // and decline incompatible requests before doing any work or charging.
+    // Older tabs sent a voice preference. Reject incompatible claims before
+    // touching the cache, even if the requested text is unchanged.
     if (!matchesNarrationClaims(body)) {
       return NextResponse.json(
         { error: new ArticleNarrationChangedError().message },
@@ -358,6 +358,13 @@ export const POST = async (req: NextRequest) => {
     }
 
     req.signal.throwIfAborted();
+    // Legacy guest tabs sent the same provider on passive hints and Play.
+    // They can read matching Aria clips, but only refreshed tabs may create one.
+    if (body.provider === "edge") {
+      throw new ArticleNarrationChangedError(
+        "Refresh the page to load new audio.",
+      );
+    }
     if (!isLocalSpeechMode()) {
       const limited = await enforceRouteQuota({
         req,

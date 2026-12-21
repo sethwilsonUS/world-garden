@@ -203,7 +203,7 @@ describe("POST /api/article/audio/section", () => {
     fetchQuery.mockReset();
     fetchArticleByTitle.mockResolvedValue(article);
     const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
-    const audioRequest = request("edge");
+    const audioRequest = request();
     const { POST } = await import("./route");
     vi.spyOn(crypto, "randomUUID").mockImplementation(() => {
       if (
@@ -253,7 +253,7 @@ describe("POST /api/article/audio/section", () => {
       createAudioCacheLedgerAssetKey({ mode: "off", createId }),
     ).toBeUndefined();
     expect(createId).not.toHaveBeenCalled();
-    const response = await POST(request("edge"));
+    const response = await POST(request());
     await Promise.all(pendingAfterTasks);
 
     expect(response.status).toBe(200);
@@ -290,6 +290,40 @@ describe("POST /api/article/audio/section", () => {
     expect(fetchMutation.mock.calls[0][2]).toBeUndefined();
     expect(generateTtsAudioWithMetadata).not.toHaveBeenCalled();
   });
+
+  it.each(["missing", "wrong voice", "damaged"])(
+    "asks an old guest tab to refresh without charging or generating on a %s Aria clip",
+    async (fault) => {
+      if (fault !== "missing") {
+        fetchMutation.mockResolvedValueOnce({
+          urls: { summary: "https://storage.example/summary.mp3" },
+          metadata: {
+            summary:
+              fault === "wrong voice"
+                ? { ...edgeMetadata, voiceId: "marin" }
+                : edgeMetadata,
+          },
+        });
+        vi.mocked(fetch).mockResolvedValueOnce(
+          new Response(new Uint8Array(288)),
+        );
+      }
+      const { POST } = await import("./route");
+      const response = await POST(request("edge"));
+      await Promise.all(pendingAfterTasks);
+      expect(response.status).toBe(409);
+      expect(response.headers.get("Cache-Control")).toBe("no-store");
+      expect(await response.json()).toEqual({
+        error: "Refresh the page to load new audio.",
+      });
+      const operations = fetchMutation.mock.calls.map(([fn]) =>
+        getFunctionName(fn),
+      );
+      expect(operations).not.toContain("rateLimits:consumeRouteQuota");
+      expect(operations).not.toContain("audio:generateUploadUrl");
+      expect(generateTtsAudioWithMetadata).not.toHaveBeenCalled();
+    },
+  );
 
   it.each([
     { provider: "openai" },
@@ -390,7 +424,7 @@ describe("POST /api/article/audio/section", () => {
     );
   });
 
-  it("serves an exact cached variant without regenerating or rewriting it", async () => {
+  it("serves an exact cached variant to an old guest tab without charging or regenerating", async () => {
     fetchMutation.mockReset();
     fetchMutation.mockImplementation(async (functionReference) => {
       switch (getFunctionName(functionReference)) {
@@ -550,7 +584,7 @@ describe("POST /api/article/audio/section", () => {
       );
 
       const { POST } = await import("./route");
-      const response = await POST(request("edge"));
+      const response = await POST(request());
       await Promise.all(pendingAfterTasks);
 
       expect(response.status).toBe(200);
@@ -685,7 +719,7 @@ describe("POST /api/article/audio/section", () => {
     const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
 
     const { POST } = await import("./route");
-    const response = await POST(request("edge"));
+    const response = await POST(request());
     await Promise.all(pendingAfterTasks);
 
     expect(response.status).toBe(200);
@@ -721,7 +755,7 @@ describe("POST /api/article/audio/section", () => {
     vi.spyOn(console, "warn").mockImplementation(() => undefined);
 
     const { POST } = await import("./route");
-    const response = await POST(request("edge"));
+    const response = await POST(request());
     await Promise.all(pendingAfterTasks);
 
     expect(response.status).toBe(200);
