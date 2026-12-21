@@ -7,9 +7,17 @@ import {
   type QueryCtx,
 } from "./_generated/server";
 import { v } from "convex/values";
-import type { Id } from "./_generated/dataModel";
+import type { Doc, Id } from "./_generated/dataModel";
+import { isAccountOwnedAudioStorageContentType } from "../lib/account-owned-audio-storage";
+import { buildArticleNarrationTracks } from "../lib/section-narration";
 import { TTS_NORM_VERSION } from "../lib/tts-normalize";
-import { normalizeTtsProvider, type TtsProvider } from "../lib/tts-profile";
+import {
+  DEFAULT_EDGE_TTS_VOICE,
+  doesTtsMetadataMatch,
+  getEdgeTtsProfile,
+  normalizeTtsProvider,
+  type TtsProvider,
+} from "../lib/tts-profile";
 import {
   AUDIO_CACHE_READ_ATTESTATION_SCOPE,
   AUDIO_CACHE_READ_RESULT_ATTESTATION_SCOPE,
@@ -52,21 +60,21 @@ type SectionAudioVariantRecord = {
   ledgerAssetKey?: string;
 };
 
-type PersistedSectionAudioVariantRecord = SectionAudioVariantRecord & {
-  _id: unknown;
-};
-
 const QUARANTINED_CONTEXT_AUDIO_PREFIXES = [
   "context-summary-",
   "context-description-",
 ] as const;
 
 export const CURRENT_SECTION_AUDIO_CACHE_CONTRACT_VERSION = 1;
+const aria = getEdgeTtsProfile(DEFAULT_EDGE_TTS_VOICE);
+const isAria = (record: SectionAudioVariantRecord) =>
+  doesTtsMetadataMatch(
+    { ...record, provider: normalizeTtsProvider(record.provider) ?? undefined },
+    aria,
+  );
 
 export type SectionAudioWriteDisposition =
-  | "inserted"
-  | "idempotent_retry"
-  | "competing_generation";
+  "inserted" | "idempotent_retry" | "competing_generation";
 
 export const getSectionAudioWriteDisposition = (
   existing: { ledgerAssetKey?: string } | null,
@@ -97,7 +105,7 @@ export const assertSectionAudioCacheAccess = (ttsCacheKey: string): void => {
   }
 
   const provider = getCacheKeyProvider(ttsCacheKey);
-  if (provider === "edge") return;
+  if (ttsCacheKey === aria.ttsCacheKey) return;
   if (provider === "openai") {
     throw new Error("OpenAI cache URLs are server-only.");
   }
@@ -280,7 +288,7 @@ export const summarizeSectionAudioCacheRead = ({
   };
 };
 
-export const selectSectionAudioVariant = <
+const matchingSectionAudioVariants = <
   TRecord extends SectionAudioVariantRecord,
 >(
   records: TRecord[],
@@ -290,41 +298,27 @@ export const selectSectionAudioVariant = <
     ttsCacheKey: string;
     sourceHash: string;
   },
-): TRecord | null => {
-  if (isQuarantinedContextAudioKey(args.sectionKey)) return null;
-
-  const matchingSectionRecords = records.filter(
+): TRecord[] => {
+  if (isQuarantinedContextAudioKey(args.sectionKey)) return [];
+  const protectedRead = getCacheKeyProvider(args.ttsCacheKey) === "openai";
+  return records.filter(
     (record) =>
       record.sectionKey === args.sectionKey &&
-      record.sourceHash === args.sourceHash,
-  );
-
-  return (
-    matchingSectionRecords.find(
-      (record) =>
-        record.cacheContractVersion ===
-          CURRENT_SECTION_AUDIO_CACHE_CONTRACT_VERSION &&
-        record.ttsNormVersion === args.ttsNormVersion &&
-        record.ttsCacheKey === args.ttsCacheKey,
-    ) ?? null
+      record.sourceHash === args.sourceHash &&
+      record.cacheContractVersion ===
+        CURRENT_SECTION_AUDIO_CACHE_CONTRACT_VERSION &&
+      record.ttsNormVersion === args.ttsNormVersion &&
+      record.ttsCacheKey === args.ttsCacheKey &&
+      (protectedRead || isAria(record)),
   );
 };
 
-export const selectSupersededSectionAudioRecords = <
-  TRecord extends PersistedSectionAudioVariantRecord,
+export const selectSectionAudioVariant = <
+  TRecord extends SectionAudioVariantRecord,
 >(
   records: TRecord[],
-  args: {
-    savedId: unknown;
-    sourceHash: string;
-    ttsCacheKey: string;
-  },
-): TRecord[] =>
-  records.filter(
-    (record) =>
-      record._id !== args.savedId &&
-      (record.ttsCacheKey == null || record.ttsCacheKey === args.ttsCacheKey),
-  );
+  args: Parameters<typeof matchingSectionAudioVariants>[1],
+): TRecord | null => matchingSectionAudioVariants(records, args)[0] ?? null;
 
 const getAllSectionAudioArgs = {
   articleId: v.id("articles"),
@@ -351,13 +345,40 @@ type GetAllSectionAudioArgs = {
   ledgerSource?: AiCostSource;
 };
 
+const currentSectionSources = async (
+  ctx: Pick<QueryCtx, "db">,
+  articleId: Id<"articles">,
+) => {
+  const article = await ctx.db.get("articles", articleId);
+  return new Map(
+    article
+      ? buildArticleNarrationTracks(article).map(
+          ({ sectionKey, sourceHash }) => [sectionKey, sourceHash],
+        )
+      : [],
+  );
+};
+
+// Use the same winner for reads and compare-and-replace. A missing object may
+// have a usable duplicate. Keep the repair target only if no URL survives.
+const resolveStoredSection = async (
+  ctx: Pick<QueryCtx, "storage">,
+  candidates: Doc<"sectionAudio">[],
+) => {
+  for (const record of candidates) {
+    const url = await ctx.storage.getUrl(record.storageId);
+    if (url) return { record, url };
+  }
+  return { record: candidates[0] ?? null, url: null };
+};
+
 const getAllSectionAudioHandler = async (
   ctx: Pick<QueryCtx, "db" | "storage">,
   args: GetAllSectionAudioArgs,
   onCacheRead?: (
     summary: ReturnType<typeof summarizeSectionAudioCacheRead>,
   ) => Promise<void>,
-  includeLedgerAssetKeys = false,
+  trustedRead = false,
 ) => {
   assertCurrentSectionAudioCacheContract(args.ttsNormVersion, args.ttsCacheKey);
   const records = await ctx.db
@@ -370,6 +391,7 @@ const getAllSectionAudioHandler = async (
   const byteLengths: Record<string, number> = {};
   const metadata: Record<string, Record<string, string>> = {};
   const ledgerAssetKeys: Record<string, string> = {};
+  const storageIds: Record<string, Id<"_storage">> = {};
   const servedRecords: Array<{
     sectionKey: string;
     byteLength?: number;
@@ -381,18 +403,24 @@ const getAllSectionAudioHandler = async (
       .map(({ sectionKey, sourceHash }) => [sectionKey, sourceHash]),
   );
 
+  const publicSources =
+    args.ttsCacheKey === aria.ttsCacheKey
+      ? await currentSectionSources(ctx, args.articleId)
+      : null;
   for (const [sectionKey, sourceHash] of requestedSources) {
-    const r = selectSectionAudioVariant(records, {
+    if (publicSources && publicSources.get(sectionKey) !== sourceHash) continue;
+    const candidates = matchingSectionAudioVariants(records, {
       sectionKey,
       ttsNormVersion: args.ttsNormVersion,
       ttsCacheKey: args.ttsCacheKey,
       sourceHash,
     });
+    const { record: r, url } = await resolveStoredSection(ctx, candidates);
     if (!r) continue;
-    if (includeLedgerAssetKeys && r.ledgerAssetKey) {
-      ledgerAssetKeys[r.sectionKey] = r.ledgerAssetKey;
+    if (trustedRead) {
+      storageIds[r.sectionKey] = r.storageId;
+      if (r.ledgerAssetKey) ledgerAssetKeys[r.sectionKey] = r.ledgerAssetKey;
     }
-    const url = await ctx.storage.getUrl(r.storageId);
     if (url) {
       urls[r.sectionKey] = url;
       metadata[r.sectionKey] = {};
@@ -429,7 +457,7 @@ const getAllSectionAudioHandler = async (
     durations,
     byteLengths,
     metadata,
-    ...(includeLedgerAssetKeys ? { ledgerAssetKeys } : {}),
+    ...(trustedRead ? { ledgerAssetKeys, storageIds } : {}),
   };
 };
 
@@ -483,7 +511,7 @@ export const getAllSectionAudioForServer = mutation({
 
 export const getAllSectionAudioInternal = internalQuery({
   args: getAllSectionAudioArgs,
-  handler: getAllSectionAudioHandler,
+  handler: (ctx, args) => getAllSectionAudioHandler(ctx, args, undefined, true),
 });
 
 export const recordSectionAudioCacheReadResult = mutation({
@@ -619,6 +647,7 @@ const saveSectionAudioRecordArgs = {
   byteLength: v.optional(v.number()),
   ledgerAssetKey: v.optional(v.string()),
   expectedExistingLedgerAssetKey: v.optional(v.string()),
+  expectedExistingStorageId: v.optional(v.id("_storage")),
   ledgerSource: v.optional(aiCostSourceValidator),
   attestation: v.optional(serverAttestationValidator),
 };
@@ -638,6 +667,7 @@ type SaveSectionAudioRecordArgs = {
   byteLength?: number;
   ledgerAssetKey?: string;
   expectedExistingLedgerAssetKey?: string;
+  expectedExistingStorageId?: Id<"_storage">;
   ledgerSource?: AiCostSource;
   attestation?: ServerAttestation;
 };
@@ -649,9 +679,24 @@ const saveSectionAudioRecordHandler = async (
   assertSectionAudioKeyCanBeSaved(args.sectionKey);
   assertSectionAudioLedgerMetadata(args);
   assertCurrentSectionAudioCacheContract(args.ttsNormVersion, args.ttsCacheKey);
-  assertSectionAudioMetadataMatchesCacheKey(args.provider, args.ttsCacheKey);
+  if (!isAria(args)) throw new Error("New Section Audio must use Aria.");
+  const sources = await currentSectionSources(ctx, args.articleId);
+  if (sources.get(args.sectionKey) !== args.sourceHash) {
+    throw new Error(
+      "Article narration changed before this recording was saved.",
+    );
+  }
+  const file = await ctx.db.system.get("_storage", args.storageId);
+  if (
+    !file ||
+    isAccountOwnedAudioStorageContentType(file.contentType) ||
+    file.size <= 0 ||
+    (args.byteLength !== undefined && args.byteLength !== file.size)
+  ) {
+    throw new Error("Invalid Section Audio upload.");
+  }
 
-  const existing = await ctx.db
+  const rows = await ctx.db
     .query("sectionAudio")
     .withIndex("by_article_section_cache_source", (q) =>
       q
@@ -660,91 +705,50 @@ const saveSectionAudioRecordHandler = async (
         .eq("ttsCacheKey", args.ttsCacheKey)
         .eq("sourceHash", args.sourceHash),
     )
-    .first();
-  const writeDisposition = args.ledgerAssetKey
-    ? getSectionAudioWriteDisposition(existing, args.ledgerAssetKey)
-    : null;
-  const isExpectedReplacement =
-    writeDisposition === "competing_generation" &&
-    existing?.ledgerAssetKey !== undefined &&
-    args.expectedExistingLedgerAssetKey === existing.ledgerAssetKey;
-  const ledgerWriteDisposition = isExpectedReplacement
-    ? "inserted"
-    : writeDisposition;
-  const retainExistingGenerationCohort =
-    writeDisposition === "competing_generation" &&
-    !isExpectedReplacement &&
-    existing !== null;
-  const persistedLedgerAssetKey = retainExistingGenerationCohort
-    ? existing.ledgerAssetKey
-    : args.ledgerAssetKey;
-
-  let savedId;
-  if (existing) {
-    await ctx.db.patch(existing._id, {
-      storageId: args.storageId,
-      sourceHash: args.sourceHash,
-      ttsNormVersion: args.ttsNormVersion,
-      ttsCacheKey: args.ttsCacheKey,
-      provider: args.provider,
-      model: args.model,
-      voiceId: args.voiceId,
-      promptVersion: args.promptVersion,
-      durationSeconds: args.durationSeconds,
-      ...(args.byteLength != null ? { byteLength: args.byteLength } : {}),
-      ...(persistedLedgerAssetKey != null
-        ? { ledgerAssetKey: persistedLedgerAssetKey }
-        : {}),
-      cacheContractVersion: CURRENT_SECTION_AUDIO_CACHE_CONTRACT_VERSION,
-    });
-    savedId = existing._id;
-  } else {
-    savedId = await ctx.db.insert("sectionAudio", {
-      articleId: args.articleId,
-      sectionKey: args.sectionKey,
-      sourceHash: args.sourceHash,
-      storageId: args.storageId,
-      ttsNormVersion: args.ttsNormVersion,
-      ttsCacheKey: args.ttsCacheKey,
-      provider: args.provider,
-      model: args.model,
-      voiceId: args.voiceId,
-      promptVersion: args.promptVersion,
-      durationSeconds: args.durationSeconds,
-      byteLength: args.byteLength,
-      ledgerAssetKey: persistedLedgerAssetKey,
-      cacheContractVersion: CURRENT_SECTION_AUDIO_CACHE_CONTRACT_VERSION,
-      createdAt: Date.now(),
-    });
-  }
-
-  const sectionRecords = await ctx.db
-    .query("sectionAudio")
-    .withIndex("by_article_section", (q) =>
-      q.eq("articleId", args.articleId).eq("sectionKey", args.sectionKey),
-    )
     .collect();
-  const supersededRecords = selectSupersededSectionAudioRecords(
-    sectionRecords,
-    {
-      savedId,
-      sourceHash: args.sourceHash,
-      ttsCacheKey: args.ttsCacheKey,
-    },
+  const { record: existing } = await resolveStoredSection(
+    ctx,
+    matchingSectionAudioVariants(rows, args),
   );
-  for (const record of supersededRecords) {
-    await ctx.db.delete(record._id);
-    if (record.storageId !== args.storageId) {
-      await ctx.storage.delete(record.storageId);
+  // The storage ID, not the optional accounting key, names the exact file
+  // that was verified as broken. Don't clobber a newer repair or a racing hit.
+  const replacing =
+    existing &&
+    existing.storageId !== args.storageId &&
+    existing.storageId === args.expectedExistingStorageId;
+  const ledgerWriteDisposition: SectionAudioWriteDisposition =
+    !existing || replacing
+      ? "inserted"
+      : existing.storageId === args.storageId ||
+          (args.ledgerAssetKey &&
+            existing.ledgerAssetKey === args.ledgerAssetKey)
+        ? "idempotent_retry"
+        : "competing_generation";
+  const record = {
+    articleId: args.articleId,
+    sectionKey: args.sectionKey,
+    sourceHash: args.sourceHash,
+    storageId: args.storageId,
+    ...aria,
+    durationSeconds: args.durationSeconds,
+    byteLength: file.size,
+    ledgerAssetKey: args.ledgerAssetKey,
+    cacheContractVersion: CURRENT_SECTION_AUDIO_CACHE_CONTRACT_VERSION,
+    createdAt: Date.now(),
+  };
+  let savedId;
+  if (!existing) {
+    savedId = await ctx.db.insert("sectionAudio", record);
+  } else {
+    savedId = existing._id;
+    if (replacing) {
+      await ctx.db.patch(existing._id, record);
+    } else if (!rows.some((row) => row.storageId === args.storageId)) {
+      await ctx.storage.delete(args.storageId);
     }
   }
 
-  if (
-    ledgerWriteDisposition &&
-    args.ledgerAssetKey &&
-    args.ledgerSource &&
-    args.byteLength != null
-  ) {
+  if (args.ledgerAssetKey && args.ledgerSource) {
     try {
       const provider = getCacheKeyProvider(args.ttsCacheKey);
       if (!provider) throw new Error("Unsupported TTS cache provider.");
@@ -764,7 +768,7 @@ const saveSectionAudioRecordHandler = async (
           source: args.ledgerSource,
           provider,
           model: args.model ?? null,
-          byteLength: args.byteLength,
+          byteLength: file.size,
           durationMs,
           durationMeasurement: durationMs > 0 ? "estimated" : "unknown",
           externalConsumptionUnknown: hasExternalConsumptionUnknown(

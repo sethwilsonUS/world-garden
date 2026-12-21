@@ -126,6 +126,7 @@ describe("audio cache attestation payloads", () => {
       { sectionKey: "section-0" },
       { sourceHash: "source-2" },
       { storageId: "storage-2" },
+      { expectedExistingStorageId: "old-storage" },
       { ttsNormVersion: "ttsNorm:4" },
       { ttsCacheKey: "tts:openai:profile" },
       { provider: "openai" },
