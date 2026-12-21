@@ -1,7 +1,6 @@
-import {
-  getTtsMetadata,
-  getTtsProfile,
-} from "./tts-profile";
+import { DEFAULT_EDGE_TTS_VOICE, getEdgeTtsProfile } from "./tts-profile";
+
+const aria = getEdgeTtsProfile(DEFAULT_EDGE_TTS_VOICE);
 
 export type PublicEdgeAudioMetadata = {
   provider?: string;
@@ -24,10 +23,10 @@ export const hasPublicAudioMetadata = (
 
 export const isExactCurrentEdgeAudioMetadata = (
   metadata: PublicEdgeAudioMetadata | null | undefined,
-  expectedCacheKey = getTtsProfile("edge").ttsCacheKey,
+  expectedCacheKey = aria.ttsCacheKey,
 ): boolean => {
   const expected = {
-    ...getTtsMetadata(getTtsProfile("edge")),
+    ...aria,
     ttsCacheKey: expectedCacheKey,
   };
   return (

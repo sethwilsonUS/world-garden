@@ -45,7 +45,7 @@ export class InvalidEdgeAudioError extends Error {
 
 // Stored recordings predate the custom byte count. Check transport length
 // when available and verify every frame, including the last one.
-const hasExpectedTransportLength = (headers: Headers, size: number) => {
+export const hasExpectedTransportLength = (headers: Headers, size: number) => {
   // Fetch decodes compressed responses, but Content-Length may still be
   // the size on the wire. Compare only uncompressed lengths.
   const encoding = headers.get("Content-Encoding")?.trim().toLowerCase();

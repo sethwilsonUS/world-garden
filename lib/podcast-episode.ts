@@ -1,3 +1,5 @@
+import { isPublishedAudioIntact } from "@/lib/published-audio";
+import { readStoredEdgeSectionAudio } from "@/lib/edge-tts-audio";
 import { signTtsRequest } from "@/lib/tts-request-attestation";
 import { randomUUID } from "node:crypto";
 import { anyApi } from "convex/server";
@@ -32,8 +34,8 @@ import {
 } from "@/lib/section-narration";
 import {
   doesTtsMetadataMatch,
-  getTtsMetadata,
-  getTtsProfile,
+  DEFAULT_EDGE_TTS_VOICE,
+  getEdgeTtsProfile,
   type TtsMetadata,
 } from "@/lib/tts-profile";
 import {
@@ -81,6 +83,7 @@ class FeaturedPodcastLeaseLostError extends Error {
 
 type FeaturedPodcastEpisodeWithUrl = Doc<"featuredPodcastEpisodes"> & {
   audioUrl: string | null;
+  artworkUrl: string | null;
 };
 
 type PodcastSectionSource = {
@@ -161,14 +164,6 @@ export const getPodcastSectionSources = (
     text: track.text,
     sourceHash: track.sourceHash,
   }));
-};
-
-const fetchBlobFromUrl = async (url: string): Promise<Blob> => {
-  const response = await fetch(url, { cache: "no-store" });
-  if (!response.ok) {
-    throw new Error(`Fetching cached audio failed: ${response.status}`);
-  }
-  return await response.blob();
 };
 
 const tagPodcastEpisodeAudio = async ({
@@ -311,11 +306,12 @@ export const syncFeaturedPodcastEpisode = async ({
     title: article.title,
     wikiPageId: article.wikiPageId,
   };
-  const expectedTtsMetadata = getTtsMetadata(getTtsProfile("edge"));
-  const reuseIfCurrent = (
+  const expectedTtsMetadata = getEdgeTtsProfile(DEFAULT_EDGE_TTS_VOICE);
+  let damagedStorageId: Id<"_storage"> | undefined;
+  const reuseIfCurrent = async (
     episode: FeaturedPodcastEpisodeWithUrl | null,
     forceRefresh = force,
-  ): FeaturedPodcastSyncResult | null => {
+  ): Promise<FeaturedPodcastSyncResult | null> => {
     if (
       !episode ||
       !shouldReuseExistingFeaturedEpisode({
@@ -326,6 +322,13 @@ export const syncFeaturedPodcastEpisode = async ({
       })
     )
       return null;
+    if (damagedStorageId && episode.storageId === damagedStorageId) return null;
+    if (!(await isPublishedAudioIntact(episode))) {
+      if (regenArt)
+        throw new Error("Artwork refresh requires a playable recording.");
+      damagedStorageId = episode.storageId;
+      return null;
+    }
     return {
       status: "already_exists",
       episode,
@@ -342,7 +345,7 @@ export const syncFeaturedPodcastEpisode = async ({
   };
 
   const initial = await getExistingEpisode(feedDateIso);
-  const current = reuseIfCurrent(initial);
+  const current = await reuseIfCurrent(initial);
   if (current) return current;
   if (regenArt && (initial?.status !== "ready" || !initial.audioUrl?.trim())) {
     throw new Error("Artwork refresh requires a playable recording.");
@@ -364,7 +367,10 @@ export const syncFeaturedPodcastEpisode = async ({
   );
 
   if (!claim.claimed) {
-    const latest = reuseIfCurrent(await getExistingEpisode(feedDateIso), false);
+    const latest = await reuseIfCurrent(
+      await getExistingEpisode(feedDateIso),
+      false,
+    );
     if (latest) return latest;
     throw new Error(`Featured podcast sync already running for ${feedDateIso}`);
   }
@@ -376,7 +382,7 @@ export const syncFeaturedPodcastEpisode = async ({
   try {
     // Another worker may have published or retagged between the first read and claim.
     const existingEpisode = await getExistingEpisode(feedDateIso);
-    const published = reuseIfCurrent(existingEpisode);
+    const published = await reuseIfCurrent(existingEpisode);
     if (published) {
       stage = "finalizing_job";
       await finalizeJob({
@@ -443,12 +449,13 @@ export const syncFeaturedPodcastEpisode = async ({
     saveFailedEpisode = !previousReadyEpisode;
     const repairedExisting = Boolean(
       previousReadyEpisode &&
-      !shouldReuseExistingFeaturedEpisode({
-        force: false,
-        regenArt: false,
-        existingEpisode: previousReadyEpisode,
-        article,
-      }),
+      (!force ||
+        !shouldReuseExistingFeaturedEpisode({
+          force: false,
+          regenArt: false,
+          existingEpisode: previousReadyEpisode,
+          article,
+        })),
     );
     stage = "initializing";
     const sections = getPodcastSectionSources(article);
@@ -527,8 +534,15 @@ export const syncFeaturedPodcastEpisode = async ({
             passMetadata,
           )
         ) {
-          try {
-            blob = await fetchBlobFromUrl(cachedUrl);
+          stage = `reading_section_audio:${section.sectionKey}`;
+          blob = await readStoredEdgeSectionAudio(
+            await fetch(cachedUrl, {
+              cache: "no-store",
+              signal: AbortSignal.timeout(30_000),
+            }),
+            cachedAudio.byteLengths?.[section.sectionKey],
+          );
+          if (blob) {
             const cachedDurationSeconds =
               cachedAudio.durations?.[section.sectionKey];
             await recordAudioCacheReadResultBestEffort({
@@ -544,8 +558,6 @@ export const syncFeaturedPodcastEpisode = async ({
                   : estimateDurationSeconds([section.text]),
             });
             reusedSectionCount += 1;
-          } catch {
-            blob = null;
           }
         }
 
@@ -561,7 +573,11 @@ export const syncFeaturedPodcastEpisode = async ({
           stage = `generating_section_audio:${section.sectionKey}`;
           try {
             const generatedAudio = await generateTtsAudioWithMetadata(
-              { text: section.text, provider: passMetadata.provider },
+              {
+                text: section.text,
+                provider: passMetadata.provider,
+                voiceId: passMetadata.voiceId,
+              },
               {
                 apiBaseUrl: baseUrl,
                 signRequest: signTtsRequest,
@@ -606,6 +622,9 @@ export const syncFeaturedPodcastEpisode = async ({
               sectionKey: section.sectionKey,
               sourceHash: section.sourceHash,
               storageId: sectionStorageId,
+              expectedExistingStorageId:
+                cachedAudio.storageIds?.[section.sectionKey],
+              byteLength: blob.size,
               ttsNormVersion: metadata.ttsNormVersion,
               ttsCacheKey: metadata.ttsCacheKey,
               provider: metadata.provider,
@@ -618,7 +637,6 @@ export const syncFeaturedPodcastEpisode = async ({
               ),
               ...(ledgerAssetKey
                 ? {
-                    byteLength: blob.size,
                     ledgerAssetKey,
                     ledgerSource: "featured_podcast" as const,
                   }
@@ -717,6 +735,19 @@ export const syncFeaturedPodcastEpisode = async ({
     )) as Id<"featuredPodcastEpisodes">;
     saveFailedEpisode = false;
 
+    stage = "reloading_saved_episode";
+    const savedEpisode = await getExistingEpisode(feedDateIso);
+    if (
+      savedEpisode?._id !== episodeId ||
+      savedEpisode.status !== "ready" ||
+      !savedEpisode.audioUrl?.trim() ||
+      !savedEpisode.artworkUrl?.trim()
+    ) {
+      throw new Error(
+        "Featured podcast episode was saved but could not be reloaded",
+      );
+    }
+
     stage = "finalizing_job";
     await finalizeJob({
       featuredDate: feedDateIso,
@@ -724,14 +755,6 @@ export const syncFeaturedPodcastEpisode = async ({
       owner,
       status: "ready",
     });
-
-    stage = "reloading_saved_episode";
-    const savedEpisode = await getExistingEpisode(feedDateIso);
-    if (!savedEpisode || savedEpisode._id !== episodeId) {
-      throw new Error(
-        "Featured podcast episode was saved but could not be reloaded",
-      );
-    }
 
     console.info(
       `[podcast:featured ${feedDateIso} run=${runId}] success generatedSections=${generatedSectionCount} reusedSections=${reusedSectionCount}`,
