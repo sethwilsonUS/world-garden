@@ -5,6 +5,7 @@ import { concatenateMp3Blobs } from "./audio-metadata";
 import {
   DEFAULT_TTS_MAX_CHARACTERS_PER_REQUEST,
   TTS_API_ROUTE,
+  TtsTimeoutError,
   getClientTtsMaxWordsPerRequest,
   getClientTtsTimeoutMs,
   getServerTtsMaxWordsPerRequest,
@@ -20,6 +21,10 @@ import {
 } from "./tts-profile";
 
 export const readTtsError = async (response: Response): Promise<Error> => {
+  if (response.status === 504) {
+    void response.body?.cancel().catch(() => {});
+    return new TtsTimeoutError();
+  }
   const body = await response.json().catch(() => null);
   return new Error(
     response.headers.get("Content-Type")?.includes("application/json") &&
@@ -155,7 +160,7 @@ const fetchSingleTtsAudioWithMetadata = async (
   const timeoutMs = getClientTtsTimeoutMs();
   const deadline = createRequestDeadline(
     timeoutMs,
-    "Audio took too long to load. Please try again.",
+    new TtsTimeoutError(),
     options?.signal,
   );
   try {

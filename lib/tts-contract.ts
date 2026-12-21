@@ -10,6 +10,13 @@ export const DEFAULT_TTS_MAX_CHARACTERS_PER_REQUEST = 4_096;
 // than a frontend engine choice.
 export const CURRENT_TTS_DEFAULT_VOICE = "marin";
 
+export class TtsTimeoutError extends Error {
+  constructor() {
+    super("Audio took too long to load. Please try again.");
+    this.name = "TtsTimeoutError";
+  }
+}
+
 export type TtsFallbackPolicy = "allow" | "forbid";
 
 export type TtsRequest = {

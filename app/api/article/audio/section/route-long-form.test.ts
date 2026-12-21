@@ -24,13 +24,16 @@ vi.mock("next/server", async (importOriginal) => ({
 }));
 
 afterEach(() => {
+  vi.useRealTimers();
   vi.restoreAllMocks();
   vi.unstubAllEnvs();
   vi.unstubAllGlobals();
   tasks.length = 0;
 });
 
-it("keeps other sections playable and never stores a partial replacement for an unidentified clip", async () => {
+const requestSectionWithBadMiddle = async (
+  middle: () => Response | Promise<Response>,
+) => {
   vi.stubEnv("LOCAL_MODE", "false");
   vi.stubEnv("NEXT_PUBLIC_LOCAL_MODE", "false");
   vi.stubEnv("AI_COST_LEDGER_MODE", "off");
@@ -90,20 +93,49 @@ it("keeps other sections playable and never stores a partial replacement for an 
       }
       const { text } = JSON.parse(init.body);
       spoken.push(text);
-      return text === "Middle."
-        ? edgeSpeechResponse(new Uint8Array(288))
-        : edgeSpeechResponse();
+      return text === "Middle." ? middle() : edgeSpeechResponse();
     }),
   );
 
   const failed = await POST(request(summary));
   const reusable = await POST(request(history));
   await Promise.all(tasks);
-  expect(failed.status).toBe(500);
   expect(failed.headers.get("Cache-Control")).toBe("no-store");
   expect(failed.headers.has("X-Curio-TTS-Audio-Bytes")).toBe(false);
   expect(reusable.status).toBe(200);
   expect(new Uint8Array(await reusable.arrayBuffer())).toEqual(edgeMp3());
   expect(spoken).toEqual(["First.", "Middle."]);
   expect(writes).toEqual([]);
+  return failed;
+};
+
+it("keeps other sections playable and never stores a partial replacement for an unidentified clip", async () => {
+  const failed = await requestSectionWithBadMiddle(() =>
+    edgeSpeechResponse(new Uint8Array(288)),
+  );
+  expect(failed.status).toBe(500);
+});
+
+it("returns a safe retry message when an upstream request times out", async () => {
+  const failed = await requestSectionWithBadMiddle(() =>
+    Response.json({ error: "Private provider details" }, { status: 504 }),
+  );
+  expect(failed.status).toBe(504);
+  expect(await failed.json()).toEqual({
+    error: "Audio took too long to load. Please try again.",
+  });
+});
+
+it("returns the same retry message when the raw audio client times out", async () => {
+  vi.useFakeTimers();
+  vi.stubEnv("NEXT_PUBLIC_TTS_CLIENT_TIMEOUT_MS", undefined);
+  const stalled = vi.fn(() => new Promise<Response>(() => {}));
+  const pending = requestSectionWithBadMiddle(stalled);
+  await vi.waitFor(() => expect(stalled).toHaveBeenCalledOnce());
+  await vi.advanceTimersByTimeAsync(65_000);
+  const failed = await pending;
+  expect(failed.status).toBe(504);
+  expect(await failed.json()).toEqual({
+    error: "Audio took too long to load. Please try again.",
+  });
 });

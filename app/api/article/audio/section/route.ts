@@ -17,6 +17,7 @@ import { getRequestAudioGenerationBaseUrl } from "@/lib/audio-generation-url";
 import { enforceRouteQuota } from "@/lib/route-rate-limit";
 import { isLocalSpeechMode } from "@/lib/runtime-mode";
 import { signTtsRequest } from "@/lib/tts-request-attestation";
+import { TtsTimeoutError } from "@/lib/tts-contract";
 import { generateTtsAudioWithMetadata } from "@/lib/tts-client";
 import { resolveTtsProviderAccess } from "@/lib/tts-access-policy";
 import {
@@ -456,6 +457,12 @@ export const POST = async (req: NextRequest) => {
       (error instanceof DOMException && error.name === "AbortError")
     ) {
       return new NextResponse(null, { status: 499 });
+    }
+    if (error instanceof TtsTimeoutError) {
+      return NextResponse.json(
+        { error: error.message },
+        { status: 504, headers: NO_STORE_HEADERS },
+      );
     }
     console.error("[/api/article/audio/section] request failed");
     return NextResponse.json(

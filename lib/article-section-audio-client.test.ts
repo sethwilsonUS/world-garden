@@ -141,6 +141,26 @@ describe("generateArticleSectionAudioUrlWithMetadata", () => {
     },
   );
 
+  it("offers a retry for a gateway timeout without exposing its body", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi
+        .fn()
+        .mockResolvedValue(
+          new Response("Provider diagnostic", { status: 504 }),
+        ),
+    );
+    await expect(
+      generateArticleSectionAudioUrlWithMetadata({
+        slug: "The_Silmarillion",
+        sectionKey: "summary",
+        sourceHash: "source-hash",
+        provider: "edge",
+      }),
+    ).rejects.toThrow("Audio took too long to load. Please try again.");
+    expect(fetch).toHaveBeenCalledOnce();
+  });
+
   it.each(["headers", "body"])(
     "aborts a stalled canonical audio request while reading %s",
     async (stage) => {

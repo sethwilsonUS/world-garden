@@ -1,3 +1,4 @@
+import { TtsTimeoutError } from "./tts-contract";
 import { createRequestDeadline, runWithAbortSignal } from "./request-deadline";
 import {
   InvalidEdgeAudioError,
@@ -49,7 +50,7 @@ export const generateArticleSectionAudioUrlWithMetadata = async (
 
   const deadline = createRequestDeadline(
     getRequestTimeoutMs(),
-    "Audio took too long to load. Please try again.",
+    new TtsTimeoutError(),
   );
   try {
     return await runWithAbortSignal(deadline.signal, async () => {
