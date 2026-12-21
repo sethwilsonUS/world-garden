@@ -600,8 +600,7 @@ const mockArticleAndContext = async (
       })
     : null;
 
-  // Article audio may be warmed as the table of contents enters the viewport.
-  // Keep that unrelated prefetch fully local to this context-focused spec.
+  // Keep any accidental speech requests local to this context-focused spec.
   await page.route("**/api/tts", (route) =>
     route.fulfill({
       status: 503,

@@ -35,7 +35,6 @@ const mocks = vi.hoisted(() => ({
   setPlaybackRate: vi.fn(),
   showBadgeProgressToasts: vi.fn(),
   updateProgress: vi.fn(),
-  warmSummary: vi.fn(),
   auth: {
     isLoaded: true,
     isSignedIn: false as boolean | undefined,
@@ -95,11 +94,9 @@ vi.mock("@/lib/analytics", () => ({
 }));
 
 vi.mock("@/lib/audio-prefetch", () => ({
-  awaitSummaryAudioWithMetadata: vi.fn(() => null),
   getCachedSummaryAudio: vi.fn(() => null),
   preloadAudioUrl: vi.fn(),
   primeSummaryAudio: vi.fn(),
-  warmSummaryAudioFromText: mocks.warmSummary,
 }));
 
 vi.mock("@/lib/article-section-audio-client", () => {
@@ -249,7 +246,6 @@ describe("useArticleAudioController", () => {
       exportId: "export-1",
       status: "queued",
     });
-    mocks.warmSummary.mockResolvedValue(null);
     mocks.exportJobs = [];
     mocks.auth.isLoaded = true;
     mocks.auth.isSignedIn = false;
@@ -918,7 +914,7 @@ describe("useArticleAudioController", () => {
       expect(controller().audioSrc).toBe("blob:summary-fallback"),
     );
 
-    expect(mocks.warmSummary).toHaveBeenCalled();
+    expect(mocks.generateTts).toHaveBeenCalledTimes(1);
     expect(mocks.updateProgress).toHaveBeenCalledWith(
       "An_Unexpected_Journey",
       "summary",
