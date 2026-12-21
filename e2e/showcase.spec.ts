@@ -1964,12 +1964,24 @@ test("Play all hands focus to Retry and restores the position after a media erro
   });
   const retry = player.getByRole("button", { name: "Retry Summary" });
   await expect(retry).toBeFocused();
+  await expect(
+    player.getByRole("paragraph").filter({ hasText: "Audio playback failed." }),
+  ).toBeVisible();
   await expect(slider).toHaveAttribute("aria-valuetext", /^0:04 of /);
   await page.keyboard.press("Enter");
   await expect(pause).toBeFocused();
   expect(
     await audio.evaluate((element: HTMLAudioElement) => element.currentTime),
   ).toBeGreaterThanOrEqual(4);
+
+  await audio.dispatchEvent("error");
+  await player.getByRole("button", { name: "Skip Summary" }).press("Enter");
+  await expect(
+    player.getByRole("button", { name: "Pause Early life" }),
+  ).toBeFocused();
+  expect(
+    await audio.evaluate((element: HTMLAudioElement) => element.currentTime),
+  ).toBeLessThan(4);
 });
 
 test("Now playing steps between single sections and says where the listener is", async ({

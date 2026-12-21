@@ -189,10 +189,14 @@ export const useArticleAudioController = ({
   // that re-runs autoplay even when a track reloads the URL already there.
   const audioUrlRef = useRef<string | null>(null);
   const [audioLoadId, setAudioLoadId] = useState(0);
-  const [interruptedProgress, setInterruptedProgress] = useState<{
-    currentTime: number;
-    duration: number;
+  const [failedMedia, setFailedMedia] = useState<{
+    sectionKey: string;
+    progress?: { currentTime: number; duration: number };
   } | null>(null);
+  const interruptedProgress =
+    failedMedia?.sectionKey === audioPlayback.sectionKey
+      ? failedMedia.progress
+      : undefined;
   const [pausedForOtherMedia, setPausedForOtherMedia] = useState(false);
   const [finishedPlaying, setFinishedPlaying] = useState(false);
   const [trackingSectionKey, setTrackingSectionKey] = useState<string | null>(
@@ -252,7 +256,7 @@ export const useArticleAudioController = ({
     clearSlowLoadingTimer();
     audioUrlRef.current = null;
     setAudioUrl(null);
-    setInterruptedProgress(null);
+    setFailedMedia(null);
     setAudioError(null);
     setAudioPlayback(createIdleAudioPlayback());
   }, [clearSlowLoadingTimer]);
@@ -533,7 +537,7 @@ export const useArticleAudioController = ({
         if (audioLoadId !== requestId.current) return;
         const { sectionKey, sectionIdx, status } = audioPlayback;
         if (status === "idle" || status === "error") return;
-        setInterruptedProgress(null);
+        setFailedMedia(null);
         if (
           sectionKey &&
           sectionKey !== trackingSectionKey &&
@@ -588,19 +592,25 @@ export const useArticleAudioController = ({
 
   const failPlayback = useEffectEvent((currentRequest: number) => {
     const audio = audioRef.current;
-    if (!audio || requestId.current !== currentRequest) return;
+    const { sectionKey } = audioPlayback;
+    if (!audio || !sectionKey || requestId.current !== currentRequest) return;
     // Both the play promise and the native error event can report this load.
     requestId.current += 1;
-    const position = {
-      currentTime: audio.currentTime || audioElCurrentTime,
-      duration: Number.isFinite(audio.duration)
-        ? audio.duration
-        : audioElDuration,
-    };
+    // An undecodable clip needs a fresh URL even if we never played it.
+    // The element may still report the previous section's playhead.
+    const hasMetadata = Number.isFinite(audio.duration) && audio.duration > 0;
+    const duration = hasMetadata ? audio.duration : audioElDuration;
+    const currentTime = hasMetadata ? audio.currentTime : audioElCurrentTime;
+    setFailedMedia({
+      sectionKey,
+      progress:
+        isSpeaking && duration > 0
+          ? { currentTime, duration }
+          : interruptedProgress,
+    });
     audio.pause();
     audioUrlRef.current = null;
     setAudioUrl(null);
-    setInterruptedProgress((saved) => saved ?? position);
     clearSlowLoadingTimer();
     setTrackingSectionKey(null);
     setAudioPlayback((current) => ({
@@ -624,7 +634,9 @@ export const useArticleAudioController = ({
 
   const startReadyAudio = useEffectEvent((audio: HTMLAudioElement) => {
     const currentRequest = requestId.current;
-    if (interruptedProgress) audioElSeek(interruptedProgress.currentTime);
+    if (failedMedia?.sectionKey === audioPlayback.sectionKey) {
+      audioElSeek(interruptedProgress?.currentTime ?? 0);
+    }
     const leavePaused = () => {
       if (requestId.current !== currentRequest) return;
       clearSlowLoadingTimer();
@@ -791,8 +803,9 @@ export const useArticleAudioController = ({
         clearAudioRequest(ttsRequestCache.current, previousRequestKey);
       }
       activeAudioRequestKey.current = sectionKey;
-      const replaceBrokenAudio = source === "retry" && !!interruptedProgress;
-      if (source !== "retry") setInterruptedProgress(null);
+      const replaceBrokenAudio =
+        source === "retry" && failedMedia?.sectionKey === sectionKey;
+      if (!replaceBrokenAudio) setFailedMedia(null);
       setAudioError(null);
       setAudioPlayback({
         status: "loading",
@@ -933,10 +946,10 @@ export const useArticleAudioController = ({
       activeTtsProfile,
       claimPlayback,
       clearSlowLoadingTimer,
+      failedMedia,
       generateTtsFromApi,
       getCachedAudioResult,
       getTextForSection,
-      interruptedProgress,
       isPlayingAll,
       loadAudioUrl,
       narrationTracks,
@@ -1128,10 +1141,12 @@ export const useArticleAudioController = ({
   // While loading or after an unsuccessful request the element can still
   // contain the previous section. Only show progress from the current one.
   const audioProgress =
-    interruptedProgress ??
-    (audioUrl && isSpeaking
-      ? { currentTime: audioElCurrentTime, duration: audioElDuration }
-      : undefined);
+    audioUrl && isSpeaking
+      ? {
+          currentTime: audioElCurrentTime,
+          duration: audioElDuration || interruptedProgress?.duration || 0,
+        }
+      : interruptedProgress;
   const playAllSecondsRemaining = isPlayingAll
     ? getPlayAllSecondsRemaining({
         tracks: narrationTracks,

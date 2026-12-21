@@ -995,6 +995,101 @@ describe("useArticleAudioController", () => {
     expect(controller().state.error).toBe("Audio playback failed.");
   });
 
+  it("replaces an undecodable next section without inheriting the previous playhead", async () => {
+    let nextUrl = "blob:undecodable";
+    mocks.generateTts.mockImplementation(
+      async ({ sectionKey }: { sectionKey: string }) =>
+        audioResult(sectionKey === "section-0" ? nextUrl : `blob:${sectionKey}`),
+    );
+    mocks.sectionAudioQuery.mockReturnValue({
+      urls: {},
+      durations: { "section-0": 30, "section-1": 20, "section-2": 10 },
+    });
+    await act(async () => controller().actions.playAll());
+    const audio = container.querySelector("audio")!;
+    Object.defineProperty(audio, "duration", { value: 30, configurable: true });
+    await act(async () => {
+      audio.dispatchEvent(new Event("loadedmetadata"));
+      audio.currentTime = 12;
+      audio.dispatchEvent(new Event("timeupdate"));
+    });
+    playSpy.mockImplementationOnce(async () => {
+      Object.defineProperty(audio, "duration", { value: Number.NaN });
+      throw new DOMException("Cannot decode audio", "NotSupportedError");
+    });
+    await act(async () => {
+      audio.dispatchEvent(new Event("ended"));
+    });
+    expect(controller().state.playback).toMatchObject({
+      status: "error",
+      sectionKey: "section-0",
+    });
+    expect(controller().state.audioProgress).toBeUndefined();
+    expect(controller().state.navigation.playAllSecondsRemaining).toBe(60);
+
+    nextUrl = "blob:replacement";
+    await act(async () => controller().actions.retry());
+    expect(controller().audioSrc).toBe(nextUrl);
+    expect(audio.currentTime).toBe(0);
+  });
+
+  const playSummaryToTwelveSeconds = async () => {
+    mocks.generateTts.mockImplementation(
+      async ({ sectionKey }: { sectionKey: string }) =>
+        audioResult(`blob:${sectionKey}`),
+    );
+    await act(async () => controller().actions.playAll());
+    const audio = container.querySelector("audio")!;
+    Object.defineProperty(audio, "duration", { value: 30 });
+    await act(async () => {
+      audio.dispatchEvent(new Event("loadedmetadata"));
+      audio.currentTime = 12;
+      audio.dispatchEvent(new Event("timeupdate"));
+    });
+    return audio;
+  };
+
+  it("preserves a seek to zero even if an error precedes the next timeupdate", async () => {
+    const audio = await playSummaryToTwelveSeconds();
+    await act(async () => {
+      audio.currentTime = 0;
+      audio.dispatchEvent(new Event("error"));
+    });
+    expect(controller().state.audioProgress?.currentTime).toBe(0);
+    await act(async () => controller().actions.retry());
+    expect(audio.currentTime).toBe(0);
+  });
+
+  it("tracks seeks while a replacement is paused and retries from the new position", async () => {
+    const audio = await playSummaryToTwelveSeconds();
+    await act(async () => {
+      audio.dispatchEvent(new Event("error"));
+    });
+    playSpy.mockRejectedValueOnce(
+      new DOMException("Autoplay blocked", "NotAllowedError"),
+    );
+    await act(async () => controller().actions.retry());
+    expect(controller().state.playback.status).toBe("paused");
+    expect(audio.currentTime).toBe(12);
+    const remaining = controller().state.navigation.playAllSecondsRemaining!;
+    await act(async () => {
+      audio.dispatchEvent(new Event("loadedmetadata"));
+      controller().actions.seek(20);
+      audio.dispatchEvent(new Event("timeupdate"));
+    });
+    expect(controller().state.audioProgress?.currentTime).toBe(20);
+    expect(controller().state.navigation.playAllSecondsRemaining).toBe(
+      remaining - 8,
+    );
+    await act(async () => {
+      audio.dispatchEvent(new Event("error"));
+    });
+    expect(controller().state.audioProgress?.currentTime).toBe(20);
+    audio.currentTime = 0;
+    await act(async () => controller().actions.retry());
+    expect(audio.currentTime).toBe(20);
+  });
+
   it("resumes interrupted audio at its last position after a failed retry, then continues Play All", async () => {
     let summaryUrl: string | null = "blob:summary";
     mocks.generateTts.mockImplementation(

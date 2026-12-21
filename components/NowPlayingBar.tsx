@@ -199,9 +199,11 @@ export const NowPlayingBar = ({
 }: NowPlayingBarProps) => {
   const barRef = useRef<HTMLElement>(null);
   const primaryRef = useRef<HTMLButtonElement>(null);
+  const focusedControl = useRef<HTMLElement | null>(null);
   const hadFocusOnRemoval = useRef(false);
   const attachBar = useCallback((bar: HTMLElement | null) => {
     if (!bar) {
+      focusedControl.current = null;
       // React detaches this ref before removing the focused descendant.
       hadFocusOnRemoval.current =
         barRef.current?.contains(document.activeElement) ?? false;
@@ -218,6 +220,19 @@ export const NowPlayingBar = ({
     string | null
   >(null);
   const visible = isNowPlayingVisible(playback) || Boolean(error);
+
+  useLayoutEffect(() => {
+    // Disabling a focused slider or skip button needn't fire blur. Wait
+    // until the primary button has its new name before handing off focus.
+    const control = focusedControl.current;
+    if (
+      control?.matches(":disabled") &&
+      (document.activeElement === control ||
+        document.activeElement === document.body)
+    ) {
+      primaryRef.current?.focus();
+    }
+  }, [playback.status, error]);
 
   useLayoutEffect(() => {
     // A route unmount never runs this update. An outside control keeps focus.
@@ -370,8 +385,11 @@ export const NowPlayingBar = ({
       {liveRegions}
       <section
         ref={attachBar}
+        onFocusCapture={(event) => {
+          focusedControl.current = event.target;
+        }}
         onBlurCapture={(event) => {
-          if (event.target.matches(":disabled")) primaryRef.current?.focus();
+          if (!event.target.matches(":disabled")) focusedControl.current = null;
         }}
         aria-label="Now playing"
         data-now-playing-bar
@@ -388,7 +406,6 @@ export const NowPlayingBar = ({
               {error && (
                 <p
                   role={playAllFailed ? undefined : "alert"}
-                  aria-hidden={playAllFailed || undefined}
                   className="m-0 text-sm text-critical"
                 >
                   {error}

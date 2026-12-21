@@ -194,7 +194,11 @@ describe("NowPlayingBar", () => {
       error: "Play all paused at History. Audio unavailable.",
     };
     act(() => root.render(<NowPlayingBar {...failed} />));
-    expect(container.textContent).toContain(failed.error);
+    const reason = Array.from(
+      container.querySelectorAll('[aria-label="Now playing"] p'),
+    ).find((paragraph) => paragraph.textContent === failed.error);
+    expect(reason).toBeDefined();
+    expect(reason?.closest('[aria-hidden="true"]')).toBeNull();
     expect(duplicateAnnouncement()).toBeNull();
     expect(container.querySelector("[role='status']")?.textContent).toBe("");
     expect(document.activeElement).toBe(button(container, "Retry History"));
@@ -213,6 +217,41 @@ describe("NowPlayingBar", () => {
     act(() => root.render(<NowPlayingBar {...props} sectionTitle="Legacy" />));
     expect(document.activeElement).toBe(button(container, "Pause Legacy"));
     expect(duplicateAnnouncement()).toBeNull();
+  });
+
+  it("moves focus from a disabled seek control to Retry without stealing outside focus", () => {
+    const props = makeProps({
+      playback: playback({ mode: "play_all" }),
+      onRetry: vi.fn(),
+    });
+    const failed = {
+      ...props,
+      playback: playback({ mode: "play_all", status: "error" }),
+      error: "Play all paused at History. Audio playback failed.",
+    };
+    const render = (state: BarProps) =>
+      act(() =>
+        root.render(
+          <>
+            <a href="#article">Article</a>
+            <NowPlayingBar {...state} />
+          </>,
+        ),
+      );
+    render(props);
+    const slider = container.querySelector<HTMLInputElement>(
+      "input[type=range]",
+    )!;
+    slider.focus();
+    render(failed);
+    expect(document.activeElement).toBe(button(container, "Retry History"));
+
+    render(props);
+    slider.focus();
+    const article = container.querySelector("a")!;
+    article.focus();
+    render(failed);
+    expect(document.activeElement).toBe(article);
   });
 
   it("focuses the current page's main content after Stop away from the article", () => {
