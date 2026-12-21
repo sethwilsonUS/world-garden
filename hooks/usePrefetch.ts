@@ -2,7 +2,6 @@ import { useCallback, useContext } from "react";
 import { useConvex } from "convex/react";
 import { DataContext } from "@/lib/data-context";
 import { warmSummaryAudio, warmArticleImage } from "@/lib/audio-prefetch";
-import { ARTICLE_AUDIO_PROFILE } from "@/lib/article-audio-playback";
 
 /**
  * Returns a stable callback that pre-fetches summary audio and the hero
@@ -18,7 +17,7 @@ export const usePrefetch = () => {
     (title: string) => {
       if (!fetchArticle) return;
       const slug = title.replace(/ /g, "_");
-      void warmSummaryAudio(slug, fetchArticle, ARTICLE_AUDIO_PROFILE, convex);
+      void warmSummaryAudio(slug, fetchArticle, convex);
       warmArticleImage(slug, fetchArticle);
     },
     [convex, fetchArticle],

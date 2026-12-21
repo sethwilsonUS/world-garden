@@ -90,6 +90,7 @@ vi.mock("@/lib/analytics", () => ({
 
 vi.mock("@/lib/audio-prefetch", () => ({
   getCachedSummaryAudio: vi.fn(() => null),
+  evictArticleAudio: vi.fn(),
   preloadAudioUrl: vi.fn(),
   primeSummaryAudio: vi.fn(),
 }));
@@ -1073,6 +1074,31 @@ describe("useArticleAudioController", () => {
       audio.dispatchEvent(new Event("ended"));
     });
     expect(controller().state.playback.sectionKey).toBe("section-0");
+  });
+
+  it("joins slow but live Play All lookahead without making another request", async () => {
+    const next = deferred<TtsAudioUrlResult>();
+    mocks.generateTts.mockImplementation(
+      ({ sectionKey }: { sectionKey: string }) =>
+        sectionKey === "section-0"
+          ? next.promise
+          : Promise.resolve(audioResult("blob:" + sectionKey)),
+    );
+    await act(async () => controller().actions.playAll());
+    await act(async () => {
+      vi.advanceTimersByTime(7_000);
+    });
+    await act(async () => {
+      container.querySelector("audio")!.dispatchEvent(new Event("ended"));
+    });
+    expect(controller().state.playback.status).toBe("loading");
+    await act(async () => next.resolve(audioResult("blob:slow")));
+    expect(controller().audioSrc).toBe("blob:slow");
+    expect(
+      mocks.generateTts.mock.calls.filter(
+        ([args]) => args.sectionKey === "section-0",
+      ),
+    ).toHaveLength(1);
   });
 
   it("does not start another request or report a late failure after Stop during lookahead", async () => {

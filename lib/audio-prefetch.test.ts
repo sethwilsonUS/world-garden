@@ -3,6 +3,7 @@ import {
   ARTICLE_SECTION_NARRATION_VERSION,
   buildArticleNarrationTracks,
 } from "./section-narration";
+import { edgeMp3 } from "../test-utils/edge-tts-audio";
 import { getTtsMetadata, getTtsProfile } from "./tts-profile";
 
 let warmSummaryAudio: typeof import("./audio-prefetch").warmSummaryAudio;
@@ -15,7 +16,8 @@ const mockFetchArticle = vi.fn();
 const convex = { query: vi.fn() };
 const preload = vi.fn();
 const cachedAudioUrl = "https://storage.example/cached-summary.mp3";
-const primedAudioUrl = "https://storage.example/summary.mp3";
+const primedAudioUrl = "blob:primed";
+const playbackUrl = "blob:verified";
 const articleFixture = (
   overrides: Partial<{
     wikiPageId: string;
@@ -50,7 +52,11 @@ const openAiMetadata = getTtsMetadata(openAiProfile);
 
 beforeEach(async () => {
   vi.resetModules();
-  vi.stubGlobal("fetch", vi.fn());
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async () => new Response(edgeMp3())),
+  );
+  vi.spyOn(URL, "createObjectURL").mockReturnValue(playbackUrl);
   vi.stubGlobal(
     "Audio",
     class {
@@ -79,6 +85,7 @@ beforeEach(async () => {
 
 afterEach(() => {
   vi.unstubAllGlobals();
+  vi.restoreAllMocks();
   convex.query.mockReset();
   preload.mockClear();
 });
@@ -88,11 +95,10 @@ describe("warmSummaryAudio", () => {
     const result = await warmSummaryAudio(
       "Test_Article",
       mockFetchArticle,
-      edgeProfile,
       convex,
     );
 
-    expect(result?.url).toBe(cachedAudioUrl);
+    expect(result?.url).toBe(playbackUrl);
     expect(mockFetchArticle).toHaveBeenCalledWith({ slug: "Test_Article" });
     expect(convex.query).toHaveBeenCalledWith(expect.anything(), {
       articleId: "article-42",
@@ -105,31 +111,42 @@ describe("warmSummaryAudio", () => {
         },
       ],
     });
-    expect(preload).toHaveBeenCalledWith(cachedAudioUrl);
-    expect(fetch).not.toHaveBeenCalled();
+    expect(preload).toHaveBeenCalledWith(playbackUrl);
+    expect(fetch).toHaveBeenCalledOnce();
+    expect(fetch).toHaveBeenCalledWith(
+      cachedAudioUrl,
+      expect.objectContaining({ signal: expect.any(AbortSignal) }),
+    );
   });
 
-  it("never requests a server-only profile from the public cache", async () => {
-    const [edgeResult, openAiResult] = await Promise.all([
-      warmSummaryAudio(
-        "Profiled_Article",
-        mockFetchArticle,
-        edgeProfile,
-        convex,
-      ),
-      warmSummaryAudio(
-        "Profiled_Article",
-        mockFetchArticle,
-        openAiProfile,
-        convex,
-      ),
-    ]);
-
-    expect(edgeResult?.metadata.provider).toBe("edge");
-    expect(openAiResult).toBeNull();
-    expect(mockFetchArticle).toHaveBeenCalledTimes(1);
-    expect(convex.query).toHaveBeenCalledTimes(1);
+  it("leaves restricted, contradictory and incomplete clips out of the browser cache", async () => {
+    for (const metadata of [
+      openAiMetadata,
+      { ...edgeProfile, voiceId: "marin" },
+      { provider: "edge" },
+    ]) {
+      convex.query.mockResolvedValueOnce({
+        urls: { summary: cachedAudioUrl },
+        metadata: { summary: metadata },
+      });
+      expect(
+        await warmSummaryAudio("Mixed", mockFetchArticle, convex),
+      ).toBeNull();
+    }
     expect(fetch).not.toHaveBeenCalled();
+    convex.query.mockResolvedValueOnce({
+      urls: { summary: cachedAudioUrl },
+      metadata: { summary: getTtsMetadata(edgeProfile) },
+      byteLengths: { summary: 576 },
+    });
+    expect(
+      await warmSummaryAudio("Mixed", mockFetchArticle, convex),
+    ).toBeNull();
+    expect(fetch).toHaveBeenCalledOnce();
+    expect(preload).not.toHaveBeenCalled();
+    expect(
+      getCachedSummaryAudio("Mixed", summarySourceHash(articleFixture())),
+    ).toBeNull();
   });
 
   it("stores link-prefetched audio only under the canonical revision source hash", async () => {
@@ -140,23 +157,14 @@ describe("warmSummaryAudio", () => {
     mockFetchArticle.mockResolvedValue(article);
     const sourceHash = summarySourceHash(article);
 
-    await warmSummaryAudio(
-      "Revisioned_Article",
-      mockFetchArticle,
-      edgeProfile,
-      convex,
-    );
+    await warmSummaryAudio("Revisioned_Article", mockFetchArticle, convex);
 
+    expect(getCachedSummaryAudio("Revisioned_Article", sourceHash)?.url).toBe(
+      playbackUrl,
+    );
+    expect(getCachedSummaryAudio("Revisioned_Article")).toBeNull();
     expect(
-      getCachedSummaryAudio("Revisioned_Article", edgeProfile, sourceHash)?.url,
-    ).toBe(cachedAudioUrl);
-    expect(getCachedSummaryAudio("Revisioned_Article", edgeProfile)).toBeNull();
-    expect(
-      getCachedSummaryAudio(
-        "Revisioned_Article",
-        edgeProfile,
-        "different-revision-hash",
-      ),
+      getCachedSummaryAudio("Revisioned_Article", "different-revision-hash"),
     ).toBeNull();
   });
 
@@ -167,95 +175,53 @@ describe("warmSummaryAudio", () => {
     const pending = warmSummaryAudio(
       "Cached_Article",
       mockFetchArticle,
-      edgeProfile,
       convex,
     );
 
-    expect(
-      getCachedSummaryUrl("Cached_Article", edgeProfile, sourceHash),
-    ).toBeNull();
+    expect(getCachedSummaryUrl("Cached_Article", sourceHash)).toBeNull();
     await pending;
-    expect(getCachedSummaryUrl("Cached_Article", edgeProfile, sourceHash)).toBe(
-      cachedAudioUrl,
-    );
+    expect(getCachedSummaryUrl("Cached_Article", sourceHash)).toBe(playbackUrl);
   });
 
   it("deduplicates concurrent calls for the same profile and revision", async () => {
     await Promise.all([
-      warmSummaryAudio("Dedup_Article", mockFetchArticle, edgeProfile, convex),
-      warmSummaryAudio("Dedup_Article", mockFetchArticle, edgeProfile, convex),
-      warmSummaryAudio("Dedup_Article", mockFetchArticle, edgeProfile, convex),
+      warmSummaryAudio("Dedup_Article", mockFetchArticle, convex),
+      warmSummaryAudio("Dedup_Article", mockFetchArticle, convex),
+      warmSummaryAudio("Dedup_Article", mockFetchArticle, convex),
     ]);
 
     expect(mockFetchArticle).toHaveBeenCalledTimes(1);
     expect(convex.query).toHaveBeenCalledTimes(1);
   });
 
-  it("uses a matching primed summary without calling the TTS endpoint", async () => {
-    primeSummaryAudio(
-      "Primed_Article",
-      { url: primedAudioUrl, metadata: openAiMetadata },
-      openAiProfile,
-      "source-v1",
-    );
-
-    expect(
-      await awaitSummaryAudio("Primed_Article", openAiProfile, "source-v1"),
-    ).toBe(primedAudioUrl);
-    expect(
-      getCachedSummaryUrl("Primed_Article", openAiProfile, "source-v1"),
-    ).toBe(primedAudioUrl);
-    expect(
-      getCachedSummaryAudio("Primed_Article", openAiProfile, "source-v1"),
-    ).toEqual({ url: primedAudioUrl, metadata: openAiMetadata });
+  it("reuses only a verified Aria blob primed for the same source", async () => {
+    const result = {
+      url: primedAudioUrl,
+      metadata: getTtsMetadata(edgeProfile),
+    };
+    primeSummaryAudio("Primed", result, "source-v1");
+    expect(await awaitSummaryAudio("Primed", "source-v1")).toBe(primedAudioUrl);
+    expect(getCachedSummaryAudio("Primed", "source-v1")).toEqual(result);
+    expect(getCachedSummaryAudio("Primed", "source-v2")).toBeNull();
     expect(fetch).not.toHaveBeenCalled();
   });
 
-  it("does not reuse primed audio across source hashes or providers", () => {
-    primeSummaryAudio(
-      "Revisioned_Article",
+  it("does not prime unverified URLs, restricted recordings or contradictory metadata", () => {
+    for (const result of [
       { url: primedAudioUrl, metadata: openAiMetadata },
-      openAiProfile,
-      "source-v1",
-    );
-
-    expect(
-      getCachedSummaryAudio("Revisioned_Article", openAiProfile, "source-v1")
-        ?.url,
-    ).toBe(primedAudioUrl);
-    expect(
-      getCachedSummaryAudio("Revisioned_Article", openAiProfile, "source-v2"),
-    ).toBeNull();
-    expect(
-      getCachedSummaryAudio("Revisioned_Article", edgeProfile, "source-v1"),
-    ).toBeNull();
-    expect(
-      getCachedSummaryAudio("Revisioned_Article", openAiProfile),
-    ).toBeNull();
-  });
-
-  it("does not cache fallback metadata under the requested profile", () => {
-    primeSummaryAudio(
-      "Fallback_Article",
-      {
-        url: primedAudioUrl,
-        metadata: getTtsMetadata(edgeProfile),
-        fallbackReason: "openai_error",
-      },
-      openAiProfile,
-      "source-v1",
-    );
-
-    expect(
-      getCachedSummaryAudio("Fallback_Article", openAiProfile, "source-v1"),
-    ).toBeNull();
+      { url: primedAudioUrl, metadata: { ...edgeProfile, voiceId: "marin" } },
+      { url: cachedAudioUrl, metadata: getTtsMetadata(edgeProfile) },
+    ]) {
+      primeSummaryAudio("Unverified", result, "source");
+      expect(getCachedSummaryAudio("Unverified", "source")).toBeNull();
+    }
   });
 
   it("returns null for whitespace-only summaries", async () => {
     mockFetchArticle.mockResolvedValue(articleFixture({ summary: "  \n  " }));
 
     await expect(
-      warmSummaryAudio("Short_Article", mockFetchArticle, edgeProfile, convex),
+      warmSummaryAudio("Short_Article", mockFetchArticle, convex),
     ).resolves.toBeNull();
     expect(fetch).not.toHaveBeenCalled();
   });
@@ -264,20 +230,15 @@ describe("warmSummaryAudio", () => {
     mockFetchArticle.mockResolvedValue(articleFixture({ summary: "Brief." }));
 
     await expect(
-      warmSummaryAudio("Brief_Article", mockFetchArticle, edgeProfile, convex),
-    ).resolves.toMatchObject({ url: cachedAudioUrl });
+      warmSummaryAudio("Brief_Article", mockFetchArticle, convex),
+    ).resolves.toMatchObject({ url: playbackUrl });
   });
 
   it("returns null when the article fetch fails", async () => {
     mockFetchArticle.mockRejectedValue(new Error("Network error"));
 
     await expect(
-      warmSummaryAudio(
-        "Failing_Article",
-        mockFetchArticle,
-        edgeProfile,
-        convex,
-      ),
+      warmSummaryAudio("Failing_Article", mockFetchArticle, convex),
     ).resolves.toBeNull();
   });
 
@@ -285,23 +246,19 @@ describe("warmSummaryAudio", () => {
     convex.query.mockRejectedValueOnce(new Error("Cache unavailable"));
 
     await expect(
-      warmSummaryAudio("Retry_Article", mockFetchArticle, edgeProfile, convex),
+      warmSummaryAudio("Retry_Article", mockFetchArticle, convex),
     ).resolves.toBeNull();
     await expect(
-      warmSummaryAudio("Retry_Article", mockFetchArticle, edgeProfile, convex),
-    ).resolves.toMatchObject({ url: cachedAudioUrl });
+      warmSummaryAudio("Retry_Article", mockFetchArticle, convex),
+    ).resolves.toMatchObject({ url: playbackUrl });
     expect(convex.query).toHaveBeenCalledTimes(2);
-    expect(fetch).not.toHaveBeenCalled();
+    expect(fetch).toHaveBeenCalledOnce();
   });
 });
 
 describe("unknown summary entries", () => {
   it("return null from synchronous and asynchronous cache lookups", () => {
-    expect(
-      getCachedSummaryUrl("nonexistent", edgeProfile, "source-v1"),
-    ).toBeNull();
-    expect(
-      awaitSummaryAudio("nonexistent", edgeProfile, "source-v1"),
-    ).toBeNull();
+    expect(getCachedSummaryUrl("nonexistent", "source-v1")).toBeNull();
+    expect(awaitSummaryAudio("nonexistent", "source-v1")).toBeNull();
   });
 });
