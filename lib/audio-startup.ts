@@ -187,8 +187,11 @@ export const resolveAudioStartup = async ({
   if (convex) return { path: "convex", result: convex };
   if (prefetched) return { path: "prefetch", result: prefetched };
 
-  const inflightResult = await inflight;
-  if (inflightResult) return { path: "prefetch", result: inflightResult };
+  // Register the current track before Play All starts its lookahead.
+  if (inflight) {
+    const inflightResult = await inflight;
+    if (inflightResult) return { path: "prefetch", result: inflightResult };
+  }
 
   return {
     path: "generated",

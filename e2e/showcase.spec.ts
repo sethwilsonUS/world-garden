@@ -1486,12 +1486,27 @@ test("Now playing can be minimized at double text size with the keyboard", async
       path: "public/audio/curio-garden-listening-sample-edge-v1.mp3",
     }),
   );
+  const speechRequests: string[] = [];
+  page.on("request", (request) => {
+    const { pathname } = new URL(request.url());
+    if (pathname === "/api/tts" || pathname === "/api/article/audio/section") {
+      speechRequests.push(pathname);
+    }
+  });
   await page.goto("/article/Ada_Lovelace");
   await page.addStyleTag({ content: "html { font-size: 200% !important; }" });
-  await page.getByRole("button", { name: "Listen to Recognition" }).click();
+  await page.getByRole("button", { name: /^Play all/ }).focus();
+  await page.keyboard.press("Tab");
+  const listen = page.getByRole("button", { name: "Listen to Recognition" });
+  await listen.focus();
+  await expect(listen).toBeFocused();
+  expect(speechRequests).toEqual([]);
+
+  await page.keyboard.press("Enter");
   const player = page.getByRole("region", { name: "Now playing" });
   const pause = player.getByRole("button", { name: "Pause Recognition" });
   await expect(pause).toBeVisible();
+  expect(speechRequests).toEqual(["/api/tts"]);
   const expandedHeight = (await player.boundingBox())!.height;
   const disclosure = player.getByRole("button", {
     name: "Player controls",
