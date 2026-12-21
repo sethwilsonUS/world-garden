@@ -24,6 +24,8 @@ const mocks = vi.hoisted(() => ({
   claimPlayback: vi.fn(),
   downloadAll: vi.fn(),
   exportJobs: [] as Array<Record<string, unknown>>,
+  exportSession: 0,
+  exportStarting: false,
   generateTts: vi.fn(),
   listenSection: vi.fn(),
   mutation: vi.fn(),
@@ -59,8 +61,9 @@ vi.mock("convex/react", () => ({
 vi.mock("@/components/ArticleAudioExportProvider", () => ({
   useArticleAudioExports: () => ({
     jobs: mocks.exportJobs,
+    exportSession: mocks.exportSession,
     queueExport: mocks.queueExport,
-    isStartingArticle: () => false,
+    isStartingArticle: () => mocks.exportStarting,
   }),
 }));
 
@@ -235,6 +238,8 @@ describe("useArticleAudioController", () => {
     vi.useFakeTimers();
     vi.resetAllMocks();
     mocks.exportJobs.length = 0;
+    mocks.exportSession = 0;
+    mocks.exportStarting = false;
     mocks.mutation.mockResolvedValue(undefined);
     mocks.query.mockResolvedValue({ badges: [] });
     mocks.sectionAudioQuery.mockReturnValue(undefined);
@@ -301,6 +306,151 @@ describe("useArticleAudioController", () => {
     });
     expect(document.activeElement).toBe(document.body);
   });
+
+  it("keeps a full export queue separate from paused playback when the reader retries Download", async () => {
+    await act(async () => {
+      root.render(
+        <Harness
+          onChange={captureController}
+          articleValue={{ ...article, _id: "article-1" }}
+        />,
+      );
+    });
+    mocks.generateTts.mockResolvedValueOnce(audioResult("blob:summary"));
+    act(() => controller().actions.listenSummary());
+    await waitForExpectation(() => {
+      expect(controller().state.playback.status).toBe("playing");
+    });
+    act(() => controller().actions.pauseForOtherMedia());
+    const paused = controller().state.playback;
+    const capacity =
+      "Your article export queue is full. Try again when one finishes.";
+    mocks.queueExport.mockRejectedValueOnce(new Error(capacity));
+
+    await act(async () => controller().actions.downloadAll());
+    expect(controller().state.error).toBeNull();
+    expect(controller().state.download.error).toBe(capacity);
+    expect(controller().state.playback).toEqual(paused);
+
+    await act(async () => controller().actions.downloadAll());
+    expect(controller().state.download.error).toBeNull();
+    expect(controller().state.playback).toEqual(paused);
+    expect(mocks.queueExport).toHaveBeenCalledTimes(2);
+    expect(mocks.generateTts).toHaveBeenCalledTimes(1);
+    expect(playSpy).toHaveBeenCalledTimes(1);
+  });
+
+  const articleWithExport = { ...article, _id: "article-1" };
+  const renderExportSession = async (session: number) => {
+    mocks.exportSession = session;
+    await act(async () => {
+      root.render(
+        <Harness
+          onChange={captureController}
+          articleValue={articleWithExport}
+        />,
+      );
+    });
+  };
+
+  it("clears a visible queue error on an export session change without remounting the article player", async () => {
+    await renderExportSession(1);
+    const audio = container.querySelector("audio");
+    expect(audio).not.toBeNull();
+    mocks.queueExport.mockRejectedValueOnce(new Error("Guest queue full."));
+    await act(async () => controller().actions.downloadAll());
+    expect(controller().state.download.error).toBe("Guest queue full.");
+
+    await renderExportSession(2);
+    expect(controller().state.download.error).toBeNull();
+    expect(container.querySelector("audio")).toBe(audio);
+    expect(playSpy).not.toHaveBeenCalled();
+  });
+
+  it.each([false, true])(
+    "ignores an earlier session's pending rejection after a switch (new error present: %s)",
+    async (hasNewError) => {
+      await renderExportSession(1);
+      const pending = deferred<never>();
+      mocks.queueExport.mockReturnValueOnce(pending.promise);
+      let request!: Promise<void>;
+      await act(async () => {
+        request = controller().actions.downloadAll();
+      });
+
+      await renderExportSession(2);
+      if (hasNewError) {
+        mocks.queueExport.mockRejectedValueOnce(
+          new Error("Current queue full."),
+        );
+        await act(async () => controller().actions.downloadAll());
+      }
+      await act(async () => {
+        pending.reject(new Error("Previous queue full."));
+        await request;
+      });
+      expect(controller().state.download.error).toBe(
+        hasNewError ? "Current queue full." : null,
+      );
+      expect(playSpy).not.toHaveBeenCalled();
+    },
+  );
+
+  it("preserves the current request until the queue accepts or declines it", async () => {
+    await renderExportSession(1);
+    const pending = deferred<never>();
+    mocks.queueExport.mockReturnValueOnce(pending.promise);
+    let request!: Promise<void>;
+    await act(async () => {
+      request = controller().actions.downloadAll();
+    });
+    mocks.exportStarting = true;
+    await renderExportSession(1);
+    expect(controller().state.download.downloading).toBe(true);
+
+    mocks.exportStarting = false;
+    await renderExportSession(1);
+    await act(async () => {
+      pending.reject(new Error("Your article export queue is full."));
+      await request;
+    });
+    expect(controller().state.download.error).toBe(
+      "Your article export queue is full.",
+    );
+  });
+
+  it.each(["queued", "running", "ready"])(
+    "retires a queue error after a matching export becomes %s, even after dismissal",
+    async (status) => {
+      await renderExportSession(1);
+      const full = "Your article export queue is full.";
+      mocks.queueExport.mockRejectedValueOnce(new Error(full));
+      await act(async () => controller().actions.downloadAll());
+      expect(controller().state.download.error).toBe(full);
+
+      const job = {
+        _id: "export-from-another-tab",
+        articleId: articleWithExport._id,
+        narrationHash: buildArticleNarrationHash(articleWithExport),
+        matchesCurrentRequest: true,
+        status,
+      };
+      mocks.exportJobs = [{ ...job, narrationHash: "previous-revision" }];
+      await renderExportSession(1);
+      expect(controller().state.download.error).toBe(full);
+
+      mocks.exportJobs = [job];
+      await renderExportSession(1);
+      expect(controller().state.download.status).toBe(status);
+      expect(controller().state.download.error).toBeNull();
+
+      mocks.exportJobs = [];
+      await renderExportSession(1);
+      expect(controller().state.download.error).toBeNull();
+      expect(mocks.queueExport).toHaveBeenCalledOnce();
+      expect(playSpy).not.toHaveBeenCalled();
+    },
+  );
 
   it("ignores a ready combined export generated with another TTS profile", async () => {
     const articleWithId = { ...article, _id: "article-1" };

@@ -16,7 +16,7 @@ const isLocal = process.env.NEXT_PUBLIC_LOCAL_MODE === "true";
 type PlaylistButtonVariant = "icon" | "labeled" | "compact";
 
 const buttonClassName = (variant: PlaylistButtonVariant) =>
-  `inline-flex min-h-[44px] cursor-pointer flex-wrap items-center justify-center gap-[8px] rounded-[10px] border text-center leading-snug transition-all duration-200 disabled:cursor-not-allowed ${
+  `inline-flex min-h-[44px] cursor-pointer flex-wrap items-center justify-center gap-[8px] rounded-[10px] border text-center leading-snug transition-all duration-200 disabled:cursor-not-allowed aria-disabled:cursor-not-allowed ${
     variant === "labeled"
       ? "max-w-full px-[12px] py-[8px]"
       : variant === "compact"
@@ -243,7 +243,7 @@ const PlaylistActionButtonInner = ({
   return (
     <button
       type="button"
-      disabled={active || disabled}
+      aria-disabled={active || disabled || undefined}
       aria-label={accessibleName(
         active
           ? `${title} is already in your Playlist`
@@ -255,6 +255,7 @@ const PlaylistActionButtonInner = ({
           : "Playlist: generate a podcast episode for your private feed"
       }
       onClick={() => {
+        if (active || disabled) return;
         setIsSubmitting(true);
         void addBySlug({ slug, title }).finally(() => setIsSubmitting(false));
       }}

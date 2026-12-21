@@ -3,6 +3,7 @@ import type { UserIdentity } from "convex/server";
 import { internal } from "./_generated/api";
 import { type Doc, type Id } from "./_generated/dataModel";
 import {
+  type QueryCtx,
   internalAction,
   internalMutation,
   internalQuery,
@@ -37,7 +38,7 @@ import {
   buildArticleAudioExportReadAttestationPayload,
 } from "../lib/article-audio-export-attestation";
 import { verifyServerAttestation } from "../lib/server-attestation";
-import { getArticleAudioExportQuotaKey } from "./lib/accountQuotaKeys";
+import { AUDIO_QUEUE_CAPACITY } from "../lib/audio-queue";
 import {
   assertViewerAccountActiveForCtx,
   isViewerAccountDeletionActiveForCtx,
@@ -58,8 +59,6 @@ type ArticleExportSource = ArticleAudioSource;
 export const MAX_RECENT_EXPORT_CANDIDATES = 50;
 const DEFAULT_RECENT_ARTICLE_AUDIO_EXPORT_LIMIT = 4;
 const MAX_RECENT_ARTICLE_AUDIO_EXPORT_LIMIT = 10;
-const DEFAULT_OPENAI_EXPORT_DAILY_LIMIT = 5;
-const DEFAULT_OPENAI_EXPORT_DAILY_WINDOW_MS = 24 * 60 * 60 * 1000;
 export const ARTICLE_AUDIO_EXPORT_LEASE_MS = 10 * 60 * 1000;
 const ARTICLE_AUDIO_EXPORT_WATCHDOG_GRACE_MS = 1_000;
 
@@ -127,85 +126,6 @@ type ArticleAudioExportQueueRecord = {
   queueKey?: string;
   ttsProvider?: string;
   ownerTokenIdentifier?: string;
-};
-
-type ArticleAudioExportQuotaRecord = {
-  count: number;
-  windowStart: number;
-  expiresAt: number;
-};
-
-type ArticleAudioExportQuotaDecision = {
-  allowed: boolean;
-  nextCount: number;
-  windowStart: number;
-  expiresAt: number;
-  remaining: number;
-};
-
-const readPositiveInteger = (
-  environment: Record<string, string | undefined>,
-  name: string,
-  fallback: number,
-): number => {
-  const parsed = Number.parseInt(environment[name] ?? "", 10);
-  return Number.isFinite(parsed) && parsed > 0 ? parsed : fallback;
-};
-
-export const getArticleAudioExportQuotaConfig = (
-  environment: Record<string, string | undefined> = process.env,
-) => ({
-  dailyLimit: readPositiveInteger(
-    environment,
-    "ARTICLE_AUDIO_EXPORT_OPENAI_DAILY_LIMIT",
-    DEFAULT_OPENAI_EXPORT_DAILY_LIMIT,
-  ),
-  dailyWindowMs: readPositiveInteger(
-    environment,
-    "ARTICLE_AUDIO_EXPORT_OPENAI_DAILY_WINDOW_MS",
-    DEFAULT_OPENAI_EXPORT_DAILY_WINDOW_MS,
-  ),
-});
-
-export const evaluateArticleAudioExportAllowance = ({
-  existing,
-  now,
-  limit,
-  windowMs,
-}: {
-  existing: ArticleAudioExportQuotaRecord | null;
-  now: number;
-  limit: number;
-  windowMs: number;
-}): ArticleAudioExportQuotaDecision => {
-  if (!existing || existing.expiresAt <= now) {
-    return {
-      allowed: true,
-      nextCount: 1,
-      windowStart: now,
-      expiresAt: now + windowMs,
-      remaining: Math.max(0, limit - 1),
-    };
-  }
-
-  if (existing.count >= limit) {
-    return {
-      allowed: false,
-      nextCount: existing.count,
-      windowStart: existing.windowStart,
-      expiresAt: existing.expiresAt,
-      remaining: 0,
-    };
-  }
-
-  const nextCount = existing.count + 1;
-  return {
-    allowed: true,
-    nextCount,
-    windowStart: existing.windowStart,
-    expiresAt: existing.expiresAt,
-    remaining: Math.max(0, limit - nextCount),
-  };
 };
 
 export const getArticleAudioExportQueueKey = ({
@@ -613,6 +533,59 @@ export const getArticleAudioExportDownloadIdentity = query({
   },
 });
 
+// Scope by ownership directly so pre-queueKey jobs and work from another
+// browser belonging to the same account participate in the same transaction.
+const activeExports = (
+  ctx: Pick<QueryCtx, "db">,
+  { clientId, ownerTokenIdentifier }: ArticleAudioExportQueueRecord,
+  status: "queued" | "running",
+) => {
+  const exports = ctx.db.query("articleAudioExports");
+  const scoped = ownerTokenIdentifier
+    ? exports.withIndex("by_owner_queue", (q) =>
+        q
+          .eq("ownerTokenIdentifier", ownerTokenIdentifier)
+          .eq("dismissedAt", undefined)
+          .eq("status", status),
+      )
+    : exports.withIndex("by_guest_queue", (q) =>
+        q
+          .eq("clientId", clientId)
+          .eq("ownerTokenIdentifier", undefined)
+          .eq("dismissedAt", undefined)
+          .eq("status", status),
+      );
+  return scoped.order("asc");
+};
+
+// A live worker blocks the whole queue. Otherwise the two status indexes
+// each contribute their earliest candidate, including legacy expired leases.
+const getExportQueueState = async (
+  ctx: Pick<QueryCtx, "db">,
+  scope: ArticleAudioExportQueueRecord,
+  excludeExportId?: Id<"articleAudioExports">,
+) => {
+  const now = Date.now();
+  const [live] = await activeExports(ctx, scope, "running")
+    .filter((q) => q.gt(q.field("leaseExpiresAt"), now))
+    .take(1);
+  if (live?.leaseExpiresAt != null && live.leaseExpiresAt > now) {
+    return { head: null, busyUntil: live.leaseExpiresAt };
+  }
+
+  const limit = excludeExportId ? 2 : 1;
+  const [queued, expired] = await Promise.all([
+    activeExports(ctx, scope, "queued").take(limit),
+    activeExports(ctx, scope, "running").take(limit),
+  ]);
+  const head = [...queued, ...expired]
+    .toSorted(
+      (a, b) => a.createdAt - b.createdAt || a._creationTime - b._creationTime,
+    )
+    .find((candidate) => candidate._id !== excludeExportId);
+  return { head: head ?? null, busyUntil: null };
+};
+
 export const startArticleAudioExport = mutation({
   args: {
     clientId: v.string(),
@@ -709,42 +682,16 @@ export const startArticleAudioExport = mutation({
       sections: article.sections,
     }).length;
 
-    if (sectionCount > 0 && ttsProvider === "openai" && ownerTokenIdentifier) {
-      const quotaConfig = getArticleAudioExportQuotaConfig();
-      const quotaKey = getArticleAudioExportQuotaKey(ownerTokenIdentifier);
-      const existingQuota = await ctx.db
-        .query("routeQuotas")
-        .withIndex("by_key", (q) => q.eq("key", quotaKey))
-        .first();
-      const quotaDecision = evaluateArticleAudioExportAllowance({
-        existing: existingQuota,
-        now,
-        limit: quotaConfig.dailyLimit,
-        windowMs: quotaConfig.dailyWindowMs,
-      });
-
-      if (!quotaDecision.allowed) {
-        throw new Error(
-          `AI article audio export limit reached. Try again after ${new Date(
-            quotaDecision.expiresAt,
-          ).toISOString()}.`,
+    if (sectionCount > 0) {
+      const scope = { clientId: args.clientId, ownerTokenIdentifier };
+      const [queued, running] = await Promise.all([
+        activeExports(ctx, scope, "queued").take(AUDIO_QUEUE_CAPACITY),
+        activeExports(ctx, scope, "running").take(AUDIO_QUEUE_CAPACITY),
+      ]);
+      if (queued.length + running.length >= AUDIO_QUEUE_CAPACITY) {
+        throw new ConvexError(
+          `Your article export queue is full. Up to ${AUDIO_QUEUE_CAPACITY} exports can be queued or running. Try again when one finishes.`,
         );
-      }
-
-      const quotaPayload = {
-        key: quotaKey,
-        count: quotaDecision.nextCount,
-        windowStart: quotaDecision.windowStart,
-        expiresAt: quotaDecision.expiresAt,
-        updatedAt: now,
-      };
-      if (existingQuota) {
-        await ctx.db.patch(existingQuota._id, quotaPayload);
-      } else {
-        await ctx.db.insert("routeQuotas", {
-          ...quotaPayload,
-          createdAt: now,
-        });
       }
     }
 
@@ -818,10 +765,24 @@ export const dismissArticleAudioExport = mutation({
       return { dismissed: false };
     }
 
+    const now = Date.now();
     await ctx.db.patch(args.exportId, {
-      dismissedAt: Date.now(),
-      updatedAt: Date.now(),
+      dismissedAt: now,
+      updatedAt: now,
+      leaseOwner: undefined,
+      leaseExpiresAt: undefined,
     });
+    if (record.status === "running" || record.status === "queued") {
+      // A later worker might already have yielded to the dismissed head.
+      const { head } = await getExportQueueState(ctx, record);
+      if (head) {
+        await ctx.scheduler.runAfter(
+          0,
+          internal.articleExports.processArticleAudioExport,
+          { exportId: head._id },
+        );
+      }
+    }
 
     return { dismissed: true };
   },
@@ -852,57 +813,24 @@ export const getNextQueuedArticleAudioExportForQueue = internalQuery({
     excludeExportId: v.optional(v.id("articleAudioExports")),
   },
   async handler(ctx, args) {
-    const excludeExportId = args.excludeExportId;
-    const queueRecords = await ctx.db
-      .query("articleAudioExports")
-      .withIndex("by_queueKey_status", (q) =>
-        q.eq("queueKey", args.queueKey).eq("status", "queued"),
-      )
-      .filter((q) =>
-        excludeExportId
-          ? q.and(
-              q.eq(q.field("dismissedAt"), undefined),
-              q.neq(q.field("_id"), excludeExportId),
-            )
-          : q.eq(q.field("dismissedAt"), undefined),
-      )
-      .order("asc")
-      .take(1);
-    const legacyClientRecords = await ctx.db
-      .query("articleAudioExports")
-      .withIndex("by_clientId", (q) => q.eq("clientId", args.legacyClientId))
-      .filter((q) =>
-        excludeExportId
-          ? q.and(
-              q.eq(q.field("queueKey"), undefined),
-              q.eq(q.field("status"), "queued"),
-              q.eq(q.field("dismissedAt"), undefined),
-              q.neq(q.field("_id"), excludeExportId),
-            )
-          : q.and(
-              q.eq(q.field("queueKey"), undefined),
-              q.eq(q.field("status"), "queued"),
-              q.eq(q.field("dismissedAt"), undefined),
-            ),
-      )
-      .order("asc")
-      .take(MAX_RECENT_EXPORT_CANDIDATES);
-    const records = [
-      ...queueRecords,
-      ...legacyClientRecords.filter(
-        (record) =>
-          record.queueKey == null &&
-          getArticleAudioExportQueueKey(record) === args.queueKey,
-      ),
-    ];
-
-    return (
-      records
-        .filter(
-          (record) => record.dismissedAt == null && record.status === "queued",
-        )
-        .sort((a, b) => a.createdAt - b.createdAt)[0] ?? null
-    );
+    const scope = {
+      clientId: args.legacyClientId,
+      ownerTokenIdentifier: args.queueKey.startsWith("owner:")
+        ? args.queueKey.slice("owner:".length)
+        : undefined,
+    };
+    if (getArticleAudioExportQueueKey(scope) !== args.queueKey) return null;
+    if (
+      scope.ownerTokenIdentifier &&
+      (await isViewerAccountDeletionActiveForCtx(
+        ctx,
+        scope.ownerTokenIdentifier,
+      ))
+    ) {
+      return null;
+    }
+    const { head } = await getExportQueueState(ctx, scope, args.excludeExportId);
+    return head;
   },
 });
 
@@ -953,52 +881,19 @@ export const markArticleAudioExportRunning = internalMutation({
     }
 
     const queueKey = record.queueKey ?? getArticleAudioExportQueueKey(record);
-    const queueRecords = await ctx.db
-      .query("articleAudioExports")
-      .withIndex("by_queueKey_status", (q) =>
-        q.eq("queueKey", queueKey).eq("status", "running"),
-      )
-      .filter((q) =>
-        q.and(
-          q.neq(q.field("_id"), args.exportId),
-          q.eq(q.field("dismissedAt"), undefined),
-          q.gt(q.field("leaseExpiresAt"), now),
-        ),
-      )
-      .order("asc")
-      .take(1);
-    const legacyClientRecords = await ctx.db
-      .query("articleAudioExports")
-      .withIndex("by_clientId", (q) => q.eq("clientId", record.clientId))
-      .filter((q) =>
-        q.and(
-          q.neq(q.field("_id"), args.exportId),
-          q.eq(q.field("queueKey"), undefined),
-          q.eq(q.field("status"), "running"),
-          q.eq(q.field("dismissedAt"), undefined),
-          q.gt(q.field("leaseExpiresAt"), now),
-        ),
-      )
-      .order("asc")
-      .take(MAX_RECENT_EXPORT_CANDIDATES);
-    const queueCandidates = [
-      ...queueRecords,
-      ...legacyClientRecords.filter(
-        (candidate) =>
-          candidate.queueKey == null &&
-          getArticleAudioExportQueueKey(candidate) === queueKey,
-      ),
-    ];
-    const otherRunningRecord = queueCandidates.find(
-      (candidate) =>
-        candidate._id !== args.exportId &&
-        candidate.dismissedAt == null &&
-        candidate.status === "running" &&
-        (candidate.leaseExpiresAt ?? 0) > now,
-    );
+    const { head, busyUntil } = await getExportQueueState(ctx, record);
+    if (busyUntil != null) {
+      await scheduleRetryAt(busyUntil);
+      return { claimed: false };
+    }
 
-    if (otherRunningRecord) {
-      await scheduleRetryAt(otherRunningRecord.leaseExpiresAt!);
+    if (!head) return { claimed: false };
+    if (head._id !== args.exportId) {
+      await ctx.scheduler.runAfter(
+        0,
+        internal.articleExports.processArticleAudioExport,
+        { exportId: head._id },
+      );
       return { claimed: false };
     }
 
@@ -1025,6 +920,16 @@ export const markArticleAudioExportRunning = internalMutation({
   },
 });
 
+const hasActiveExportLease = (
+  record: Doc<"articleAudioExports">,
+  owner: string,
+  now: number,
+): boolean =>
+  record.dismissedAt == null &&
+  record.status === "running" &&
+  record.leaseOwner === owner &&
+  (record.leaseExpiresAt ?? 0) > now;
+
 export const updateArticleAudioExportProgress = internalMutation({
   args: {
     exportId: v.id("articleAudioExports"),
@@ -1038,11 +943,8 @@ export const updateArticleAudioExportProgress = internalMutation({
   },
   async handler(ctx, args) {
     const record = await ctx.db.get(args.exportId);
-    if (
-      !record ||
-      record.status !== "running" ||
-      record.leaseOwner !== args.owner
-    ) {
+    const now = Date.now();
+    if (!record || !hasActiveExportLease(record, args.owner, now)) {
       return { updated: false };
     }
     if (
@@ -1055,7 +957,6 @@ export const updateArticleAudioExportProgress = internalMutation({
       return { updated: false };
     }
 
-    const now = Date.now();
     await ctx.db.patch(args.exportId, {
       status: "running",
       stage: args.stage,
@@ -1128,11 +1029,7 @@ export const completeArticleAudioExport = internalMutation({
       return { completed: true };
     }
 
-    if (
-      record.status !== "running" ||
-      record.leaseOwner !== args.owner ||
-      (record.leaseExpiresAt ?? 0) <= now
-    ) {
+    if (!hasActiveExportLease(record, args.owner, now)) {
       if (record.storageId !== args.storageId) {
         await deleteAccountOwnedStorageForCtx(
           ctx,
@@ -1210,12 +1107,7 @@ export const registerArticleAudioExportUpload = internalMutation({
   async handler(ctx, args) {
     const record = await ctx.db.get(args.exportId);
     const now = Date.now();
-    if (
-      !record ||
-      record.status !== "running" ||
-      record.leaseOwner !== args.owner ||
-      (record.leaseExpiresAt ?? 0) <= now
-    ) {
+    if (!record || !hasActiveExportLease(record, args.owner, now)) {
       if (record?.storageId !== args.storageId) {
         await deleteAccountOwnedStorageForCtx(
           ctx,
@@ -1259,6 +1151,7 @@ export const failArticleAudioExport = internalMutation({
     const now = Date.now();
     if (
       !record ||
+      record.dismissedAt != null ||
       record.status === "ready" ||
       record.status === "failed" ||
       (record.status === "running" &&

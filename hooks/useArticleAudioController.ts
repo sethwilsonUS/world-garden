@@ -139,6 +139,7 @@ export const useArticleAudioController = ({
   const { showBadgeProgressToasts } = useBadgeProgressToasts();
   const {
     jobs: articleAudioExports,
+    exportSession,
     queueExport,
     isStartingArticle,
   } = useArticleAudioExports();
@@ -181,6 +182,11 @@ export const useArticleAudioController = ({
   );
 
   const [audioError, setAudioError] = useState<string | null>(null);
+  const [downloadAttempt, setDownloadAttempt] = useState<{
+    articleId: string;
+    exportSession: number;
+    error: string | null;
+  } | null>(null);
   const [audioPlayback, setAudioPlayback] = useState<AudioPlaybackState>(
     createIdleAudioPlayback,
   );
@@ -285,6 +291,14 @@ export const useArticleAudioController = ({
     currentArticleExport?.status === "ready"
       ? `/api/article/audio-export/${currentArticleExport._id}?download=1`
       : undefined;
+  if (
+    downloadAttempt &&
+    (downloadAttempt.articleId !== articleId ||
+      downloadAttempt.exportSession !== exportSession ||
+      (downloadAttempt.error !== null && (downloading || readyDownloadHref)))
+  ) {
+    setDownloadAttempt(null);
+  }
 
   useEffect(
     () => () => {
@@ -1354,16 +1368,28 @@ export const useArticleAudioController = ({
     );
     analytics.downloadAll(summaryOnly ? "summary" : "full");
 
+    const attempt = { articleId, exportSession, error: null };
+    setDownloadAttempt(attempt);
     try {
       await queueExport({ articleId, title: article.title });
     } catch (error) {
-      setAudioError(
+      const message =
         error instanceof Error
           ? error.message
-          : "Could not queue article download",
+          : "Could not queue article download.";
+      // An account switch or a newer attempt may have superseded this request.
+      setDownloadAttempt((current) =>
+        current === attempt ? { ...attempt, error: message } : current,
       );
     }
-  }, [article, articleId, downloading, narrationTracks, queueExport]);
+  }, [
+    article,
+    articleId,
+    downloading,
+    exportSession,
+    narrationTracks,
+    queueExport,
+  ]);
 
   const handleRetry = useCallback(() => {
     if (!article) return;
@@ -1442,6 +1468,7 @@ export const useArticleAudioController = ({
       },
       audioProgress,
       download: {
+        error: downloadAttempt?.error ?? null,
         href: readyDownloadHref,
         downloading,
         progress: downloadProgress,

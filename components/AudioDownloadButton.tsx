@@ -26,10 +26,10 @@ type AudioDownloadButtonProps =
   AudioDownloadButtonAsButton | AudioDownloadButtonAsLink;
 
 const baseClassName =
-  "inline-flex min-h-[44px] max-w-full flex-wrap items-center justify-center gap-[8px] break-words rounded-xl border border-border bg-surface-2 px-[20px] py-[10px] text-center text-sm font-semibold leading-snug transition-colors duration-200 [overflow-wrap:anywhere]";
+  "inline-flex min-h-[44px] max-w-full flex-wrap items-center justify-center gap-[8px] break-words rounded-xl border border-border bg-surface-2 px-[20px] py-[10px] text-center text-sm font-semibold leading-snug transition-colors duration-200 [overflow-wrap:anywhere] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent focus-visible:ring-offset-2 focus-visible:ring-offset-background";
 
 const interactiveClassName =
-  "cursor-pointer text-foreground-2 hover:border-accent-border hover:bg-surface-3 hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent focus-visible:ring-offset-2 focus-visible:ring-offset-background";
+  "cursor-pointer text-foreground-2 hover:border-accent-border hover:bg-surface-3 hover:text-foreground";
 
 // Dim disabled state with a color token, never opacity, so text keeps a
 // predictable contrast ratio.
@@ -116,11 +116,12 @@ export const AudioDownloadButton = (props: AudioDownloadButtonProps) => {
     );
   }
 
+  // Native disabled drops keyboard focus while the export request is pending.
   return (
     <button
       type="button"
-      onClick={props.onClick}
-      disabled={props.disabled}
+      onClick={props.disabled ? undefined : props.onClick}
+      aria-disabled={props.disabled || undefined}
       aria-label={props.ariaLabel}
       className={className}
     >
