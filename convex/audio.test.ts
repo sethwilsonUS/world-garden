@@ -1,5 +1,8 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { ACCOUNT_OWNED_AUDIO_STORAGE_CONTENT_TYPE } from "../lib/account-owned-audio-storage";
+import {
+  ACCOUNT_OWNED_AUDIO_STORAGE_CONTENT_TYPE,
+  GUEST_ARTICLE_EXPORT_CONTENT_TYPE,
+} from "../lib/account-owned-audio-storage";
 import { getFunctionName } from "convex/server";
 import type { Id } from "./_generated/dataModel";
 import { api, internal } from "./_generated/api";
@@ -98,7 +101,9 @@ const readContext = (
         contentType:
           id === "private-file"
             ? ACCOUNT_OWNED_AUDIO_STORAGE_CONTENT_TYPE
-            : "audio/mpeg",
+            : id === "guest-export"
+              ? GUEST_ARTICLE_EXPORT_CONTENT_TYPE
+              : "audio/mpeg",
       }),
     },
     query: () => ({ withIndex: () => ({ collect: async () => rows }) }),
@@ -111,9 +116,10 @@ const readContext = (
 });
 
 describe("public Section Audio", () => {
-  it("never resolves a private combined upload or a restricted alias mislabeled as Aria", async () => {
+  it("never resolves a guest or private combined upload or a restricted alias mislabeled as Aria", async () => {
     const ctx = readContext([
       { ...sharedSummary, storageId: "private-file" },
+      { ...sharedSummary, storageId: "guest-export" },
       { ...sharedSummary, storageId: "restricted-alias" },
       {
         ...sharedSummary,
@@ -754,7 +760,7 @@ describe("writing Section Audio", () => {
     expect(ctx.storage.delete.mock.calls).toEqual([["storage-new"]]);
   });
 
-  it("rejects wrong voice, incomplete metadata, stale narration and mismatched bytes on either save path", async () => {
+  it("rejects wrong voice, incomplete metadata, stale narration, combined uploads and mismatched bytes on either save path", async () => {
     vi.stubEnv("TTS_QUOTA_BYPASS_SECRET", "server-secret");
     const ctx = writeContext();
     for (const change of [
@@ -766,6 +772,7 @@ describe("writing Section Audio", () => {
       { sectionKey: "section-100" },
       { byteLength: 576 },
       { storageId: "private-file" as Id<"_storage"> },
+      { storageId: "guest-export" as Id<"_storage"> },
     ]) {
       const args = { ...newSummary, ...change };
       const attestation = await createServerAttestation({

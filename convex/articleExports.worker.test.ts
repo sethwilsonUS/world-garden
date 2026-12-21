@@ -52,22 +52,47 @@ const setup = async () => {
     subject: owner.userId,
     tokenIdentifier: "issuer|owner",
   });
-  const start = (expectedAccess: typeof guest | typeof owner) =>
+  const start = (
+    expectedAccess: typeof guest | typeof owner,
+    clientId = "browser",
+  ) =>
     (expectedAccess.kind === "owner" ? account : t).mutation(
       api.articleExports.startArticleAudioExport,
       {
         articleId,
         expectedAccess,
-        clientId: "browser",
+        clientId,
       },
     );
   const process = (exportId: Id<"articleAudioExports">) =>
     t.action(internal.articleExports.processArticleAudioExport, { exportId });
+  const expectRecording = async (
+    exportId: Id<"articleAudioExports">,
+    clips: number[],
+  ) => {
+    const row = await t.query(
+      internal.articleExports.getArticleAudioExportInternal,
+      { exportId },
+    );
+    expect(row?.status).toBe("ready");
+    const file = await t.run(async (ctx) =>
+      (await ctx.storage.get(row!.storageId!))!.arrayBuffer(),
+    );
+    const expected = new Uint8Array(
+      clips.flatMap((id) => {
+        const bytes = edgeMp3();
+        bytes[40] = id;
+        return [...bytes];
+      }),
+    );
+    expect(new Uint8Array(file).slice(-expected.length)).toEqual(expected);
+  };
   const stored = new Map<string, Blob>();
   const spoken: string[] = [];
   const faults: {
     stopAfterTag?: boolean;
     beforeRegistration?: () => Promise<unknown>;
+    beforeSectionSave?: () => Promise<void>;
     transfer?:
       | "interrupted"
       | "short"
@@ -119,6 +144,7 @@ const setup = async () => {
       });
       stored.set(storageUrl!, blob);
       if (body instanceof ReadableStream) await faults.beforeRegistration?.();
+      else if (body instanceof Blob) await faults.beforeSectionSave?.();
       return Response.json({ storageId });
     }
     const clip = stored.get(url);
@@ -152,7 +178,7 @@ const setup = async () => {
     throw new Error("Unexpected request");
   });
   vi.stubGlobal("fetch", network);
-  return { t, account, start, process, spoken, faults, stored };
+  return { t, account, start, process, spoken, faults, stored, expectRecording };
 };
 
 describe("Aria export worker", () => {
@@ -209,28 +235,39 @@ describe("Aria export worker", () => {
     ]);
   });
 
+  it("keeps its own verified bytes when another worker wins every section save", async () => {
+    const { t, start, process, spoken, faults, expectRecording } = await setup();
+    const browser = await start(guest);
+    const member = await start(owner);
+    // Both saw a cold cache. Let the private worker finish between the
+    // guest's first upload and its attempt to publish the first clip.
+    faults.beforeSectionSave = async () => {
+      faults.beforeSectionSave = undefined;
+      await process(member.exportId);
+    };
+    await process(browser.exportId);
+    await expectRecording(member.exportId, [2, 3, 4]);
+    await expectRecording(browser.exportId, [1, 5, 6]);
+    // The three discarded uploads are gone. A fresh export reuses the
+    // private worker's winning clips without synthesizing any more audio.
+    expect(
+      await t.run((ctx) => ctx.db.system.query("_storage").collect()),
+    ).toHaveLength(5);
+    const other = await start(guest, "other-browser");
+    await process(other.exportId);
+    await expectRecording(other.exportId, [2, 3, 4]);
+    expect(spoken).toHaveLength(6);
+  });
+
   it("replaces a demonstrably corrupt middle clip and reuses the verified repair", async () => {
-    const { t, start, process, spoken, faults } = await setup();
+    const { start, process, spoken, faults, expectRecording } = await setup();
     const job = await start(guest);
     await process(job.exportId);
     faults.transfer = "corrupt";
     const member = await start(owner);
     await process(member.exportId);
-    const row = await t.query(
-      internal.articleExports.getArticleAudioExportInternal,
-      { exportId: member.exportId },
-    );
-    expect(row?.status).toBe("ready");
-    const file = await t.run(async (ctx) =>
-      (await ctx.storage.get(row!.storageId!))!.arrayBuffer(),
-    );
-    const bytes = new Uint8Array(file).slice(-864);
-    expect([bytes[40], bytes[328], bytes[616]]).toEqual([1, 4, 3]);
-    const other = await t.mutation(api.articleExports.startArticleAudioExport, {
-      clientId: "new-browser",
-      articleId: row!.articleId,
-      expectedAccess: guest,
-    });
+    await expectRecording(member.exportId, [1, 4, 3]);
+    const other = await start(guest, "new-browser");
     await process(other.exportId);
     expect(spoken).toHaveLength(4);
     expect(spoken[3]).toBe(spoken[1]);
