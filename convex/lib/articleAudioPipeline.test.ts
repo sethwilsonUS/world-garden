@@ -190,7 +190,10 @@ describe("assembleArticleAudio", () => {
     "aborts a stalled %s before the lease runs out",
     async (stall) => {
       vi.useFakeTimers();
-      const started = Promise.withResolvers<AbortSignal | undefined>();
+      let reportStart!: (signal: AbortSignal | undefined) => void;
+      const started = new Promise<AbortSignal | undefined>((resolve) => {
+        reportStart = resolve;
+      });
       vi.stubGlobal("fetch", async (url: string, init: RequestInit) => {
         if (url.endsWith("/artwork"))
           return new Response(null, { status: 404 });
@@ -198,7 +201,7 @@ describe("assembleArticleAudio", () => {
           await new Response(init.body).arrayBuffer();
           throw new Error("Unexpected full upload");
         }
-        started.resolve(init.signal ?? undefined);
+        reportStart(init.signal ?? undefined);
         return new Promise<Response>(() => {});
       });
       const task = assembleArticleAudio({
@@ -218,7 +221,7 @@ describe("assembleArticleAudio", () => {
           uploadStreamToConvexStorage("https://upload.test", stream),
       });
       const assertion = expect(task).rejects.toThrow(/timed out/i);
-      const signal = await started.promise;
+      const signal = await started;
       expect(signal).toBeDefined();
       await vi.advanceTimersByTimeAsync(
         stall === "section" ? 31_000 : 9 * 60_000,
