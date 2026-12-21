@@ -25,11 +25,9 @@ import {
 import { analytics } from "@/lib/analytics";
 import { getQuotaFallbackNoticeForPlayback } from "@/lib/audio-fallback-notice";
 import {
-  awaitSummaryAudioWithMetadata,
   getCachedSummaryAudio,
   preloadAudioUrl,
   primeSummaryAudio,
-  warmSummaryAudioFromText,
 } from "@/lib/audio-prefetch";
 import {
   awaitAudioRequest,
@@ -66,7 +64,7 @@ import {
 } from "@/lib/section-narration";
 import { TTS_NORM_VERSION } from "@/lib/tts-normalize";
 import type { TtsAudioUrlResult } from "@/lib/tts-client";
-import { getTtsMetadata } from "@/lib/tts-profile";
+import { doesTtsMetadataMatch, getTtsMetadata } from "@/lib/tts-profile";
 import { useTtsProfile } from "@/lib/tts-audience";
 import { generateArticleSectionAudioUrlWithMetadata } from "@/lib/article-section-audio-client";
 
@@ -104,22 +102,6 @@ const getStartupNow = (): number =>
   typeof performance !== "undefined" && typeof performance.now === "function"
     ? performance.now()
     : Date.now();
-
-const awaitAudioResultWithTimeout = (
-  promise: Promise<TtsAudioUrlResult | null> | null,
-  timeoutMs: number,
-): Promise<TtsAudioUrlResult | null> | null => {
-  if (!promise) return null;
-
-  let timeoutId: ReturnType<typeof setTimeout> | null = null;
-  const timeout = new Promise<null>((resolve) => {
-    timeoutId = setTimeout(() => resolve(null), timeoutMs);
-  });
-
-  return Promise.race([promise.catch(() => null), timeout]).finally(() => {
-    if (timeoutId) clearTimeout(timeoutId);
-  });
-};
 
 const shouldBypassAudioCacheForStress = (): boolean =>
   process.env.NODE_ENV !== "production" &&
@@ -384,11 +366,14 @@ export const useArticleAudioController = ({
   const getCachedAudioResult = useCallback(
     (sectionKey: string): TtsAudioUrlResult | null => {
       if (bypassAudioCacheForStress) return null;
-      return buildCachedTtsResult(
+      const result = buildCachedTtsResult(
         cachedAudio?.urls[sectionKey],
         cachedAudio?.metadata?.[sectionKey],
         activeTtsMetadata,
       );
+      return doesTtsMetadataMatch(result?.metadata, activeTtsMetadata)
+        ? result
+        : null;
     },
     [activeTtsMetadata, bypassAudioCacheForStress, cachedAudio],
   );
@@ -459,74 +444,31 @@ export const useArticleAudioController = ({
     seedSummaryAudio(cachedSummary);
   }, [getCachedAudioResult, seedSummaryAudio]);
 
+  // Browsing hints only preload clips we already have. A miss must never
+  // enter the playback request cache or start a generation.
+  const preloadCachedAudio = useCallback(
+    (sectionKey: string) => {
+      const result =
+        ttsCache.current.get(sectionKey) ??
+        getCachedAudioResult(sectionKey) ??
+        getAudioRequestResult(ttsRequestCache.current, sectionKey) ??
+        (sectionKey === "summary"
+          ? getCachedSummaryAudio(slug, activeTtsProfile, summarySourceHash)
+          : null);
+      if (result) preloadAudioUrl(result.url);
+      return result;
+    },
+    [activeTtsProfile, getCachedAudioResult, slug, summarySourceHash],
+  );
+
   const warmSummaryForIntent = useCallback(() => {
-    const memorySummary = ttsCache.current.get("summary");
-    if (memorySummary) {
-      seedSummaryAudio(memorySummary);
-      return;
-    }
+    preloadCachedAudio("summary");
+  }, [preloadCachedAudio]);
 
-    const convexSummary = getCachedAudioResult("summary");
-    if (convexSummary) {
-      seedSummaryAudio(convexSummary);
-      return;
-    }
-
-    const prefetchedSummary = getCachedSummaryAudio(
-      slug,
-      activeTtsProfile,
-      summarySourceHash,
-    );
-    if (prefetchedSummary) {
-      seedSummaryAudio(prefetchedSummary);
-      return;
-    }
-
-    const summaryText = getTextForSection("summary");
-    if (!summaryText) return;
-
-    const warmRequestId = requestId.current;
-    warmSummaryAudioFromText(
-      slug,
-      summaryText,
-      activeTtsProfile,
-      summarySourceHash,
-    )
-      .then((result) => {
-        if (result && requestId.current === warmRequestId) {
-          seedSummaryAudio(result);
-        }
-      })
-      .catch(() => {});
-  }, [
-    activeTtsProfile,
-    getCachedAudioResult,
-    getTextForSection,
-    seedSummaryAudio,
-    slug,
-    summarySourceHash,
-  ]);
-
-  const warmAudioForSection = useCallback(
+  const warmPlayAllSection = useCallback(
     async (sectionKey: string): Promise<TtsAudioUrlResult | null> => {
-      const memoryAudio = ttsCache.current.get(sectionKey);
-      if (memoryAudio) {
-        primeAudioRequest(ttsRequestCache.current, sectionKey, memoryAudio);
-        preloadAudioUrl(memoryAudio.url);
-        return memoryAudio;
-      }
-
-      const convexAudio = getCachedAudioResult(sectionKey);
-      if (convexAudio) {
-        seedAudioResult(sectionKey, convexAudio, "convex");
-        return convexAudio;
-      }
-
-      const requestResult = getAudioRequestResult(
-        ttsRequestCache.current,
-        sectionKey,
-      );
-      if (requestResult) return requestResult;
+      const cached = preloadCachedAudio(sectionKey);
+      if (cached) return cached;
 
       const text = getTextForSection(sectionKey);
       if (!text) return null;
@@ -546,26 +488,10 @@ export const useArticleAudioController = ({
     },
     [
       generateTtsFromApi,
-      getCachedAudioResult,
       getTextForSection,
+      preloadCachedAudio,
       seedAudioResult,
     ],
-  );
-
-  const hasWarmAudioCached = useCallback(
-    (sectionKey: string): boolean => {
-      if (ttsCache.current.has(sectionKey)) return true;
-      if (getAudioRequestResult(ttsRequestCache.current, sectionKey))
-        return true;
-      if (
-        sectionKey === "summary" &&
-        getCachedSummaryAudio(slug, activeTtsProfile, summarySourceHash)
-      ) {
-        return true;
-      }
-      return getCachedAudioResult(sectionKey) !== null;
-    },
-    [activeTtsProfile, getCachedAudioResult, slug, summarySourceHash],
   );
 
   const warmPlayAllQueue = useCallback(
@@ -574,17 +500,21 @@ export const useArticleAudioController = ({
         queue,
         PLAY_ALL_WARM_WINDOW,
       )) {
-        void warmAudioForSection(item.sectionKey);
+        void warmPlayAllSection(item.sectionKey);
       }
     },
-    [warmAudioForSection],
+    [warmPlayAllSection],
   );
 
   const warmPlayAllForIntent = useCallback(() => {
     warmSummaryForIntent();
-    if (!article) return;
-    warmPlayAllQueue(buildPlayAllQueue(article));
-  }, [article, warmPlayAllQueue, warmSummaryForIntent]);
+    for (const item of selectNextWarmQueueItems(
+      narrationTracks,
+      PLAY_ALL_WARM_WINDOW,
+    )) {
+      preloadCachedAudio(item.sectionKey);
+    }
+  }, [narrationTracks, preloadCachedAudio, warmSummaryForIntent]);
 
   const audioEndedRef = useRef<() => void>(() => {});
   const generateAudioRef = useRef<GenerateAudio>(() => {});
@@ -714,10 +644,18 @@ export const useArticleAudioController = ({
     if (shouldDisableViewportWarmForStress()) return;
     if (!canUseViewportAudioWarm()) return;
     const viewportWarmKey = `${activeTtsCacheKey}::${slug}`;
-    if (viewportWarmedArticleKey.current === viewportWarmKey) return;
-    if (typeof IntersectionObserver === "undefined") return;
+    if (!warmRegion || typeof IntersectionObserver === "undefined") return;
 
-    if (!warmRegion) return;
+    const preloadVisibleAudio = () => {
+      warmSummaryForIntent();
+      const first = narrationTracks.find((track) => track.sectionIdx !== null);
+      if (first) preloadCachedAudio(first.sectionKey);
+    };
+    if (viewportWarmedArticleKey.current === viewportWarmKey) {
+      // The cache subscription may resolve after the first intersection.
+      preloadVisibleAudio();
+      return;
+    }
 
     const observer = new IntersectionObserver(
       (entries) => {
@@ -725,34 +663,7 @@ export const useArticleAudioController = ({
 
         observer.disconnect();
         viewportWarmedArticleKey.current = viewportWarmKey;
-
-        const queue = buildPlayAllQueue(article);
-        const firstSection = queue.find((item) => item.sectionIdx !== null);
-        const summaryText = article.summary ?? "";
-        const firstSectionText = firstSection
-          ? getTextForSection(firstSection.sectionKey)
-          : "";
-
-        if (!summaryText.trim() && !firstSectionText.trim()) return;
-
-        const warmTargets = [
-          summaryText.trim() ? "summary" : null,
-          firstSection && firstSectionText.trim()
-            ? firstSection.sectionKey
-            : null,
-        ].filter((sectionKey): sectionKey is string => sectionKey !== null);
-
-        if (warmTargets.length === 0) return;
-        if (warmTargets.every((sectionKey) => hasWarmAudioCached(sectionKey))) {
-          return;
-        }
-
-        if (summaryText.trim() && !hasWarmAudioCached("summary")) {
-          warmSummaryForIntent();
-        }
-        if (firstSection && !hasWarmAudioCached(firstSection.sectionKey)) {
-          void warmAudioForSection(firstSection.sectionKey);
-        }
+        preloadVisibleAudio();
       },
       { rootMargin: "160px 0px" },
     );
@@ -762,10 +673,9 @@ export const useArticleAudioController = ({
   }, [
     article,
     activeTtsCacheKey,
-    getTextForSection,
-    hasWarmAudioCached,
+    narrationTracks,
+    preloadCachedAudio,
     slug,
-    warmAudioForSection,
     warmSummaryForIntent,
     warmRegion,
   ]);
@@ -902,24 +812,16 @@ export const useArticleAudioController = ({
           ? (getCachedSummaryAudio(slug, activeTtsProfile, summarySourceHash) ??
             getAudioRequestResult(ttsRequestCache.current, sectionKey))
           : getAudioRequestResult(ttsRequestCache.current, sectionKey);
-      const inflightAudio =
-        sectionKey === "summary"
-          ? (awaitAudioResultWithTimeout(
-              awaitSummaryAudioWithMetadata(
-                slug,
-                activeTtsProfile,
-                summarySourceHash,
-              ),
-              PLAY_ALL_PREFETCH_WAIT_TIMEOUT_MS,
-            ) ??
-            awaitAudioRequest(ttsRequestCache.current, sectionKey, {
-              staleAfterMs: PLAY_ALL_PREFETCH_WAIT_TIMEOUT_MS,
-              clearOnTimeout: true,
-            }))
-          : awaitAudioRequest(ttsRequestCache.current, sectionKey, {
-              staleAfterMs: PLAY_ALL_PREFETCH_WAIT_TIMEOUT_MS,
-              clearOnTimeout: true,
-            });
+      // Only wait for work started by a listening action. The section route
+      // already checks the cache, so a pending link lookup needn't delay Play.
+      const inflightAudio = awaitAudioRequest(
+        ttsRequestCache.current,
+        sectionKey,
+        {
+          staleAfterMs: PLAY_ALL_PREFETCH_WAIT_TIMEOUT_MS,
+          clearOnTimeout: true,
+        },
+      );
 
       resolveAudioStartup({
         memory: null,
@@ -1028,12 +930,12 @@ export const useArticleAudioController = ({
     analytics.playAll(summaryOnly ? "summary" : "full");
     const queue = buildPlayAllQueue(article);
     if (queue.length === 0) return;
-    warmPlayAllQueue(queue);
 
     const first = queue.shift()!;
     playAllQueue.current = queue;
     isPlayingAllRef.current = true;
     generateAudio(first.sectionKey, first.label, first.sectionIdx, "play_all");
+    warmPlayAllQueue(queue);
   }, [article, generateAudio, narrationTracks, warmPlayAllQueue]);
 
   const handleStopPlayAll = useCallback(() => {
@@ -1373,9 +1275,9 @@ export const useArticleAudioController = ({
 
   const handleWarmSection = useCallback(
     (index: number) => {
-      void warmAudioForSection(`section-${index}`);
+      preloadCachedAudio(`section-${index}`);
     },
-    [warmAudioForSection],
+    [preloadCachedAudio],
   );
 
   const handleDownloadAll = useCallback(async () => {

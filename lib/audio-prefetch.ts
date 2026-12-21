@@ -1,14 +1,17 @@
-import { generateArticleSectionAudioUrlWithMetadata } from "@/lib/article-section-audio-client";
+import type { ConvexReactClient } from "convex/react";
+import { api } from "@/convex/_generated/api";
+import type { Id } from "@/convex/_generated/dataModel";
 import { buildArticleNarrationTracks } from "@/lib/section-narration";
 import type { TtsAudioUrlResult } from "@/lib/tts-client";
-import type { TtsProfile } from "@/lib/tts-profile";
+import { isTtsMetadataValid, type TtsProfile } from "@/lib/tts-profile";
 import type { WikipediaArticle } from "@/lib/wikipedia-contracts";
 
-type FetchArticleFn = (args: { slug: string }) => Promise<WikipediaArticle>;
+type PrefetchArticle = WikipediaArticle & { _id?: Id<"articles"> };
+type FetchArticleFn = (args: { slug: string }) => Promise<PrefetchArticle>;
 
 /* ── Shared article fetch cache ── */
 
-const articleFetchCache = new Map<string, Promise<WikipediaArticle>>();
+const articleFetchCache = new Map<string, Promise<PrefetchArticle>>();
 
 const fetchArticleCached = (slug: string, fetchArticle: FetchArticleFn) => {
   if (!articleFetchCache.has(slug)) {
@@ -62,20 +65,6 @@ const summaryCacheKey = (
   sourceHash: string,
 ): string => `${profile.ttsCacheKey}::${slug}::${sourceHash}`;
 
-const generateTts = async (
-  slug: string,
-  sourceHash: string,
-  profile: SummaryTtsProfile,
-  localText: string,
-): Promise<TtsAudioUrlResult> =>
-  await generateArticleSectionAudioUrlWithMetadata({
-    slug,
-    sectionKey: "summary",
-    sourceHash,
-    provider: profile.provider,
-    localText,
-  });
-
 const startSummaryWarm = (
   slug: string,
   profile: SummaryTtsProfile,
@@ -102,6 +91,7 @@ const startSummaryWarm = (
       if (cache.get(key) === entry) {
         if (result) {
           entry.result = result;
+          preloadAudioUrl(result.url);
         } else {
           cache.delete(key);
         }
@@ -142,37 +132,40 @@ export const preloadAudioUrl = (url: string): void => {
   audio.load?.();
 };
 
-export const warmSummaryAudioFromText = (
-  slug: string,
-  summary: string,
-  profile: SummaryTtsProfile,
-  sourceHash?: string,
-): Promise<TtsAudioUrlResult | null> =>
-  startSummaryWarm(slug, profile, sourceHash, async () => {
-    const text = summary.trim();
-    if (!text || !sourceHash) return null;
-    return await generateTts(slug, sourceHash, profile, text);
-  });
-
-/**
- * Start fetching article data + generating TTS audio for the summary.
- * No-ops if the exact provider-qualified, revision-bound summary track is
- * already in flight or cached.
- */
+/** Link hints can read public Section Audio, even if article data arrives later. */
 export const warmSummaryAudio = async (
   slug: string,
   fetchArticle: FetchArticleFn,
-  profile: SummaryTtsProfile,
+  profile: TtsProfile,
+  convex: Pick<ConvexReactClient, "query">,
 ): Promise<TtsAudioUrlResult | null> => {
   try {
     const article = await fetchArticleCached(slug, fetchArticle);
+    const articleId = article._id;
+    if (!articleId || profile.provider !== "edge") return null;
     const summaryTrack = buildArticleNarrationTracks(article).find(
       (track) => track.sectionKey === "summary",
     );
     if (!summaryTrack) return null;
-    return await startSummaryWarm(slug, profile, summaryTrack.sourceHash, () =>
-      generateTts(slug, summaryTrack.sourceHash, profile, summaryTrack.text),
-    );
+    const { sectionKey, sourceHash } = summaryTrack;
+    return await startSummaryWarm(slug, profile, sourceHash, async () => {
+      const cached = await convex.query(api.audio.getAllSectionAudio, {
+        articleId,
+        ttsNormVersion: profile.ttsNormVersion,
+        ttsCacheKey: profile.ttsCacheKey,
+        sourceHashes: [{ sectionKey, sourceHash }],
+      });
+      const url = cached.urls[sectionKey];
+      const metadata = cached.metadata[sectionKey];
+      if (
+        !url ||
+        !isTtsMetadataValid(metadata) ||
+        metadata.ttsCacheKey !== profile.ttsCacheKey
+      ) {
+        return null;
+      }
+      return { url, metadata };
+    });
   } catch {
     return null;
   }
@@ -209,13 +202,4 @@ export const awaitSummaryAudio = (
     ? (cache
         .get(summaryCacheKey(slug, profile, sourceHash))
         ?.promise.then((result) => result?.url ?? null) ?? null)
-    : null;
-
-export const awaitSummaryAudioWithMetadata = (
-  slug: string,
-  profile: SummaryTtsProfile,
-  sourceHash?: string,
-): Promise<TtsAudioUrlResult | null> | null =>
-  sourceHash
-    ? (cache.get(summaryCacheKey(slug, profile, sourceHash))?.promise ?? null)
     : null;
