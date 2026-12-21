@@ -35,6 +35,7 @@ import type * as lib_articleAudioPipeline from "../lib/articleAudioPipeline.js";
 import type * as lib_functionReferenceFromExport from "../lib/functionReferenceFromExport.js";
 import type * as lib_personalPlaylistPersistence from "../lib/personalPlaylistPersistence.js";
 import type * as lib_personalPlaylistWorker from "../lib/personalPlaylistWorker.js";
+import type * as lib_podcastPublication from "../lib/podcastPublication.js";
 import type * as lib_storageUpload from "../lib/storageUpload.js";
 import type * as lib_trendingBriefDraft from "../lib/trendingBriefDraft.js";
 import type * as lib_ttsAudioVariants from "../lib/ttsAudioVariants.js";
@@ -84,6 +85,7 @@ declare const fullApi: ApiFromModules<{
   "lib/functionReferenceFromExport": typeof lib_functionReferenceFromExport;
   "lib/personalPlaylistPersistence": typeof lib_personalPlaylistPersistence;
   "lib/personalPlaylistWorker": typeof lib_personalPlaylistWorker;
+  "lib/podcastPublication": typeof lib_podcastPublication;
   "lib/storageUpload": typeof lib_storageUpload;
   "lib/trendingBriefDraft": typeof lib_trendingBriefDraft;
   "lib/ttsAudioVariants": typeof lib_ttsAudioVariants;

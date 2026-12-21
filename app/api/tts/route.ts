@@ -8,6 +8,11 @@ import {
   getServerTtsMaxWordsPerRequest,
   type TtsRequest,
 } from "@/lib/tts-contract";
+import { InvalidEdgeAudioError, readEdgeTtsAudio } from "@/lib/edge-tts-audio";
+import {
+  createRequestDeadline,
+  runWithAbortSignal,
+} from "@/lib/request-deadline";
 import { getTrendingTtsProfile } from "@/lib/trending-audio-profile";
 import {
   buildTtsMetadataHeaders,
@@ -60,6 +65,12 @@ const boundedProviderIdentifier = (value: string): string | null => {
 
 const getErrorMessage = (error: unknown): string =>
   error instanceof Error ? error.message : "Audio generation failed";
+
+class StaleNarratorError extends Error {
+  constructor() {
+    super("The narrator changed. Refresh the page to listen.");
+  }
+}
 
 class TtsUpstreamTimeoutError extends Error {
   constructor(message: string) {
@@ -314,6 +325,7 @@ const audioResponse = (
   const headers = {
     "Content-Type": "audio/mpeg",
     "Content-Length": String(audioBuffer.length),
+    "X-Curio-TTS-Audio-Bytes": String(audioBuffer.length),
     ...buildTtsMetadataHeaders(metadata, options),
     ...(options?.quotaMode
       ? { "X-Curio-TTS-Quota-Mode": options.quotaMode }
@@ -506,68 +518,63 @@ const generateEdgeSpeech = async (
   });
   recordTtsAttempt(boundaryAttempt);
 
-  let response: Response;
-  try {
-    response = await fetchWithTimeout(target.url, {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        ...target.protectionHeaders,
-      },
-      body: JSON.stringify({
-        text,
-        voiceId: profile.voiceId,
-      }),
-    });
-  } catch (error) {
-    recordTtsAttempt(
-      updateTtsAttempt(boundaryAttempt, {
-        lifecycleVersion: 1,
-        state: "unknown_after_dispatch",
-        failureCategory: classifyDispatchedTtsError(error),
-        completedAt: Date.now(),
-      }),
-    );
-    throw error;
-  }
-
-  if (!response.ok) {
-    recordTtsAttempt(
-      updateTtsAttempt(boundaryAttempt, {
-        lifecycleVersion: 1,
-        state: "failed_after_dispatch",
-        failureCategory:
-          response.status >= 500 ? "provider_http_5xx" : "provider_http_4xx",
-        completedAt: Date.now(),
-      }),
-    );
-    throw new Error(await readErrorBody(response));
-  }
-
+  const timeoutMs = getTtsUpstreamTimeoutMs();
+  const timeoutMessage = `TTS upstream request timed out after ${timeoutMs}ms`;
+  const deadline = createRequestDeadline(timeoutMs, timeoutMessage, req.signal);
   let audioBuffer: Buffer;
+  let httpFailure: AiCostFailureCategory | undefined;
   try {
-    audioBuffer = Buffer.from(await response.arrayBuffer());
-  } catch (error) {
+    audioBuffer = await runWithAbortSignal(deadline.signal, async () => {
+      const response = await fetch(target.url, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "Accept-Encoding": "identity",
+          ...target.protectionHeaders,
+        },
+        body: JSON.stringify({ text, voiceId: profile.voiceId }),
+        signal: deadline.signal,
+      });
+      if (!response.ok) {
+        // Proxies may return HTML or private diagnostics. Keep the status
+        // actionable without forwarding an arbitrary upstream error body.
+        void response.body?.cancel().catch(() => {});
+        if (response.status === 504) {
+          httpFailure = "timeout";
+          throw new TtsUpstreamTimeoutError("Edge TTS generation timed out");
+        }
+        httpFailure =
+          response.status >= 500 ? "provider_http_5xx" : "provider_http_4xx";
+        if (response.status === 409) throw new StaleNarratorError();
+        throw new Error("Edge TTS generation failed");
+      }
+      const { audio, metadata } = await readEdgeTtsAudio(response);
+      if (metadata.ttsCacheKey !== profile.ttsCacheKey) {
+        throw new InvalidEdgeAudioError();
+      }
+      return Buffer.from(audio.buffer);
+    });
+  } catch (cause) {
+    const error =
+      deadline.signal.aborted && !req.signal.aborted
+        ? new TtsUpstreamTimeoutError(timeoutMessage)
+        : cause;
+    const knownFailure =
+      httpFailure ??
+      (error instanceof InvalidEdgeAudioError ? "invalid_response" : undefined);
     recordTtsAttempt(
       updateTtsAttempt(boundaryAttempt, {
         lifecycleVersion: 1,
-        state: "unknown_after_dispatch",
-        failureCategory: classifyDispatchedTtsError(error),
+        state: knownFailure
+          ? "failed_after_dispatch"
+          : "unknown_after_dispatch",
+        failureCategory: knownFailure ?? classifyDispatchedTtsError(error),
         completedAt: Date.now(),
       }),
     );
     throw error;
-  }
-  if (audioBuffer.length === 0) {
-    recordTtsAttempt(
-      updateTtsAttempt(boundaryAttempt, {
-        lifecycleVersion: 1,
-        state: "failed_after_dispatch",
-        failureCategory: "empty_response",
-        completedAt: Date.now(),
-      }),
-    );
-    throw new Error("No audio was generated");
+  } finally {
+    deadline.dispose();
   }
 
   recordTtsAttempt(
@@ -932,6 +939,13 @@ export const POST = async (req: NextRequest) => {
       return response;
     }
   } catch (err) {
+    if (req.signal.aborted) return new NextResponse(null, { status: 499 });
+    const statusCode =
+      err instanceof StaleNarratorError
+        ? 409
+        : effectiveProvider === "edge" && err instanceof TtsUpstreamTimeoutError
+          ? 504
+          : 500;
     console.error(
       `${effectiveProvider === "edge" ? "Edge" : "OpenAI"} TTS generation failed:`,
       err,
@@ -943,11 +957,14 @@ export const POST = async (req: NextRequest) => {
       fallback: usedFallback,
       fallbackReason: effectiveFallbackReason,
       status: "error",
-      statusCode: 500,
+      statusCode,
       quotaMode: quotaDecision?.mode,
       quotaExceeded: quotaDecision?.exceeded,
       wordCount,
     });
-    return NextResponse.json({ error: getErrorMessage(err) }, { status: 500 });
+    return NextResponse.json(
+      { error: getErrorMessage(err) },
+      { status: statusCode },
+    );
   }
 };

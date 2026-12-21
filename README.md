@@ -216,7 +216,13 @@ This starts both the Next.js frontend and the Convex backend in parallel.
 
 Edge speech uses Microsoft neural voices via the Python [`edge-tts`](https://pypi.org/project/edge-tts/) package. On Vercel, this runs as a serverless function automatically behind `/api/tts/edge`.
 
-For local development, you just need Python 3 installed. The venv is created automatically the first time you run `npm run dev:python` — no manual setup required. The venv lives at `.edge-tts-venv/` in the project root (gitignored) so it survives reboots.
+Use Python 3.12 to match CI and Vercel. For `npm run local`, run the following command once to create or update the project’s ignored `.edge-tts-venv/` environment. The subprocess and the standalone server both check the installed release against [requirements.txt](requirements.txt).
+
+```bash
+bash scripts/ensure-edge-tts.sh -c "from _python.tts import EDGE_TTS_VERSION; print(EDGE_TTS_VERSION)"
+```
+
+`npm run dev:python` prepares that environment automatically. For an external interpreter set with `EDGE_TTS_PYTHON_PATH`, install the same requirements manually with `"$EDGE_TTS_PYTHON_PATH" -m pip install -r requirements.txt`. The setup script leaves external environments alone.
 
 If you want to run the standalone Python TTS server (useful for testing the Vercel function locally):
 
@@ -257,7 +263,7 @@ EDGE_TTS_PYTHON_PATH=/path/to/your/python3 npm run local
 | `EDGE_TTS_VOICE_ID`                            | No                      | Public/default Edge voice; defaults to `en-US-AriaNeural`; mirror custom values in Convex and `NEXT_PUBLIC_EDGE_TTS_VOICE_ID`                                                                                   |
 | `TTS_UPSTREAM_TIMEOUT_MS`                      | No                      | Per-provider TTS request timeout; defaults to `45000` ms                                                                                                                                                        |
 | `TTS_OPENAI_INTERACTIVE_FALLBACK_MS`           | No                      | Interactive OpenAI request budget before the route stops waiting and falls back sequentially to Edge; defaults to `25000` ms                                                                                    |
-| `EDGE_TTS_TIMEOUT_MS`                          | No                      | Local Edge TTS subprocess timeout; defaults to `60000` ms                                                                                                                                                       |
+| `EDGE_TTS_TIMEOUT_MS`                          | No                      | Edge budget defaults to `40000` ms. Python reserves 10% of the shortest Edge, upstream or client deadline for overhead.                                                                                         |
 | `VERCEL_AUTOMATION_BYPASS_SECRET`              | Protected previews      | System environment variable Vercel injects after Protection Bypass for Automation is enabled; trusted self-calls forward it, and the build securely copies it into the exact isolated Convex Preview            |
 | `TTS_PUBLIC_OPENAI_BURST_LIMIT`                | No                      | Authenticated OpenAI TTS burst quota per IP (legacy variable name); defaults to `120` requests                                                                                                                  |
 | `TTS_PUBLIC_OPENAI_BURST_WINDOW_MS`            | No                      | Authenticated OpenAI TTS burst window (legacy variable name); defaults to `600000` ms                                                                                                                           |

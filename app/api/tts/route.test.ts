@@ -1,3 +1,4 @@
+import { edgeMp3, edgeSpeechResponse } from "@/test-utils/edge-tts-audio";
 import { NextRequest } from "next/server";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
@@ -71,10 +72,7 @@ describe("POST /api/tts", () => {
     auth.mockResolvedValue({ userId: null });
     const fetchMock = vi.fn<typeof fetch>(async (input: RequestInfo | URL) => {
       expect(String(input)).toBe("https://curiogarden.org/api/tts/edge");
-      return new Response(new Uint8Array([0xff, 0xfb, 0x89]), {
-        status: 200,
-        headers: { "Content-Type": "audio/mpeg" },
-      });
+      return edgeSpeechResponse();
     });
     vi.stubGlobal("fetch", fetchMock);
 
@@ -105,6 +103,155 @@ describe("POST /api/tts", () => {
     ).toEqual(["interactive_article", "interactive_article"]);
   });
 
+  it("requests identity encoding and verifies decoded audio if a proxy compresses it", async () => {
+    auth.mockResolvedValue({ userId: null });
+    // Fetch exposes decoded bytes while preserving the compressed wire length.
+    const upstream = edgeSpeechResponse();
+    upstream.headers.set("Content-Type", "Audio/MPEG; charset=binary");
+    upstream.headers.set("Content-Encoding", "gzip");
+    upstream.headers.set("Content-Length", "42");
+    const fetchMock = vi.fn<typeof fetch>().mockResolvedValue(upstream);
+    vi.stubGlobal("fetch", fetchMock);
+    const { POST } = await import("./route");
+    const response = await POST(
+      new NextRequest("https://curiogarden.org/api/tts", {
+        method: "POST",
+        body: JSON.stringify({ text: "Silver lanterns." }),
+      }),
+    );
+    expect(response.status).toBe(200);
+    expect(new Uint8Array(await response.arrayBuffer())).toEqual(edgeMp3());
+    expect(
+      new Headers(fetchMock.mock.calls[0][1]?.headers).get("Accept-Encoding"),
+    ).toBe("identity");
+  });
+
+  it.each([
+    "truncated",
+    "invalid",
+    "missing metadata",
+    "other voice",
+    "wrong length",
+    "wrong wire length",
+    "wrong identity length",
+    "compressed, missing decoded length",
+    "compressed, wrong decoded length",
+  ])(
+    "fails closed on %s Edge responses before returning audio",
+    async (fault) => {
+      auth.mockResolvedValue({ userId: null });
+      const bytes = edgeMp3();
+      if (fault === "invalid") bytes[144] = 0;
+      const upstream = edgeSpeechResponse(
+        fault === "truncated" ? bytes.slice(0, 144) : bytes,
+      );
+      if (fault === "missing metadata")
+        upstream.headers.delete("X-Curio-TTS-Cache-Key");
+      if (fault === "other voice")
+        upstream.headers.set("X-Curio-TTS-Voice", "en-US-GuyNeural");
+      if (fault === "wrong length")
+        upstream.headers.set("X-Curio-TTS-Audio-Bytes", "432");
+      if (fault === "wrong wire length" || fault === "wrong identity length")
+        upstream.headers.set("Content-Length", "42");
+      if (fault === "wrong identity length")
+        upstream.headers.set("Content-Encoding", "identity");
+      if (fault.startsWith("compressed,")) {
+        upstream.headers.set("Content-Encoding", "br");
+        upstream.headers.set("Content-Length", "42");
+        if (fault.includes("missing"))
+          upstream.headers.delete("X-Curio-TTS-Audio-Bytes");
+        else upstream.headers.set("X-Curio-TTS-Audio-Bytes", "432");
+      }
+      vi.stubGlobal("fetch", vi.fn().mockResolvedValue(upstream));
+      const { POST } = await import("./route");
+      const response = await POST(
+        new NextRequest("https://curiogarden.org/api/tts", {
+          method: "POST",
+          body: JSON.stringify({ text: "Silver lanterns." }),
+        }),
+      );
+      expect(response.ok).toBe(false);
+      expect(response.headers.get("Content-Type")).toContain(
+        "application/json",
+      );
+      expect(fetch).toHaveBeenCalledOnce();
+      expect(recordProviderAttempt).toHaveBeenLastCalledWith(
+        expect.objectContaining({
+          failureCategory: "invalid_response",
+          state: "failed_after_dispatch",
+        }),
+      );
+    },
+  );
+
+  it.each([
+    [409, "The narrator changed. Refresh the page to listen."],
+    [504, "Edge TTS generation timed out"],
+  ] as const)(
+    "preserves Edge status %i with a safe message",
+    async (status, error) => {
+      auth.mockResolvedValue({ userId: null });
+      const upstream = Response.json(
+        { error: "Private upstream details" },
+        { status },
+      );
+      vi.stubGlobal("fetch", vi.fn().mockResolvedValue(upstream));
+      const { POST } = await import("./route");
+      const response = await POST(
+        new NextRequest("https://curiogarden.org/api/tts", {
+          method: "POST",
+          body: JSON.stringify({
+            text: "Silver lanterns.",
+            provider: "edge",
+            voiceId: status === 409 ? "en-US-GuyNeural" : "en-US-AriaNeural",
+          }),
+        }),
+      );
+      expect(response.status).toBe(status);
+      expect(await response.json()).toEqual({ error });
+      expect(track).toHaveBeenCalledWith(
+        "TTS Route",
+        expect.objectContaining({ status: "error", statusCode: status }),
+      );
+    },
+  );
+
+  it.each(["cancelled", "timed out"])(
+    "discards a %s Edge body after the response headers arrive",
+    async (reason) => {
+      auth.mockResolvedValue({ userId: null });
+      vi.useFakeTimers();
+      vi.stubEnv("TTS_UPSTREAM_TIMEOUT_MS", "150");
+      const caller = new AbortController();
+      const stream = new ReadableStream<Uint8Array>({
+        start(controller) {
+          controller.enqueue(edgeMp3());
+          setTimeout(() => controller.close(), 300);
+        },
+      });
+      const upstream = edgeSpeechResponse(stream);
+      vi.stubGlobal("fetch", vi.fn().mockResolvedValue(upstream));
+      const { POST } = await import("./route");
+      const pending = POST(
+        new NextRequest("https://curiogarden.org/api/tts", {
+          method: "POST",
+          body: JSON.stringify({ text: "Silver lanterns." }),
+          signal: caller.signal,
+        }),
+      );
+      await vi.waitFor(() => expect(upstream.bodyUsed).toBe(true));
+      if (reason === "cancelled") caller.abort();
+      await vi.advanceTimersByTimeAsync(350);
+      expect((await pending).status).toBe(reason === "cancelled" ? 499 : 504);
+      expect(fetch).toHaveBeenCalledOnce();
+      expect(recordProviderAttempt).toHaveBeenLastCalledWith(
+        expect.objectContaining({
+          failureCategory: reason === "cancelled" ? "aborted" : "timeout",
+        }),
+      );
+    },
+  );
+
   it("rejects direct requests above the speech character limit", async () => {
     const fetchMock = vi.fn<typeof fetch>();
     vi.stubGlobal("fetch", fetchMock);
@@ -130,13 +277,7 @@ describe("POST /api/tts", () => {
     auth.mockResolvedValue({ userId: null });
     vi.stubGlobal(
       "fetch",
-      vi.fn(
-        async () =>
-          new Response(new Uint8Array([0xff, 0xfb, 0x89]), {
-            status: 200,
-            headers: { "Content-Type": "audio/mpeg" },
-          }),
-      ),
+      vi.fn(async () => edgeSpeechResponse()),
     );
     const headers = await getTrustedTtsGenerationHeaders(
       "https://curiogarden.org",
@@ -167,13 +308,7 @@ describe("POST /api/tts", () => {
     auth.mockResolvedValue({ userId: null });
     vi.stubGlobal(
       "fetch",
-      vi.fn(
-        async () =>
-          new Response(new Uint8Array([0xff, 0xfb, 0x89]), {
-            status: 200,
-            headers: { "Content-Type": "audio/mpeg" },
-          }),
-      ),
+      vi.fn(async () => edgeSpeechResponse()),
     );
 
     const { POST } = await import("./route");
@@ -203,10 +338,7 @@ describe("POST /api/tts", () => {
     vi.stubEnv("TTS_EDGE_FALLBACK", "false");
     const fetchMock = vi.fn<typeof fetch>(async (input: RequestInfo | URL) => {
       expect(String(input)).toBe("https://curiogarden.org/api/tts/edge");
-      return new Response(new Uint8Array([0xff, 0xfb, 0x88]), {
-        status: 200,
-        headers: { "Content-Type": "audio/mpeg" },
-      });
+      return edgeSpeechResponse();
     });
     vi.stubGlobal("fetch", fetchMock);
 
@@ -286,10 +418,7 @@ describe("POST /api/tts", () => {
       .mockImplementation(() => undefined);
     const fetchMock = vi.fn<typeof fetch>(async (input: RequestInfo | URL) => {
       expect(String(input)).toBe("https://curiogarden.org/api/tts/edge");
-      return new Response(new Uint8Array([0xff, 0xfb, 0x86]), {
-        status: 200,
-        headers: { "Content-Type": "audio/mpeg" },
-      });
+      return edgeSpeechResponse();
     });
     vi.stubGlobal("fetch", fetchMock);
 
@@ -322,10 +451,7 @@ describe("POST /api/tts", () => {
     auth.mockResolvedValue({ userId: "user_local" });
     const fetchMock = vi.fn<typeof fetch>(async (input: RequestInfo | URL) => {
       expect(String(input)).toBe("https://curiogarden.org/api/tts/edge");
-      return new Response(new Uint8Array([0xff, 0xfb, 0x85]), {
-        status: 200,
-        headers: { "Content-Type": "audio/mpeg" },
-      });
+      return edgeSpeechResponse();
     });
     vi.stubGlobal("fetch", fetchMock);
 
@@ -447,13 +573,7 @@ describe("POST /api/tts", () => {
     vi.stubEnv("TTS_QUOTA_BYPASS_SECRET", "internal-secret");
     vi.stubGlobal(
       "fetch",
-      vi.fn(
-        async () =>
-          new Response(new Uint8Array([0xff, 0xfb, 0x90]), {
-            status: 200,
-            headers: { "Content-Type": "audio/mpeg" },
-          }),
-      ),
+      vi.fn(async () => edgeSpeechResponse()),
     );
 
     const { POST } = await import("./route");
@@ -491,10 +611,7 @@ describe("POST /api/tts", () => {
       }
 
       if (url === "https://world-garden-preview.vercel.app/api/tts/edge") {
-        return new Response(new Uint8Array([0xff, 0xfb, 0x91, 0x64]), {
-          status: 200,
-          headers: { "Content-Type": "audio/mpeg" },
-        });
+        return edgeSpeechResponse();
       }
 
       throw new Error(`Unexpected fetch: ${url}`);
@@ -514,7 +631,7 @@ describe("POST /api/tts", () => {
     const bytes = new Uint8Array(await response.arrayBuffer());
 
     expect(response.status).toBe(200);
-    expect(Array.from(bytes)).toEqual([0xff, 0xfb, 0x91, 0x64]);
+    expect(bytes).toEqual(edgeMp3());
     expect(response.headers.get("X-Curio-TTS-Provider")).toBe("edge");
     expect(response.headers.get("X-Curio-TTS-Model")).toBe("edge-tts");
     expect(response.headers.get("X-Curio-TTS-Voice")).toBe("en-US-AriaNeural");
@@ -564,7 +681,7 @@ describe("POST /api/tts", () => {
         effectiveProvider: "edge",
         state: "succeeded",
         failureCategory: null,
-        responseAudioBytes: 4,
+        responseAudioBytes: 288,
         audioDurationMs: 3_200,
         durationMeasurement: "estimated",
         isFallbackAttempt: true,
@@ -920,10 +1037,7 @@ describe("POST /api/tts", () => {
         );
       }
       if (url === "https://curiogarden.org/api/tts/edge") {
-        return new Response(new Uint8Array([0xff, 0xfb, 0x91]), {
-          status: 200,
-          headers: { "Content-Type": "audio/mpeg" },
-        });
+        return edgeSpeechResponse();
       }
       throw new Error(`Unexpected fetch: ${url}`);
     });
@@ -962,10 +1076,7 @@ describe("POST /api/tts", () => {
         );
       }
       if (url === "https://curiogarden.org/api/tts/edge") {
-        return new Response(new Uint8Array([0xff, 0xfb, 0x91]), {
-          status: 200,
-          headers: { "Content-Type": "audio/mpeg" },
-        });
+        return edgeSpeechResponse();
       }
       throw new Error(`Unexpected fetch: ${url}`);
     });
@@ -1036,10 +1147,7 @@ describe("POST /api/tts", () => {
       if (String(input) === "https://api.openai.com/v1/audio/speech") {
         return Response.json({ error: "unavailable" }, { status: 503 });
       }
-      return new Response(new Uint8Array([0xff, 0xfb, 0xa0]), {
-        status: 200,
-        headers: { "Content-Type": "audio/mpeg" },
-      });
+      return edgeSpeechResponse();
     });
     vi.stubGlobal("fetch", fetchMock);
 
@@ -1095,10 +1203,7 @@ describe("POST /api/tts", () => {
         }
 
         if (url === "https://curiogarden.org/api/tts/edge") {
-          return new Response(new Uint8Array([0xff, 0xfb, 0x91, 0x64]), {
-            status: 200,
-            headers: { "Content-Type": "audio/mpeg" },
-          });
+          return edgeSpeechResponse();
         }
 
         throw new Error(`Unexpected fetch: ${url}`);
@@ -1121,7 +1226,7 @@ describe("POST /api/tts", () => {
     const bytes = new Uint8Array(await response.arrayBuffer());
 
     expect(response.status).toBe(200);
-    expect(Array.from(bytes)).toEqual([0xff, 0xfb, 0x91, 0x64]);
+    expect(bytes).toEqual(edgeMp3());
     expect(response.headers.get("X-Curio-TTS-Provider")).toBe("edge");
     expect(response.headers.get("X-Curio-TTS-Fallback")).toBe("true");
     expect(response.headers.get("X-Curio-TTS-Fallback-Reason")).toBe(
@@ -1181,10 +1286,7 @@ describe("POST /api/tts", () => {
         }
 
         if (url === "https://curiogarden.org/api/tts/edge") {
-          return new Response(new Uint8Array([0xff, 0xfb, 0x91, 0x64]), {
-            status: 200,
-            headers: { "Content-Type": "audio/mpeg" },
-          });
+          return edgeSpeechResponse();
         }
 
         throw new Error(`Unexpected fetch: ${url}`);
@@ -1375,12 +1477,7 @@ describe("POST /api/tts", () => {
               if (url === "https://api.openai.com/v1/audio/speech") {
                 reject(new Error("OpenAI eventually failed"));
               } else {
-                resolve(
-                  new Response(new Uint8Array([0xff, 0xfb, 0x91]), {
-                    status: 200,
-                    headers: { "Content-Type": "audio/mpeg" },
-                  }),
-                );
+                resolve(edgeSpeechResponse());
               }
             }, 100);
           });
@@ -1404,7 +1501,7 @@ describe("POST /api/tts", () => {
     await vi.advanceTimersByTimeAsync(200);
     const response = await responsePromise;
 
-    expect(response.status).toBe(500);
+    expect(response.status).toBe(504);
     await expect(response.json()).resolves.toEqual({
       error: "TTS upstream request timed out after 25ms",
     });
@@ -1417,7 +1514,7 @@ describe("POST /api/tts", () => {
         fallback: true,
         fallbackReason: "openai_error",
         status: "error",
-        statusCode: 500,
+        statusCode: 504,
       }),
     );
 
@@ -1489,10 +1586,7 @@ describe("POST /api/tts", () => {
           throw new Error("OpenAI should not be called after quota fallback");
         }
         if (url === "https://curiogarden.org/api/tts/edge") {
-          return new Response(new Uint8Array([0xff, 0xfb, 0x92]), {
-            status: 200,
-            headers: { "Content-Type": "audio/mpeg" },
-          });
+          return edgeSpeechResponse();
         }
         throw new Error(`Unexpected fetch: ${url}`);
       }),
@@ -1541,10 +1635,7 @@ describe("POST /api/tts", () => {
           throw new Error("OpenAI should not be called after quota fallback");
         }
         if (url === "https://curiogarden.org/api/tts/edge") {
-          return new Response(new Uint8Array([0xff, 0xfb, 0x93]), {
-            status: 200,
-            headers: { "Content-Type": "audio/mpeg" },
-          });
+          return edgeSpeechResponse();
         }
         throw new Error(`Unexpected fetch: ${url}`);
       }),
@@ -1584,10 +1675,7 @@ describe("POST /api/tts", () => {
           );
         }
         if (url === "https://curiogarden.org/api/tts/edge") {
-          return new Response(new Uint8Array([0xff, 0xfb, 0x97]), {
-            status: 200,
-            headers: { "Content-Type": "audio/mpeg" },
-          });
+          return edgeSpeechResponse();
         }
         throw new Error(`Unexpected fetch: ${url}`);
       }),
@@ -1618,13 +1706,7 @@ describe("POST /api/tts", () => {
     vi.stubEnv("TTS_QUOTA_BYPASS_SECRET", "internal-secret");
     vi.stubGlobal(
       "fetch",
-      vi.fn(
-        async () =>
-          new Response(new Uint8Array([0xff, 0xfb, 0x94]), {
-            status: 200,
-            headers: { "Content-Type": "audio/mpeg" },
-          }),
-      ),
+      vi.fn(async () => edgeSpeechResponse()),
     );
 
     const { POST } = await import("./route");
@@ -1663,10 +1745,7 @@ describe("POST /api/tts", () => {
       vi.fn(async (input: RequestInfo | URL) => {
         const url = String(input);
         if (url === "https://curiogarden.org/api/tts/edge") {
-          return new Response(new Uint8Array([0xff, 0xfb, 0x95]), {
-            status: 200,
-            headers: { "Content-Type": "audio/mpeg" },
-          });
+          return edgeSpeechResponse();
         }
         throw new Error(`Unexpected fetch: ${url}`);
       }),
@@ -1698,10 +1777,7 @@ describe("POST /api/tts", () => {
     const fetchMock = vi.fn<typeof fetch>(async (input: RequestInfo | URL) => {
       const url = String(input);
       if (url === "https://curiogarden.org/api/tts/edge") {
-        return new Response(new Uint8Array([0xff, 0xfb, 0x96]), {
-          status: 200,
-          headers: { "Content-Type": "audio/mpeg" },
-        });
+        return edgeSpeechResponse();
       }
       throw new Error(`Unexpected fetch: ${url}`);
     });
@@ -1774,13 +1850,7 @@ describe("POST /api/tts", () => {
     );
     vi.stubGlobal(
       "fetch",
-      vi.fn(
-        async () =>
-          new Response(new Uint8Array([0xff, 0xfb, 0x99]), {
-            status: 200,
-            headers: { "Content-Type": "audio/mpeg" },
-          }),
-      ),
+      vi.fn(async () => edgeSpeechResponse()),
     );
 
     const { POST } = await import("./route");

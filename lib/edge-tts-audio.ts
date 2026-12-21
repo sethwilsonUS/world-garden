@@ -1,0 +1,107 @@
+import {
+  DEFAULT_EDGE_TTS_VOICE,
+  doesTtsMetadataMatch,
+  getEdgeTtsProfile,
+  parseTtsMetadataFromHeaders,
+  type TtsMetadata,
+} from "./tts-profile";
+
+/**
+ * Raw Edge output is MPEG-2 Layer III at 24 kHz mono, 48 kbps.
+ * Every 576-sample frame is 144 bytes. Transport completion and the
+ * declared length must also be verified, since a drop can align with a frame.
+ * Keep this narrow for concatenation. Tags and other encodings belong outside
+ * the raw synthesis contract.
+ */
+export const EDGE_MP3_FRAME_BYTES = 144;
+export const MAX_EDGE_TTS_RESPONSE_BYTES = 4 * 1024 * 1024;
+
+export const isEdgeMp3 = (audio: Uint8Array): boolean => {
+  if (
+    audio.length < 2 * EDGE_MP3_FRAME_BYTES ||
+    audio.length % EDGE_MP3_FRAME_BYTES !== 0
+  ) {
+    return false;
+  }
+
+  for (let i = 0; i < audio.length; i += EDGE_MP3_FRAME_BYTES) {
+    if (
+      audio[i] !== 0xff ||
+      audio[i + 1] !== 0xf3 ||
+      (audio[i + 2] & 0xfe) !== 0x64 ||
+      (audio[i + 3] & 0xc0) !== 0xc0
+    ) {
+      return false;
+    }
+  }
+  return true;
+};
+
+export class InvalidEdgeAudioError extends Error {
+  constructor() {
+    super("Edge returned incomplete or invalid speech");
+  }
+}
+
+export const validateEdgeTtsAudio = (
+  headers: Headers,
+  audio: Uint8Array,
+): TtsMetadata => {
+  const metadata = parseTtsMetadataFromHeaders(headers);
+  // Fetch decodes compressed responses, but Content-Length may still be
+  // the size on the wire. The required audio count is always decoded bytes.
+  const encoding = headers.get("Content-Encoding")?.trim().toLowerCase();
+  const contentLength =
+    !encoding || encoding === "identity" ? headers.get("Content-Length") : null;
+  if (
+    !metadata ||
+    !doesTtsMetadataMatch(
+      metadata,
+      getEdgeTtsProfile(DEFAULT_EDGE_TTS_VOICE),
+    ) ||
+    headers.get("Content-Type")?.split(";")[0].trim().toLowerCase() !==
+      "audio/mpeg" ||
+    headers.get("X-Curio-TTS-Audio-Bytes") !== String(audio.length) ||
+    (contentLength !== null && contentLength !== String(audio.length)) ||
+    audio.length > MAX_EDGE_TTS_RESPONSE_BYTES ||
+    !isEdgeMp3(audio)
+  ) {
+    throw new InvalidEdgeAudioError();
+  }
+  return metadata;
+};
+
+/** Read all the way to EOF, including errors after the advertised byte count. */
+export const readEdgeTtsAudio = async (response: Response) => {
+  const length = Number(response.headers.get("X-Curio-TTS-Audio-Bytes"));
+  if (
+    response.status !== 200 ||
+    !response.body ||
+    !Number.isSafeInteger(length) ||
+    length <= 0 ||
+    length > MAX_EDGE_TTS_RESPONSE_BYTES
+  ) {
+    void response.body?.cancel().catch(() => {});
+    throw new InvalidEdgeAudioError();
+  }
+  const audio = new Uint8Array(length);
+  const reader = response.body.getReader();
+  let offset = 0;
+  try {
+    for (;;) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      if (offset + value.length > length) {
+        void reader.cancel().catch(() => {});
+        throw new InvalidEdgeAudioError();
+      }
+      audio.set(value, offset);
+      offset += value.length;
+    }
+  } finally {
+    reader.releaseLock();
+  }
+  if (offset !== length) throw new InvalidEdgeAudioError();
+  const metadata = validateEdgeTtsAudio(response.headers, audio);
+  return { audio, metadata };
+};

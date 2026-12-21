@@ -314,6 +314,7 @@ describe("useArticleAudioController", () => {
       completedSectionCount: 4,
       narrationHash,
       ttsCacheKey: "previous-profile",
+      matchesCurrentRequest: false,
       createdAt: 1,
       updatedAt: 1,
     });
@@ -330,10 +331,10 @@ describe("useArticleAudioController", () => {
     });
   });
 
-  it("offers a ready combined export with the current narration and TTS identity", async () => {
+  it("offers a compatible recording with current narration even when listening uses a different profile", async () => {
     const articleWithId = { ...article, _id: "article-1" };
     const narrationHash = buildArticleNarrationHash(articleWithId);
-    const activeTtsProfile = getTtsProfile("edge");
+    const activeTtsProfile = getTtsProfile("openai");
     const ttsCacheKey = getTtsMetadata(activeTtsProfile).ttsCacheKey;
     mocks.exportJobs.push({
       _id: "current-export",
@@ -345,6 +346,7 @@ describe("useArticleAudioController", () => {
       narrationHash,
       ttsCacheKey,
       ttsProvider: activeTtsProfile.provider,
+      matchesCurrentRequest: true,
       createdAt: 1,
       updatedAt: 1,
     });
@@ -524,7 +526,7 @@ describe("useArticleAudioController", () => {
     });
   });
 
-  it("only presents an article export made for the active voice provider", async () => {
+  it("keeps historical fallback recordings out of the new export action", async () => {
     const articleWithId = { ...article, _id: "article-42" };
     mocks.exportJobs = [
       {
@@ -537,6 +539,8 @@ describe("useArticleAudioController", () => {
         narrationHash: buildArticleNarrationHash(articleWithId),
         ttsCacheKey: getTtsProfile("openai").ttsCacheKey,
         ttsProvider: "openai",
+        producedTtsCacheKey: getTtsProfile("edge").ttsCacheKey,
+        matchesCurrentRequest: false,
         createdAt: 1,
         updatedAt: 1,
       },
@@ -556,11 +560,7 @@ describe("useArticleAudioController", () => {
         <Harness articleValue={articleWithId} onChange={captureController} />,
       );
     });
-    await waitForExpectation(() =>
-      expect(controller().state.download.href).toBe(
-        "/api/article/audio-export/openai-export?download=1",
-      ),
-    );
+    expect(controller().state.download.href).toBeUndefined();
   });
 
   it("shows the slow-loading nudge at eight seconds and clears it on success", async () => {
