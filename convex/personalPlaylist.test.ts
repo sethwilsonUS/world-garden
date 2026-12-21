@@ -5,6 +5,7 @@ import { buildArticleNarrationHash } from "../lib/section-narration";
 import {
   addViewerPlaylistEpisodeBySlug,
   discardViewerPlaylistEpisodeStorageInternal,
+  failViewerPlaylistEpisodeInternal,
   getFeedEpisodesByToken,
   getEpisodeForPersonalFeedServer,
   getViewerFeedState,
@@ -1548,7 +1549,6 @@ describe("personal playlist data helpers", () => {
       failViewerPlaylistEpisodeForCtx(ctx, {
         episodeId,
         owner: "worker-a",
-        lastError: "stale worker",
       }),
     ).resolves.toEqual({ failed: false });
     await expect(
@@ -1626,21 +1626,20 @@ describe("personal playlist data helpers", () => {
       failViewerPlaylistEpisodeForCtx(ctx, {
         episodeId,
         owner: "worker-b",
-        lastError: "wrong owner",
       }),
     ).resolves.toEqual({ failed: false });
     await expect(
-      failViewerPlaylistEpisodeForCtx(ctx, {
+      invokeRegistered(failViewerPlaylistEpisodeInternal, ctx, {
         episodeId,
         owner: "worker-a",
-        lastError: "transient failure",
+        lastError: "[CONVEX] GET https://example.test/storage?token=secret",
       }),
     ).resolves.toEqual({ failed: true });
 
     expect(getEpisodes()[0]).toMatchObject({
       status: "failed",
       completedSectionCount: 4,
-      lastError: "transient failure",
+      lastError: "Episode generation failed. Retry when ready.",
       leaseOwner: undefined,
     });
     await expect(

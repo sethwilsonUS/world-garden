@@ -47,8 +47,8 @@ describe("Dashboard playlist retry", () => {
           moveUp={noop}
           remove={noop}
           retry={retry}
-          rotateFeed={noop}
-          revokeFeed={noop}
+          rotateFeed={async () => true}
+          revokeFeed={async () => true}
         />,
       );
     });

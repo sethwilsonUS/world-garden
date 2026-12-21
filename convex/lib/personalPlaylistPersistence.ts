@@ -17,6 +17,7 @@ import {
   isValidPersonalFeedToken,
 } from "../../lib/personal-feed-token";
 import { AUDIO_QUEUE_CAPACITY } from "../../lib/audio-queue";
+import { PLAYLIST_QUEUE_FULL } from "../../lib/personal-playlist-messages";
 import {
   getSupersededTtsAudioStorageIds,
   upsertTtsAudioVariant,
@@ -243,9 +244,7 @@ const changedPlaylistHeadId = (
 
 const assertPlaylistCapacity = (episodes: PersonalPlaylistEpisodeDoc[]) => {
   if (episodes.filter(isGenerating).length >= AUDIO_QUEUE_CAPACITY) {
-    throw new ConvexError(
-      `Your Personal Playlist queue is full. Up to ${AUDIO_QUEUE_CAPACITY} episodes can be queued or running. Try again when one finishes.`,
-    );
+    throw new ConvexError(PLAYLIST_QUEUE_FULL);
   }
 };
 
@@ -1007,7 +1006,6 @@ export const failViewerPlaylistEpisodeForCtx = async (
   args: {
     episodeId: Id<"personalPlaylistEpisodes">;
     owner: string;
-    lastError: string;
   },
 ) => {
   const episode = await ctx.db.get(args.episodeId);
@@ -1046,7 +1044,7 @@ export const failViewerPlaylistEpisodeForCtx = async (
   await ctx.db.patch(args.episodeId, {
     status: "failed",
     stage: undefined,
-    lastError: args.lastError,
+    lastError: VIEWER_PLAYLIST_FAILURE_MESSAGE,
     leaseOwner: undefined,
     leaseExpiresAt: undefined,
     updatedAt: now,

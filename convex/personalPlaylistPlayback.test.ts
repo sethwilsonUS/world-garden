@@ -212,6 +212,49 @@ describe("Personal Playlist playback", () => {
     },
   );
 
+  it("keeps a lost packaging response private and retries with the saved sections", async () => {
+    const { t, owner, add, process, read, uploaded, speech, feed } =
+      await setup();
+    const { episodeId } = await add("shire");
+    const { feedToken } = await owner.query(
+      api.personalPlaylist.getViewerFeedState,
+      {},
+    );
+    uploaded.mockRejectedValueOnce(
+      new Error("[CONVEX] POST https://example.test/storage?token=secret"),
+    );
+    await process(episodeId);
+    const failed = await read(episodeId);
+    expect(failed).toMatchObject({
+      status: "failed",
+      completedSectionCount: 3,
+      lastError: "Episode generation failed. Retry when ready.",
+    });
+    expect(failed?.storageId).toBeUndefined();
+    await expect(feed(feedToken!)).resolves.toMatchObject({ episodes: [] });
+    await owner.mutation(api.personalPlaylist.retryViewerPlaylistEpisode, {
+      episodeId,
+    });
+    await process(episodeId);
+    const committed = uploaded.mock.calls[1][0];
+    await expect(read(episodeId)).resolves.toMatchObject({
+      status: "ready",
+      storageId: committed,
+    });
+    expect(speech).toHaveLength(3);
+    vi.setSystemTime(Date.now() + 3 * 3_600_000);
+    await t.mutation(
+      internal.accountOwnedStorage.sweepAccountOwnedStorageOrphans,
+      { continuation: false },
+    );
+    await expect(
+      t.run((ctx) => ctx.storage.getUrl(uploaded.mock.calls[0][0])),
+    ).resolves.toBeNull();
+    await expect(
+      t.run((ctx) => ctx.storage.getUrl(committed)),
+    ).resolves.toBeTruthy();
+  });
+
   it("does not resurrect a removed upload when the same episode is re-added before it returns", async () => {
     const { t, owner, add, process, read, uploaded, speech } = await setup();
     const { episodeId } = await add("shire");

@@ -106,7 +106,7 @@ export const processViewerPlaylistEpisodeForCtx = async (
         },
       );
     }
-  } catch (error) {
+  } catch {
     if (pendingStorageId) {
       try {
         const discard = await ctx.runMutation(
@@ -123,22 +123,13 @@ export const processViewerPlaylistEpisodeForCtx = async (
       } catch (discardError) {
         console.warn(
           "[personal-playlist] Upload cleanup deferred to the orphan sweep.",
-          discardError instanceof Error
-            ? discardError.name
-            : typeof discardError,
+          discardError instanceof Error ? "Error" : typeof discardError,
         );
       }
     }
     await ctx.runMutation(
       internal.personalPlaylist.failViewerPlaylistEpisodeInternal,
-      {
-        episodeId,
-        owner,
-        lastError:
-          error instanceof Error
-            ? error.message
-            : "Personal playlist episode generation failed.",
-      },
+      { episodeId, owner },
     );
   }
 };

@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { edgeSpeechResponse } from "../../test-utils/edge-tts-audio";
+import type { TtsMetadata } from "../../lib/tts-profile";
 import type { Id } from "../_generated/dataModel";
 import {
   getFunctionName,
@@ -47,7 +48,6 @@ const buildCombinedUploadHarness = ({
         | FunctionReference_future<"mutation", "public" | "internal">,
       args?: unknown,
     ) => {
-      void args;
       switch (getFunctionName(reference)) {
         case "personalPlaylist:markViewerPlaylistEpisodeRunningInternal":
           return { claimed: true, viewerTokenIdentifier: "user-1", article };
@@ -55,9 +55,19 @@ const buildCombinedUploadHarness = ({
           return { updated: true };
         case "audio:generateUploadUrlInternal":
           return "https://upload.test/audio";
-        case "audio:saveSectionAudioRecordInternal":
+        case "audio:saveSectionAudioRecordInternal": {
           if (sectionSave) throw sectionSave;
+          const saved = args as TtsMetadata & {
+            sectionKey: string;
+            byteLength: number;
+          };
+          runQuery.mockResolvedValue({
+            urls: { [saved.sectionKey]: "https://upload.test/clip" },
+            metadata: { [saved.sectionKey]: saved },
+            byteLengths: { [saved.sectionKey]: saved.byteLength },
+          });
           return undefined;
+        }
         case "personalPlaylist:registerViewerPlaylistEpisodeStorageInternal":
           if (registration instanceof Error) throw registration;
           return registration;
@@ -84,6 +94,7 @@ const buildCombinedUploadHarness = ({
     vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = String(input);
       if (url === "https://example.com/api/tts") return edgeSpeechResponse();
+      if (url === "https://upload.test/clip") return edgeSpeechResponse();
       if (url === "https://upload.test/audio") {
         if (init?.body instanceof Blob) {
           return Response.json({ storageId: "section-storage" });
@@ -165,7 +176,9 @@ describe("personal playlist worker orchestration", () => {
 
   it("compensates for a combined-upload registration failure", async () => {
     const { ctx, episodeId, runMutation } = buildCombinedUploadHarness({
-      registration: new Error("registration unavailable"),
+      registration: new Error(
+        "[CONVEX] POST https://example.test/storage?token=secret",
+      ),
       completion: { completed: true },
     });
 
@@ -187,12 +200,10 @@ describe("personal playlist worker orchestration", () => {
         getFunctionName(reference) ===
         "personalPlaylist:failViewerPlaylistEpisodeInternal",
     );
-    expect(failureCall?.[1]).toEqual(
-      expect.objectContaining({
-        episodeId,
-        lastError: expect.stringContaining("registration unavailable"),
-      }),
-    );
+    expect(failureCall?.[1]).toEqual({
+      episodeId,
+      owner: expect.stringMatching(/^aria:/),
+    });
   });
 
   it("discards a registered upload when completion is refused", async () => {

@@ -12,6 +12,10 @@ import type { Id } from "./_generated/dataModel";
 import { api, internal } from "./_generated/api";
 import { ConvexError, v } from "convex/values";
 import {
+  PLAYLIST_ACCOUNT_CHANGED,
+  PLAYLIST_VOICE_CHANGED,
+} from "../lib/personal-playlist-messages";
+import {
   ARTICLE_AUDIO_TTS_METADATA,
   getArticleAudioSections,
   type ArticleAudioSource,
@@ -94,9 +98,7 @@ const assertRequestedTtsMetadataValid = (
   metadata: TtsMetadata | undefined,
 ): void => {
   if (metadata && !doesTtsMetadataMatch(metadata, ARTICLE_AUDIO_TTS_METADATA)) {
-    throw new ConvexError(
-      "The Personal Playlist voice has changed. Refresh the page and try again.",
-    );
+    throw new ConvexError(PLAYLIST_VOICE_CHANGED);
   }
 };
 
@@ -125,10 +127,7 @@ const requirePlaylistViewer = async (
   expectedUserId?: string,
 ) => {
   const viewer = await getPlaylistViewer(ctx, expectedUserId);
-  if (!viewer)
-    throw new ConvexError(
-      "Your playlist account has changed. Refresh the page and try again.",
-    );
+  if (!viewer) throw new ConvexError(PLAYLIST_ACCOUNT_CHANGED);
   return viewer;
 };
 
@@ -598,12 +597,13 @@ export const failViewerPlaylistEpisodeInternal = internalMutation({
   args: {
     episodeId: v.id("personalPlaylistEpisodes"),
     owner: v.string(),
-    lastError: v.string(),
+    // Legacy actions sent raw transport errors. Never store or forward those.
+    lastError: v.optional(v.string()),
   },
   async handler(ctx, args) {
     const { wakeEpisodeId, ...result } = await failViewerPlaylistEpisodeForCtx(
       ctx,
-      args,
+      { episodeId: args.episodeId, owner: args.owner },
     );
     if (wakeEpisodeId) await schedulePlaylistEpisode(ctx, wakeEpisodeId);
     return result;
