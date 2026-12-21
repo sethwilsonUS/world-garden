@@ -1,7 +1,10 @@
+import { invokeRegistered } from "@/convex/testing/registeredFunctions";
+import type { RegisteredQuery, RegisteredMutation } from "convex/server";
 import { NextRequest } from "next/server";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import * as audio from "@/convex/audio";
 import * as podcast from "@/convex/podcast";
+import { POST as syncFeatured } from "../podcast/featured/sync/route";
 import { GET as featured } from "../podcast/featured/cron/route";
 import { GET as feed } from "../podcast/featured.xml/route";
 import { GET as media } from "../podcast/media/[episodeId]/route";
@@ -190,10 +193,10 @@ const serveDailyAudio = () => {
         return currentArticle;
     }
     const [module, name] = path.split(":");
-    const operation = modules[module]?.[name];
-    return (
-      operation as { _handler(ctx: object, args: object): Promise<unknown> }
-    )._handler(ctx, args);
+    const operation = modules[module]?.[name] as
+      | RegisteredQuery<"public", Row, unknown>
+      | RegisteredMutation<"public", Row, unknown>;
+    return invokeRegistered(operation, ctx, args);
   };
   vi.stubGlobal(
     "fetch",
@@ -266,6 +269,7 @@ describe("scheduled daily audio", () => {
       const response = await listen(
         new NextRequest(origin + "/api/article/audio/section", {
           method: "POST",
+          headers: userId ? { cookie: "__session=test-reader" } : undefined,
           body: JSON.stringify({
             slug: article.title,
             sectionKey,
@@ -377,6 +381,33 @@ describe("scheduled daily audio", () => {
     });
     expect(await getFeed()).toBe(xml);
     expect(sources).toEqual(["featured_podcast", "featured_podcast"]);
+  });
+
+  it("preserves frame data that resembles an ID3 tag on artwork-only refresh", async () => {
+    const { speech } = serveDailyAudio();
+    const raw = edgeMp3();
+    raw.set([0x49, 0x44, 0x33, 3, 0, 0, 0, 0, 0, 0], 96);
+    speech.mockImplementation(async () => edgeSpeechResponse(raw));
+    const { episode } = await (await runFeatured()).json();
+    const refresh = await syncFeatured(
+      new NextRequest(origin + "/api/podcast/featured/sync", {
+        method: "POST",
+        headers: { authorization: "Bearer test-cron" },
+        body: JSON.stringify({ force: true, regenArt: true }),
+      }),
+    );
+    expect(refresh.status).toBe(201);
+    const { episode: refreshed } = await refresh.json();
+    expect(refreshed._id).toBe(episode._id);
+    expect(refreshed.publishedAt).toBe(episode.publishedAt);
+    expect(refreshed.artworkStorageId).not.toBe(episode.artworkStorageId);
+    expect(refreshed.byteLength).toBe(episode.byteLength);
+    const recording = new Uint8Array(
+      await (await fetch(refreshed.audioUrl)).arrayBuffer(),
+    );
+    expect(recording.slice(-576)).toEqual(new Uint8Array([...raw, ...raw]));
+    expect((await runFeatured()).status).toBe(200);
+    expect(speech).toHaveBeenCalledTimes(2);
   });
 
   it("repairs a frame-aligned short summary during publication and makes it reusable", async () => {

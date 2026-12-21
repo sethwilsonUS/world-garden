@@ -398,7 +398,8 @@ export const warmHomepageArticleSummaries = async ({
         dependencies.getCachedSummary(article._id, sourceHash, expected),
       );
       const { url } = cached;
-      if (url && doesTtsMetadataMatch(cached.metadata, expected)) {
+      const matches = doesTtsMetadataMatch(cached.metadata, expected);
+      if (url && matches) {
         const audio = await run(async () =>
           readStoredEdgeSectionAudio(
             await dependencies.fetchAudio(url),
@@ -445,7 +446,8 @@ export const warmHomepageArticleSummaries = async ({
       }
       await run(() =>
         dependencies.saveSummary({
-          expectedExistingStorageId: cached.storageId,
+          expectedExistingStorageId:
+            !url || matches ? cached.storageId : undefined,
           articleId: article._id,
           sourceHash,
           blob: generated.blob,

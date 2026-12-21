@@ -36,7 +36,8 @@ vi.mock("convex/nextjs", () => ({
   fetchQuery: mocks.fetchQuery,
 }));
 
-vi.mock("@/lib/audio-metadata", () => ({
+vi.mock("@/lib/audio-metadata", async (original) => ({
+  ...(await original<typeof import("@/lib/audio-metadata")>()),
   addMp3MetadataToBlob: mocks.addMp3MetadataToBlob,
   concatenateMp3Blobs: mocks.concatenateMp3Blobs,
 }));
@@ -256,7 +257,7 @@ describe("syncFeaturedPodcastEpisode publication attestations", () => {
     });
   });
 
-  it("uses destination-scoped Edge headers for generated section audio", async () => {
+  it("signs a new Aria section without replacing an unrelated voice recording", async () => {
     const baseUrl = "https://curio.example.test";
     const generationHeaders = {
       "x-vercel-protection-bypass": "preview-secret",
@@ -268,7 +269,11 @@ describe("syncFeaturedPodcastEpisode publication attestations", () => {
     mocks.fetchMutation
       .mockResolvedValueOnce({ claimed: true, attempts: 1 })
       .mockResolvedValueOnce("pending-episode")
-      .mockResolvedValueOnce({ urls: {}, metadata: {} })
+      .mockResolvedValueOnce({
+        urls: { summary: "https://cache.example.test/other.mp3" },
+        metadata: { summary: getTtsProfile("edge", "en-US-JennyNeural") },
+        storageIds: { summary: "unrelated" },
+      })
       .mockResolvedValueOnce("https://upload.example.test/section")
       .mockResolvedValueOnce("section-record")
       .mockResolvedValueOnce("https://upload.example.test/assets")
@@ -307,6 +312,12 @@ describe("syncFeaturedPodcastEpisode publication attestations", () => {
         headers: generationHeaders,
         signRequest: expect.any(Function),
       },
+    );
+    expect(mocks.createAudioCacheSaveAttestation).toHaveBeenCalledWith(
+      expect.objectContaining({
+        voiceId: "en-US-AriaNeural",
+        expectedExistingStorageId: undefined,
+      }),
     );
     expect(mocks.recordAudioCacheReadResultBestEffort).toHaveBeenCalledWith({
       source: "featured_podcast",

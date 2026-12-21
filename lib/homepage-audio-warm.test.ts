@@ -136,6 +136,26 @@ describe("homepage summary audio warmer", () => {
     );
   });
 
+  it("does not authorize a repair of an unrelated voice's recording", async () => {
+    const dependencies = makeDependencies({
+      getCachedSummary: async () => ({
+        storageId: "unrelated",
+        url: "https://audio.test/other.mp3",
+        metadata: getTtsProfile("edge", "en-US-JennyNeural"),
+      }),
+    });
+    const result = await warmHomepageArticleSummaries({
+      baseUrl: "https://curiogarden.org",
+      snapshot: snapshot(["Other"]),
+      dependencies,
+    });
+    expect(result.generated).toBe(1);
+    expect(dependencies.fetchAudio).not.toHaveBeenCalled();
+    expect(dependencies.saveSummary).toHaveBeenCalledWith(
+      expect.objectContaining({ expectedExistingStorageId: undefined }),
+    );
+  });
+
   it("records a legacy cache hit when its byte length is unknown", async () => {
     const expected = getTtsMetadata(getTtsProfile("edge"));
     const dependencies = makeDependencies({

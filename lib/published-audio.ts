@@ -9,25 +9,23 @@ import {
   type PublicEdgeAudioMetadata,
 } from "./public-edge-audio-metadata";
 
-/**
- * Only a scheduled check downloads the whole recording. Never apply Aria's
- * frame layout to a historical voice. An interrupted check must leave the
- * published recording alone, even when the last received frame was valid.
- */
-export const isPublishedAudioIntact = async (
-  recording: PublicEdgeAudioMetadata & {
-    audioUrl: string | null;
-    byteLength?: number;
-  },
-): Promise<boolean> => {
-  if (!recording.audioUrl?.trim()) return false;
+type PublishedAudio = PublicEdgeAudioMetadata & {
+  audioUrl: string | null;
+  byteLength?: number;
+};
+
+/** Sync checks the entire recording without adding a download on page reads.
+ * Only a confirmed missing or damaged recording can trigger generation.
+ * Errors during transfer must leave the published recording alone. */
+export const readPublishedAudio = async (recording: PublishedAudio) => {
+  if (!recording.audioUrl?.trim()) return null;
   const response = await fetch(recording.audioUrl, {
     cache: "no-store",
     signal: AbortSignal.timeout(30_000),
   });
   if (response.status !== 200) {
     void response.body?.cancel().catch(() => {});
-    if (response.status === 404 || response.status === 410) return false;
+    if (response.status === 404 || response.status === 410) return null;
     throw new Error(`Fetching published audio failed: ${response.status}`);
   }
   const bytes = new Uint8Array(await response.arrayBuffer());
@@ -38,10 +36,18 @@ export const isPublishedAudioIntact = async (
     !bytes.length ||
     (recording.byteLength != null && recording.byteLength !== bytes.length)
   ) {
-    return false;
+    return null;
   }
-  return (
-    !isExactCurrentEdgeAudioMetadata(recording) ||
-    isEdgeMp3(stripLeadingId3Tag(bytes))
-  );
+
+  // A validated frame may itself contain "ID3". Replace only the leading tag.
+  // Historical recordings can have other codecs and embedded section tags.
+  const frames = stripLeadingId3Tag(bytes);
+  if (isEdgeMp3(frames)) {
+    return { bytes: frames, sourceByteLength: bytes.length, rawEdge: true };
+  }
+  if (isExactCurrentEdgeAudioMetadata(recording)) return null;
+  return { bytes, sourceByteLength: bytes.length, rawEdge: false };
 };
+
+export const isPublishedAudioIntact = async (recording: PublishedAudio) =>
+  (await readPublishedAudio(recording)) !== null;
