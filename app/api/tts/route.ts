@@ -6,7 +6,6 @@ import {
   DEFAULT_TTS_MAX_CHARACTERS_PER_REQUEST,
   TTS_MIN_TEXT_LENGTH,
   getServerTtsMaxWordsPerRequest,
-  type TtsRequest,
 } from "@/lib/tts-contract";
 import { InvalidEdgeAudioError, readEdgeTtsAudio } from "@/lib/edge-tts-audio";
 import {
@@ -28,7 +27,10 @@ import {
   type TtsProvider,
 } from "@/lib/tts-profile";
 import { resolveTtsProviderAccess } from "@/lib/tts-access-policy";
-import { isLocalMode } from "@/lib/runtime-mode";
+import { getRequestAudioGenerationBaseUrl } from "@/lib/audio-generation-url";
+import { getEdgeTtsGenerationHeaders } from "@/lib/tts-quota-bypass";
+import { isLocalSpeechMode } from "@/lib/runtime-mode";
+import { readTtsRequest, signTtsRequest } from "@/lib/tts-request-attestation";
 import {
   isTtsQuotaBypassRequest,
   resolveOpenAiTtsQuota,
@@ -62,9 +64,6 @@ const boundedProviderIdentifier = (value: string): string | null => {
     ? identifier
     : null;
 };
-
-const getErrorMessage = (error: unknown): string =>
-  error instanceof Error ? error.message : "Audio generation failed";
 
 class StaleNarratorError extends Error {
   constructor() {
@@ -193,10 +192,9 @@ const getAuthenticatedUserId = async (): Promise<string | null> => {
     const { userId } = await auth();
     return userId ?? null;
   } catch (error) {
-    console.warn(
-      "[/api/tts] authentication unavailable; using Edge",
-      getErrorMessage(error),
-    );
+    if (error instanceof DOMException && error.name === "AbortError")
+      throw error;
+    console.warn("[/api/tts] authentication unavailable; using Edge");
     return null;
   }
 };
@@ -215,31 +213,16 @@ const getOpenAiInteractiveFallbackMs = (): number =>
   parsePositiveInt(process.env.TTS_OPENAI_INTERACTIVE_FALLBACK_MS) ??
   DEFAULT_TTS_OPENAI_INTERACTIVE_FALLBACK_MS;
 
-const getEdgeSpeechTarget = (
-  req: NextRequest,
-): { url: URL; protectionHeaders: Record<string, string> } => {
-  const secret = process.env.VERCEL_AUTOMATION_BYPASS_SECRET?.trim();
-  if (!secret) {
-    return {
-      url: new URL("/api/tts/edge", req.url),
-      protectionHeaders: {},
-    };
-  }
-
-  const deploymentHost = process.env.VERCEL_URL?.trim().toLowerCase();
-  if (
-    !deploymentHost ||
-    !/^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+vercel\.app$/.test(
-      deploymentHost,
-    )
-  ) {
-    throw new Error("Protected Edge TTS origin is unavailable");
-  }
-
-  return {
-    url: new URL("/api/tts/edge", `https://${deploymentHost}`),
-    protectionHeaders: { "x-vercel-protection-bypass": secret },
-  };
+const getEdgeSpeechTarget = async (req: NextRequest, body: string) => {
+  const origin = getRequestAudioGenerationBaseUrl(req.url);
+  const url = new URL("/api/tts/edge", origin).href;
+  const headers = new Headers({
+    "Content-Type": "application/json",
+    "Accept-Encoding": "identity",
+    ...(isLocalSpeechMode() ? {} : getEdgeTtsGenerationHeaders(origin)),
+  });
+  await signTtsRequest(url, body, headers);
+  return { url, headers };
 };
 
 const fetchWithTimeout = async (
@@ -325,6 +308,7 @@ const audioResponse = (
   const headers = {
     "Content-Type": "audio/mpeg",
     "Content-Length": String(audioBuffer.length),
+    "Cache-Control": "no-store",
     "X-Curio-TTS-Audio-Bytes": String(audioBuffer.length),
     ...buildTtsMetadataHeaders(metadata, options),
     ...(options?.quotaMode
@@ -482,9 +466,10 @@ const generateEdgeSpeech = async (
   attempt: TtsAttemptIdentity,
 ): Promise<Buffer> => {
   const eventKey = attempt.correlationId ? createTtsLedgerId() : null;
-  let target: ReturnType<typeof getEdgeSpeechTarget>;
+  const body = JSON.stringify({ text, voiceId: profile.voiceId });
+  let target: Awaited<ReturnType<typeof getEdgeSpeechTarget>>;
   try {
-    target = getEdgeSpeechTarget(req);
+    target = await getEdgeSpeechTarget(req, body);
   } catch (error) {
     recordTtsAttempt(
       createTtsAttempt({
@@ -527,12 +512,9 @@ const generateEdgeSpeech = async (
     audioBuffer = await runWithAbortSignal(deadline.signal, async () => {
       const response = await fetch(target.url, {
         method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          "Accept-Encoding": "identity",
-          ...target.protectionHeaders,
-        },
-        body: JSON.stringify({ text, voiceId: profile.voiceId }),
+        headers: target.headers,
+        redirect: "error",
+        body,
         signal: deadline.signal,
       });
       if (!response.ok) {
@@ -602,10 +584,10 @@ const getVoiceValidationError = (
 ): string | null => {
   if (!voiceId) return null;
   if (provider === "openai" && !isOpenAiTtsVoice(voiceId)) {
-    return `Unsupported OpenAI TTS voice: ${voiceId}`;
+    return "Unsupported OpenAI TTS voice.";
   }
   if (provider === "edge" && !isEdgeTtsVoice(voiceId)) {
-    return `Unsupported Edge TTS voice: ${voiceId}`;
+    return "Unsupported Edge TTS voice.";
   }
   return null;
 };
@@ -681,10 +663,12 @@ export const POST = async (req: NextRequest) => {
   const startedAt = Date.now();
   let wordCount = 0;
   let quotaDecision: TtsQuotaDecision | undefined;
-  const attemptCorrelationId = createTtsLedgerId();
 
   try {
-    const body = (await req.json()) as TtsRequest;
+    const request = await readTtsRequest(req, "/api/tts");
+    if ("response" in request) return request.response;
+    const { body } = request;
+    const attemptCorrelationId = createTtsLedgerId();
     const { text, voiceId } = body;
     const expectedTtsCacheKey =
       typeof body.expectedTtsCacheKey === "string"
@@ -727,7 +711,7 @@ export const POST = async (req: NextRequest) => {
     }
 
     const aiCostSource = await resolveTtsAiCostSource(req.headers);
-    const localMode = isLocalMode();
+    const localMode = isLocalSpeechMode();
     const isTrustedRequest =
       !localMode && (await isTtsQuotaBypassRequest(req.headers));
     const fallbackIsForbidden =
@@ -792,7 +776,6 @@ export const POST = async (req: NextRequest) => {
     if (quotaDecision.quotaError) {
       console.warn("[/api/tts] quota check failed; using Edge fallback", {
         quotaMode: quotaDecision.mode,
-        quotaError: quotaDecision.quotaError,
       });
     }
 
@@ -946,9 +929,15 @@ export const POST = async (req: NextRequest) => {
         : effectiveProvider === "edge" && err instanceof TtsUpstreamTimeoutError
           ? 504
           : 500;
+    const message =
+      err instanceof StaleNarratorError ||
+      err instanceof TtsUpstreamTimeoutError ||
+      err instanceof InvalidEdgeAudioError
+        ? err.message
+        : "Audio generation failed";
     console.error(
       `${effectiveProvider === "edge" ? "Edge" : "OpenAI"} TTS generation failed:`,
-      err,
+      message,
     );
     emitTtsRouteTelemetry({
       startedAt,
@@ -963,8 +952,8 @@ export const POST = async (req: NextRequest) => {
       wordCount,
     });
     return NextResponse.json(
-      { error: getErrorMessage(err) },
-      { status: statusCode },
+      { error: message },
+      { status: statusCode, headers: { "Cache-Control": "no-store" } },
     );
   }
 };

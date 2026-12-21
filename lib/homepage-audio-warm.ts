@@ -1,3 +1,4 @@
+import { signTtsRequest } from "@/lib/tts-request-attestation";
 import { anyApi } from "convex/server";
 import {
   fetchConvexActionWithTimeout,
@@ -257,6 +258,7 @@ const createProductionDependencies = (
         { text, provider: expected.provider },
         {
           apiBaseUrl: baseUrl,
+          signRequest: signTtsRequest,
           signal,
           headers,
         },
