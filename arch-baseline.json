@@ -2,7 +2,7 @@
   "generatedAt": "2026-08-04T22:47:56.056Z",
   "hashVersion": 4,
   "root": ".",
-  "count": 159,
+  "count": 152,
   "violations": [
     {
       "rule": "that reside in file matching \"{app,components,hooks,lib,convex}/**/*.{ts,tsx}\" should not have silent catch blocks (catch must reference the error)",
@@ -664,20 +664,6 @@
     },
     {
       "rule": "that reside in file matching \"{app,components,hooks,lib,convex}/**/*.{ts,tsx}\" should not have silent catch blocks (catch must reference the error)",
-      "file": "lib/tts-quota-bypass-attestation.ts",
-      "line": 33,
-      "hash": "6661f50c1d0f1fc5",
-      "subject": "25ddfe519569a0bf"
-    },
-    {
-      "rule": "that reside in file matching \"{app,components,hooks,lib,convex}/**/*.{ts,tsx}\" should not have silent catch blocks (catch must reference the error)",
-      "file": "lib/tts-quota-bypass.ts",
-      "line": 130,
-      "hash": "1aeb6421ecd9cd7e",
-      "subject": "4acfa08cde282b81"
-    },
-    {
-      "rule": "that reside in file matching \"{app,components,hooks,lib,convex}/**/*.{ts,tsx}\" should not have silent catch blocks (catch must reference the error)",
       "file": "lib/tts-source-attestation.ts",
       "line": 64,
       "hash": "65fb63a748441ad9",
@@ -906,41 +892,6 @@
       "line": 200,
       "hash": "5daebbe166ea9c0b",
       "subject": "6073dadf577da137"
-    },
-    {
-      "rule": "that reside in file matching \"{app,components,hooks,lib,convex}/**/*.{ts,tsx}\" should not have silent catch blocks (catch must reference the error)",
-      "file": "app/api/tts/route.ts",
-      "line": 82,
-      "hash": "1db3b48e2be70de0",
-      "subject": "0b7f0e2083b599e1"
-    },
-    {
-      "rule": "that reside in file matching \"{app,components,hooks,lib,convex}/**/*.{ts,tsx}\" should not have silent catch blocks (catch must reference the error)",
-      "file": "app/api/tts/route.ts",
-      "line": 98,
-      "hash": "d8a568f8777727bd",
-      "subject": "eec46ad97da51d85"
-    },
-    {
-      "rule": "that reside in file matching \"{app,components,hooks,lib,convex}/**/*.{ts,tsx}\" should not have silent catch blocks (catch must reference the error)",
-      "file": "app/api/tts/route.ts",
-      "line": 101,
-      "hash": "d8a568f8777727bd",
-      "subject": "eec46ad97da51d85"
-    },
-    {
-      "rule": "that reside in file matching \"{app,components,hooks,lib,convex}/**/*.{ts,tsx}\" should not have silent catch blocks (catch must reference the error)",
-      "file": "app/api/tts/route.ts",
-      "line": 294,
-      "hash": "2b96959306972c49",
-      "subject": "27389a842df67fdb"
-    },
-    {
-      "rule": "that reside in file matching \"{app,components,hooks,lib,convex}/**/*.{ts,tsx}\" should not have silent catch blocks (catch must reference the error)",
-      "file": "app/api/tts/route.ts",
-      "line": 662,
-      "hash": "d6a74f869476f4ee",
-      "subject": "f660f4445acd401f"
     },
     {
       "rule": "that reside in file matching \"{app,components,hooks,lib,convex}/**/*.{ts,tsx}\" should not have silent catch blocks (catch must reference the error)",
