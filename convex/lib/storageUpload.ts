@@ -35,8 +35,7 @@ export const uploadStreamToConvexStorage = async (
   contentType = "audio/mpeg",
 ): Promise<{ storageId: Id<"_storage">; byteLength: number }> => {
   let byteLength = 0;
-  // Only pull bytes when the upload needs them. A background pump could
-  // otherwise hold the entire article or keep synthesizing after a failure.
+  // Keep storage reads paced by the upload even for very long articles.
   const reader = stream.getReader();
   const countingStream = new ReadableStream<Uint8Array>(
     {
@@ -54,10 +53,10 @@ export const uploadStreamToConvexStorage = async (
     { highWaterMark: 0 },
   );
 
-  // A cold upload can include synthesizing the entire article. Leave time
-  // inside the ten-minute job window to cancel the stream and report failure.
+  // Convex upload POSTs time out after two minutes. Leave time to clean up
+  // inside the action after the preparation and transfer budgets expire.
   const deadline = createRequestDeadline(
-    9 * 60_000,
+    105_000,
     "Article audio upload timed out.",
   );
   try {

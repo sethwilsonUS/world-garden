@@ -55,6 +55,9 @@ const DEFAULT_RECENT_ARTICLE_AUDIO_EXPORT_LIMIT = 4;
 const MAX_RECENT_ARTICLE_AUDIO_EXPORT_LIMIT = 10;
 export const ARTICLE_AUDIO_EXPORT_LEASE_MS = 10 * 60 * 1000;
 const ARTICLE_AUDIO_EXPORT_WATCHDOG_GRACE_MS = 1_000;
+const EXPORT_FAILED = "Article audio export failed. Retry when ready.";
+const EXPORT_INTERRUPTED =
+  "Article audio export was interrupted. Retry when ready.";
 
 const ttsMetadataValidator = v.object({
   provider: v.union(v.literal("openai"), v.literal("edge")),
@@ -1341,7 +1344,12 @@ export const failArticleAudioExport = internalMutation({
       status: handoff ? "queued" : "failed",
       stage: handoff ? "queued" : undefined,
       completedSectionCount: handoff ? 0 : record.completedSectionCount,
-      lastError: handoff ? undefined : args.lastError,
+      // Older live workers can still pass raw network errors with storage URLs.
+      lastError: handoff
+        ? undefined
+        : args.lastError === EXPORT_INTERRUPTED
+          ? EXPORT_INTERRUPTED
+          : EXPORT_FAILED,
       leaseOwner: undefined,
       leaseExpiresAt: undefined,
       updatedAt: now,
@@ -1495,9 +1503,9 @@ export const processArticleAudioExport = internalAction({
         exportId: args.exportId,
         owner,
         lastError:
-          error instanceof Error
-            ? error.message
-            : "Article audio export failed.",
+          error instanceof Error && error.name === "AbortError"
+            ? EXPORT_INTERRUPTED
+            : EXPORT_FAILED,
       });
     }
   },

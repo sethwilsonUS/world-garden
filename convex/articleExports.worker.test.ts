@@ -99,8 +99,11 @@ const setup = async () => {
       | "corrupt"
       | "bad voice"
       | "truncated generation"
+      | "damaged during packaging"
+      | "sensitive upload error"
       | "upload failure";
   } = {};
+  let packaging = false;
   const network = vi.fn<typeof fetch>(async (input, init) => {
     const url = String(input);
     if (url.endsWith("/artwork")) {
@@ -123,7 +126,16 @@ const setup = async () => {
     if (url.includes("/api/storage/upload?")) {
       const type = new Headers(init?.headers).get("content-type")!;
       const body = init?.body;
+      if (
+        body instanceof ReadableStream &&
+        faults.transfer === "sensitive upload error"
+      ) {
+        throw new Error(
+          "error sending request for url (https://internal.test/api/storage?token=private)",
+        );
+      }
       let blob: Blob;
+      if (body instanceof ReadableStream) packaging = true;
       if (body instanceof Blob) blob = body;
       else if (body instanceof ReadableStream && faults.stopAfterTag) {
         const { value } = await body.getReader().read();
@@ -143,14 +155,20 @@ const setup = async () => {
         return { storageId, storageUrl: await ctx.storage.getUrl(storageId) };
       });
       stored.set(storageUrl!, blob);
-      if (body instanceof ReadableStream) await faults.beforeRegistration?.();
-      else if (body instanceof Blob) await faults.beforeSectionSave?.();
+      if (body instanceof ReadableStream) {
+        packaging = false;
+        await faults.beforeRegistration?.();
+      } else if (body instanceof Blob) await faults.beforeSectionSave?.();
       return Response.json({ storageId });
     }
     const clip = stored.get(url);
     if (clip) {
       const bytes = new Uint8Array(await clip.arrayBuffer());
-      if (bytes[40] === 2 && faults.transfer === "corrupt") {
+      if (
+        bytes[40] === 2 &&
+        (faults.transfer === "corrupt" ||
+          (packaging && faults.transfer === "damaged during packaging"))
+      ) {
         return new Response(bytes.slice(0, -1));
       }
       if (bytes[40] === 2 && faults.transfer === "interrupted") {
@@ -178,7 +196,16 @@ const setup = async () => {
     throw new Error("Unexpected request");
   });
   vi.stubGlobal("fetch", network);
-  return { t, account, start, process, spoken, faults, stored, expectRecording };
+  return {
+    t,
+    account,
+    start,
+    process,
+    spoken,
+    faults,
+    stored,
+    expectRecording,
+  };
 };
 
 describe("Aria export worker", () => {
@@ -235,8 +262,9 @@ describe("Aria export worker", () => {
     ]);
   });
 
-  it("keeps its own verified bytes when another worker wins every section save", async () => {
-    const { t, start, process, spoken, faults, expectRecording } = await setup();
+  it("streams the verified winners when another worker wins every section save", async () => {
+    const { t, start, process, spoken, faults, expectRecording } =
+      await setup();
     const browser = await start(guest);
     const member = await start(owner);
     // Both saw a cold cache. Let the private worker finish between the
@@ -247,7 +275,7 @@ describe("Aria export worker", () => {
     };
     await process(browser.exportId);
     await expectRecording(member.exportId, [2, 3, 4]);
-    await expectRecording(browser.exportId, [1, 5, 6]);
+    await expectRecording(browser.exportId, [2, 3, 4]);
     // The three discarded uploads are gone. A fresh export reuses the
     // private worker's winning clips without synthesizing any more audio.
     expect(
@@ -273,7 +301,7 @@ describe("Aria export worker", () => {
     expect(spoken[3]).toBe(spoken[1]);
   });
 
-  it("doesn't outpace a stopped upload or publish its ID3 tag alone", async () => {
+  it("discards a stopped upload containing only the ID3 tag after all clips are prepared", async () => {
     const { t, account, start, process, spoken, faults } = await setup();
     const warm = await start(guest);
     await process(warm.exportId);
@@ -287,13 +315,45 @@ describe("Aria export worker", () => {
     expect(status).toMatchObject({
       status: "failed",
       audioUrl: null,
-      completedSectionCount: 0,
+      completedSectionCount: 3,
     });
     expect(spoken).toHaveLength(3);
     expect(
       await t.run((ctx) => ctx.db.system.query("_storage").collect()),
     ).toHaveLength(4);
   });
+
+  it.each(["damaged during packaging", "sensitive upload error"] as const)(
+    "fails safely on %s and retries with the complete shared clips",
+    async (fault) => {
+      const { t, account, start, process, faults, spoken, expectRecording } =
+        await setup();
+      const { exportId } = await start(owner);
+      faults.transfer = fault;
+      await process(exportId);
+      const failed = await t.run((ctx) => ctx.db.get(exportId));
+      expect(failed?.status).toBe("failed");
+      expect(failed?.lastError).not.toMatch(/https?:|api\/storage|private/i);
+      expect(failed?.storageId).toBeUndefined();
+      expect(
+        await t.run((ctx) => ctx.db.system.query("_storage").collect()),
+      ).toHaveLength(3);
+      faults.transfer = undefined;
+      const retry = await account.mutation(
+        api.articleExports.startArticleAudioExport,
+        {
+          articleId: failed!.articleId,
+          retryExportId: exportId,
+          clientId: "browser",
+          expectedAccess: owner,
+        },
+      );
+      expect(retry.exportId).toBe(exportId);
+      await process(exportId);
+      await expectRecording(exportId, [1, 2, 3]);
+      expect(spoken).toHaveLength(3);
+    },
+  );
 
   it.each([
     "bad voice",

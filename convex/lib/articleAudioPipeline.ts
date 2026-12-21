@@ -235,10 +235,12 @@ export const fetchArticleArtwork = async ({
   baseUrl,
   slug,
   title,
+  signal,
 }: {
   baseUrl: string;
   slug?: string;
   title: string;
+  signal?: AbortSignal;
 }) => {
   const resolvedSlug = slug?.trim() || titleToSlug(title);
   if (!resolvedSlug) {
@@ -246,7 +248,9 @@ export const fetchArticleArtwork = async ({
   }
 
   const controller = new AbortController();
-  const timeout = setTimeout(() => controller.abort(), 20_000);
+  const cancel = () => controller.abort();
+  signal?.addEventListener("abort", cancel, { once: true });
+  const timeout = setTimeout(cancel, 35_000);
   try {
     return await runWithAbortSignal(controller.signal, async () => {
       const response = await fetch(
@@ -281,6 +285,7 @@ export const fetchArticleArtwork = async ({
     return undefined;
   } finally {
     clearTimeout(timeout);
+    signal?.removeEventListener("abort", cancel);
   }
 };
 
@@ -486,8 +491,31 @@ export const assembleLegacyPlaylistAudio = async <TStorageId = string>({
   );
 };
 
-// Resolve and verify a single track on demand. Keep the bytes we checked:
-// a competing cache save can discard our upload in favor of another winner.
+const readStoredClip = async (
+  url: string,
+  byteLength: number | undefined,
+  signal: AbortSignal,
+) => {
+  const read = createRequestDeadline(
+    30_000,
+    "Section Audio read timed out.",
+    signal,
+  );
+  try {
+    return await runWithAbortSignal(read.signal, async () => {
+      const response = await fetch(url, {
+        cache: "no-store",
+        signal: read.signal,
+      });
+      return readStoredEdgeSectionAudio(response, byteLength);
+    });
+  } finally {
+    read.dispose();
+  }
+};
+
+// Finish slow synthesis and any repairs before opening the combined upload.
+// Keep only references between passes, then validate each actual transfer.
 export const assembleArticleAudio = async <TStorageId = string>({
   article,
   albumTitle,
@@ -505,60 +533,42 @@ export const assembleArticleAudio = async <TStorageId = string>({
     throw new Error("Article does not contain any narratable source tracks.");
   }
   const metadata = ARTICLE_AUDIO_TTS_METADATA;
-  const cached = await getCachedSectionAudio({
-    ttsCacheKey: metadata.ttsCacheKey,
-    sourceHashes: sections.map(({ sectionKey, sourceHash }) => ({
-      sectionKey,
-      sourceHash,
-    })),
-  });
-  const artwork = await fetchArticleArtwork({
+  const loadCache = () =>
+    getCachedSectionAudio({
+      ttsCacheKey: metadata.ttsCacheKey,
+      sourceHashes: sections.map(({ sectionKey, sourceHash }) => ({
+        sectionKey,
+        sourceHash,
+      })),
+    });
+  const cached = await loadCache();
+  // Reserve the end of the ten-minute action for packaging and publication.
+  const preparation = createRequestDeadline(
+    8 * 60_000,
+    "Article audio preparation timed out.",
+  );
+  const { signal } = preparation;
+  const abort = new AbortController();
+  const cover = fetchArticleArtwork({
     baseUrl,
     slug: article.slug,
     title: article.title,
-  });
-  const tag = addMp3Metadata(new Uint8Array(), {
-    title: article.title,
-    artist: "Curio Garden",
-    album: albumTitle,
-    artwork,
+    signal: abort.signal,
   });
   let generatedSectionCount = 0;
-  let reusedSectionCount = 0;
-  const abort = new AbortController();
-  const { signal } = abort;
-  const readSection = async ({
+  const prepare = async ({
     sectionKey,
     text,
     sourceHash,
-  }: ArticleAudioSection): Promise<Blob> => {
+  }: ArticleAudioSection) => {
     const url = cached.urls[sectionKey];
     const matches = doesTtsMetadataMatch(cached.metadata[sectionKey], metadata);
-    if (url && matches) {
-      const read = createRequestDeadline(
-        30_000,
-        "Section Audio read timed out.",
-        signal,
-      );
-      try {
-        const clip = await runWithAbortSignal(read.signal, async () => {
-          const response = await fetch(url, {
-            cache: "no-store",
-            signal: read.signal,
-          });
-          return await readStoredEdgeSectionAudio(
-            response,
-            cached.byteLengths[sectionKey],
-          );
-        });
-        if (clip) {
-          reusedSectionCount++;
-          return clip;
-        }
-      } finally {
-        read.dispose();
-      }
-    }
+    if (
+      url &&
+      matches &&
+      (await readStoredClip(url, cached.byteLengths[sectionKey], signal))
+    )
+      return;
     const generated = await generateTtsAudioWithMetadata(
       {
         text,
@@ -598,47 +608,71 @@ export const assembleArticleAudio = async <TStorageId = string>({
       write.dispose();
     }
     generatedSectionCount++;
-    return generated.blob;
   };
 
-  let index = 0;
-  let byteLength = tag.byteLength;
-  let finished = false;
-  const stream = new ReadableStream<Uint8Array>(
-    {
-      start(controller) {
-        controller.enqueue(tag);
-      },
-      async pull(controller) {
-        if (index === sections.length) {
-          await onProgress?.({
-            completedSectionCount: index,
-            sectionCount: index,
-            stage: "packaging",
-          });
-          finished = true;
-          controller.close();
-          return;
-        }
-        const clip = await readSection(sections[index]);
-        index += 1;
-        signal.throwIfAborted();
-        await onProgress?.({
-          completedSectionCount: index,
-          sectionCount: sections.length,
-          stage: "rendering_audio",
-        });
-        byteLength += clip.size;
-        controller.enqueue(new Uint8Array(await clip.arrayBuffer()));
-      },
-      cancel(reason) {
-        abort.abort(reason);
-      },
-    },
-    { highWaterMark: 0 },
-  );
-
   try {
+    for (const [index, section] of sections.entries()) {
+      signal.throwIfAborted();
+      await prepare(section);
+      await onProgress?.({
+        completedSectionCount: index + 1,
+        sectionCount: sections.length,
+        stage: "rendering_audio",
+      });
+    }
+    // A competing save may have won and deleted our upload. Read the
+    // committed winners for the same source hashes and voice in one query.
+    const ready = generatedSectionCount ? await loadCache() : cached;
+    const clips = sections.map(({ sectionKey }) => {
+      const url = ready.urls[sectionKey];
+      if (!url || !doesTtsMetadataMatch(ready.metadata[sectionKey], metadata))
+        throw new Error("Missing or incompatible Section Audio.");
+      return { url, byteLength: ready.byteLengths[sectionKey] };
+    });
+    const tag = addMp3Metadata(new Uint8Array(), {
+      title: article.title,
+      artist: "Curio Garden",
+      album: albumTitle,
+      artwork: await cover,
+    });
+    signal.throwIfAborted();
+    await onProgress?.({
+      completedSectionCount: sections.length,
+      sectionCount: sections.length,
+      stage: "packaging",
+    });
+
+    let index = 0;
+    let byteLength = tag.byteLength;
+    let finished = false;
+    const stream = new ReadableStream<Uint8Array>(
+      {
+        start(controller) {
+          controller.enqueue(tag);
+        },
+        async pull(controller) {
+          if (index === clips.length) {
+            finished = true;
+            controller.close();
+            return;
+          }
+          const clip = clips[index++];
+          const audio = await readStoredClip(
+            clip.url,
+            clip.byteLength,
+            abort.signal,
+          );
+          if (!audio)
+            throw new Error("Section Audio was damaged during packaging.");
+          byteLength += audio.size;
+          controller.enqueue(new Uint8Array(await audio.arrayBuffer()));
+        },
+        cancel(reason) {
+          abort.abort(reason);
+        },
+      },
+      { highWaterMark: 0 },
+    );
     const upload = await saveCombinedAudio({
       stream,
       contentType: "audio/mpeg",
@@ -651,11 +685,12 @@ export const assembleArticleAudio = async <TStorageId = string>({
       durationSeconds: estimateDurationSeconds(sections.map((s) => s.text)),
       sectionCount: sections.length,
       generatedSectionCount,
-      reusedSectionCount,
+      reusedSectionCount: sections.length - generatedSectionCount,
       narrationHash: buildArticleNarrationHash(article),
       metadata,
     };
   } finally {
+    preparation.dispose();
     abort.abort();
   }
 };

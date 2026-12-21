@@ -70,13 +70,17 @@ describe("assembleArticleAudio", () => {
       fetched.push(url);
       if (url === "https://cdn.test/summary") return new Response(lead);
       if (url === "https://cdn.test/last") return new Response(last);
+      if (url === "https://cdn.test/gap") return new Response(gap);
       if (url.endsWith("/api/tts")) {
         requests.push(new Request(url, init));
         return edgeSpeechResponse(gap);
       }
       throw new Error("Unexpected media request");
     });
-    const saveSectionAudio = vi.fn(async () => {});
+    let saved = false;
+    const saveSectionAudio = vi.fn(async () => {
+      saved = true;
+    });
     let upload = new Uint8Array();
     const result = await assembleArticleAudio({
       article,
@@ -86,12 +90,14 @@ describe("assembleArticleAudio", () => {
       getCachedSectionAudio: async () => ({
         urls: {
           summary: "https://cdn.test/summary",
-          "section-0": "https://cdn.test/marin",
+          "section-0": saved
+            ? "https://cdn.test/gap"
+            : "https://cdn.test/marin",
           "section-1": "https://cdn.test/last",
         },
         metadata: {
           summary: aria,
-          "section-0": { ...aria, voiceId: "marin" },
+          "section-0": saved ? aria : { ...aria, voiceId: "marin" },
           "section-1": aria,
         },
         byteLengths: { summary: lead.length },
@@ -99,7 +105,8 @@ describe("assembleArticleAudio", () => {
       saveSectionAudio,
       saveCombinedAudio: async ({ stream, contentType }) => {
         expect(contentType).toBe("audio/mpeg");
-        expect(fetched).toHaveLength(0);
+        expect(saved).toBe(true);
+        expect(fetched).toHaveLength(3);
         upload = new Uint8Array(await new Response(stream).arrayBuffer());
         return { storageId: "combined", byteLength: upload.length };
       },
@@ -123,6 +130,9 @@ describe("assembleArticleAudio", () => {
       "https://cdn.test/summary",
       "https://curiogarden.org/api/tts",
       "https://cdn.test/last",
+      "https://cdn.test/summary",
+      "https://cdn.test/gap",
+      "https://cdn.test/last",
     ]);
     expect(requests[0].headers.get(TTS_AI_COST_SOURCE_HEADER)).toBe(
       "article_audio_export",
@@ -139,6 +149,65 @@ describe("assembleArticleAudio", () => {
     expect(saveSectionAudio).toHaveBeenCalledWith(
       expect.objectContaining({ sectionKey: "section-0", metadata: aria }),
     );
+  });
+
+  it("finishes a slow cold section and overlapping cover art before starting the combined upload", async () => {
+    vi.useFakeTimers();
+    vi.stubEnv("TTS_QUOTA_BYPASS_SECRET", "test-only");
+    const clips = new Map<string, Blob>();
+    const urls: Record<string, string> = {};
+    const metadata: Record<string, typeof aria> = {};
+    const byteLengths: Record<string, number> = {};
+    const started = Date.now();
+    let middleStarted = false;
+    let uploaded = false;
+    vi.stubGlobal("fetch", async (url: string, init: RequestInit) => {
+      if (url.endsWith("/artwork")) {
+        await new Promise((resolve) => setTimeout(resolve, 25_000));
+        return new Response("cold-cover", {
+          headers: { "Content-Type": "image/png" },
+        });
+      }
+      if (url.endsWith("/api/tts")) {
+        const { text } = JSON.parse(String(init.body));
+        if (text.includes("Hobbiton")) {
+          middleStarted = true;
+          await new Promise((resolve) => setTimeout(resolve, 35_000));
+        }
+        return edgeSpeechResponse(clip(clips.size + 1));
+      }
+      return new Response(clips.get(url));
+    });
+    const task = assembleArticleAudio({
+      article,
+      albumTitle: "The Shire",
+      baseUrl: "https://curiogarden.org",
+      aiCostSource: "personal_playlist",
+      getCachedSectionAudio: async () => ({ urls, metadata, byteLengths }),
+      saveSectionAudio: async ({ sectionKey, blob }) => {
+        const url = "https://cdn.test/" + sectionKey;
+        urls[sectionKey] = url;
+        metadata[sectionKey] = aria;
+        byteLengths[sectionKey] = blob.size;
+        clips.set(url, blob);
+      },
+      saveCombinedAudio: async ({ stream }) => {
+        uploaded = true;
+        const bytes = new Uint8Array(await new Response(stream).arrayBuffer());
+        expect(new TextDecoder().decode(bytes)).toContain("cold-cover");
+        expect(bytes.slice(-864)).toEqual(
+          new Uint8Array([...clip(1), ...clip(2), ...clip(3)]),
+        );
+        return { storageId: "combined", byteLength: bytes.length };
+      },
+    });
+    await vi.waitFor(() => expect(middleStarted).toBe(true));
+    expect(Date.now() - started).toBeLessThan(1_000);
+    await vi.advanceTimersByTimeAsync(34_000);
+    expect(uploaded).toBe(false);
+    await vi.advanceTimersByTimeAsync(1_000);
+    await expect(task).resolves.toMatchObject({ generatedSectionCount: 3 });
+    expect(uploaded).toBe(true);
   });
 
   it("fetches protected artwork only from the trusted Preview origin with no speech credentials", async () => {
@@ -197,15 +266,13 @@ describe("assembleArticleAudio", () => {
       vi.stubGlobal("fetch", async (url: string, init: RequestInit) => {
         if (url.endsWith("/artwork"))
           return new Response(null, { status: 404 });
-        if (url === "https://upload.test" && stall === "section") {
-          await new Response(init.body).arrayBuffer();
-          throw new Error("Unexpected full upload");
-        }
+        if (url !== "https://upload.test" && stall === "upload")
+          return new Response(clip(1));
         reportStart(init.signal ?? undefined);
         return new Promise<Response>(() => {});
       });
       const task = assembleArticleAudio({
-        article,
+        article: { ...article, sections: [] },
         albumTitle: "The Shire",
         baseUrl: "https://curiogarden.org",
         aiCostSource: "article_audio_export",
