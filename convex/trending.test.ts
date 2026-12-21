@@ -11,10 +11,6 @@ import {
   saveTrendingBriefResearchDraft,
 } from "./trending";
 import { createPublicAudioWriteAttestation } from "../lib/public-audio-write-attestation";
-import {
-  getTrendingAudioCacheKey,
-  getTrendingTtsMetadata,
-} from "../lib/trending-audio-profile";
 import { getTtsMetadata, getTtsProfile } from "../lib/tts-profile";
 
 const getHandler = (registeredFunction: unknown) =>
@@ -24,10 +20,20 @@ const getHandler = (registeredFunction: unknown) =>
     }
   )._handler;
 
+const ariaRecording = {
+  provider: "edge",
+  ttsModel: "edge-tts",
+  voiceId: "en-US-AriaNeural",
+  promptVersion: "edge-default",
+  ttsNormVersion: "ttsNorm:3",
+  ttsCacheKey:
+    "tts:edge:edge-tts:en-US-AriaNeural:edge-default:ttsNorm:3:trending-script:ai-disclosure-v2",
+};
+
 const system = {
   get: async (_table: string, id: string) => {
     if (id === "storage-1") return { size: 2048, contentType: "audio/mpeg" };
-    if (id === "mini-storage") return { size: 4096, contentType: "audio/mpeg" };
+    if (id === "aria-storage") return { size: 4096, contentType: "audio/mpeg" };
     if (id === "art-1") return { size: 128, contentType: "image/png" };
     return null;
   },
@@ -405,12 +411,8 @@ describe("Trending publication write attestations", () => {
     },
   );
 
-  it("accepts exact Trending Mini metadata and rejects Edge for new ready publication", async () => {
+  it("publishes only complete Aria episodes with a current lease, artwork and script key", async () => {
     vi.stubEnv("TTS_QUOTA_BYPASS_SECRET", "server-secret");
-    const mini = {
-      ...getTrendingTtsMetadata(),
-      ttsCacheKey: getTrendingAudioCacheKey(),
-    };
     const saveArgs = {
       trendingDate: "2026-07-26",
       owner: "worker-1",
@@ -418,12 +420,7 @@ describe("Trending publication write attestations", () => {
       storageId: "storage-1",
       artworkStorageId: "art-1",
       byteLength: 2048,
-      provider: mini.provider,
-      ttsModel: mini.model,
-      voiceId: mini.voiceId,
-      promptVersion: mini.promptVersion,
-      ttsNormVersion: mini.ttsNormVersion,
-      ttsCacheKey: mini.ttsCacheKey,
+      ...ariaRecording,
     };
     const handler = getHandler(saveTrendingBrief);
     const insert = vi.fn();
@@ -452,21 +449,6 @@ describe("Trending publication write attestations", () => {
       ),
     ).rejects.toThrow("publication lease was lost");
 
-    const edge = getTtsMetadata(getTtsProfile("edge"));
-    const edgeArgs = {
-      ...saveArgs,
-      provider: edge.provider,
-      ttsModel: edge.model,
-      voiceId: edge.voiceId,
-      promptVersion: edge.promptVersion,
-      ttsNormVersion: edge.ttsNormVersion,
-      ttsCacheKey: `${edge.ttsCacheKey}:trending-script:ai-disclosure-v1`,
-    };
-    const edgeAttestation = await createPublicAudioWriteAttestation({
-      pipeline: "trending",
-      operation: "save-record",
-      args: edgeArgs,
-    });
     const matchingQuery = vi.fn((table: string) => {
       const chain = {
         withIndex: vi.fn(() => chain),
@@ -508,22 +490,37 @@ describe("Trending publication write attestations", () => {
     expect(insert).toHaveBeenCalledOnce();
 
     insert.mockClear();
-    await expect(
-      handler(
-        { db: { query: matchingQuery, insert, patch } },
-        { ...edgeArgs, attestation: edgeAttestation },
-      ),
-    ).rejects.toThrow("current Trending OpenAI TTS profile");
+    for (const incompatible of [
+      { provider: "openai", voiceId: "marin", ttsModel: "gpt-4o-mini-tts" },
+      { voiceId: "en-US-GuyNeural" },
+      { ttsModel: undefined },
+      { ttsCacheKey: "tts:edge:edge-tts:en-US-AriaNeural:edge-default:ttsNorm:3" },
+      {
+        ttsCacheKey:
+          "tts:edge:edge-tts:en-US-AriaNeural:edge-default:ttsNorm:3:trending-script:ai-disclosure-v1",
+      },
+    ]) {
+      const invalid = { ...saveArgs, ...incompatible };
+      await expect(
+        handler(
+          { db: { query: matchingQuery, insert, patch, system } },
+          {
+            ...invalid,
+            attestation: await createPublicAudioWriteAttestation({
+              pipeline: "trending",
+              operation: "save-record",
+              args: invalid,
+            }),
+          },
+        ),
+      ).rejects.toThrow("current Trending Aria profile");
+    }
     expect(insert).not.toHaveBeenCalled();
   });
 
   it("schedules an external generation cohort after a generated asset is saved", async () => {
     vi.stubEnv("AI_COST_LEDGER_MODE", "observe");
     vi.stubEnv("TTS_QUOTA_BYPASS_SECRET", "server-secret");
-    const mini = {
-      ...getTrendingTtsMetadata(),
-      ttsCacheKey: getTrendingAudioCacheKey(),
-    };
     const saveArgs = {
       trendingDate: "2026-07-26",
       owner: "worker-1",
@@ -532,12 +529,7 @@ describe("Trending publication write attestations", () => {
       artworkStorageId: "art-1",
       durationSeconds: 12,
       byteLength: 2_048,
-      provider: mini.provider,
-      ttsModel: mini.model,
-      voiceId: mini.voiceId,
-      promptVersion: mini.promptVersion,
-      ttsNormVersion: mini.ttsNormVersion,
-      ttsCacheKey: getTrendingAudioCacheKey(),
+      ...ariaRecording,
       ledgerAssetKey: "00000000-0000-4000-8000-000000000001",
       ledgerGeneratedAt: 1_700_000_000_000,
     };
@@ -585,8 +577,8 @@ describe("Trending publication write attestations", () => {
     expect(runAfter.mock.calls[0]?.[2]).toMatchObject({
       eventKey: saveArgs.ledgerAssetKey,
       source: "trending_podcast",
-      provider: "openai",
-      model: mini.model,
+      provider: "edge",
+      model: "edge-tts",
       byteLength: 2_048,
       durationMs: 12_000,
       externalConsumptionUnknown: true,
@@ -596,26 +588,17 @@ describe("Trending publication write attestations", () => {
 
   it("preserves the original RSS date and historical variant when committing the replacement draft", async () => {
     vi.stubEnv("TTS_QUOTA_BYPASS_SECRET", "server-secret");
-    const mini = {
-      ...getTrendingTtsMetadata(),
-      ttsCacheKey: getTrendingAudioCacheKey(),
-    };
-    const edge = getTtsMetadata(getTtsProfile("edge"));
-    const edgeCacheKey = `${edge.ttsCacheKey}:trending-script:ai-disclosure-v1`;
+    const marinCacheKey =
+      "tts:openai:gpt-4o-mini-tts:marin:curio-warm-narrator-v1:ttsNorm:3:trending-script:ai-disclosure-v1";
     const saveArgs = {
       trendingDate: "2026-07-26",
       owner: "worker-1",
       status: "ready" as const,
-      storageId: "mini-storage",
+      storageId: "aria-storage",
       artworkStorageId: "art-1",
       durationSeconds: 120,
       byteLength: 4_096,
-      provider: mini.provider,
-      ttsModel: mini.model,
-      voiceId: mini.voiceId,
-      promptVersion: mini.promptVersion,
-      ttsNormVersion: mini.ttsNormVersion,
-      ttsCacheKey: mini.ttsCacheKey,
+      ...ariaRecording,
     };
     const attestation = await createPublicAudioWriteAttestation({
       pipeline: "trending",
@@ -648,13 +631,13 @@ describe("Trending publication write attestations", () => {
                 },
                 audioVariants: [
                   {
-                    storageId: "edge-storage",
-                    ttsCacheKey: edgeCacheKey,
-                    provider: edge.provider,
-                    model: edge.model,
-                    voiceId: edge.voiceId,
-                    promptVersion: edge.promptVersion,
-                    ttsNormVersion: edge.ttsNormVersion,
+                    storageId: "marin-storage",
+                    ttsCacheKey: marinCacheKey,
+                    provider: "openai",
+                    model: "gpt-4o-mini-tts",
+                    voiceId: "marin",
+                    promptVersion: "curio-warm-narrator-v1",
+                    ttsNormVersion: "ttsNorm:3",
                     createdAt: 1_700_000_000_000,
                   },
                 ],
@@ -677,14 +660,14 @@ describe("Trending publication write attestations", () => {
         updatedAt: 1_700_000_000_000,
         audioVariants: [
           expect.objectContaining({
-            storageId: "edge-storage",
-            provider: "edge",
-            ttsCacheKey: edgeCacheKey,
+            storageId: "marin-storage",
+            provider: "openai",
+            ttsCacheKey: marinCacheKey,
           }),
           expect.objectContaining({
-            storageId: "mini-storage",
-            provider: "openai",
-            ttsCacheKey: mini.ttsCacheKey,
+            storageId: "aria-storage",
+            provider: "edge",
+            ttsCacheKey: ariaRecording.ttsCacheKey,
           }),
         ],
       }),

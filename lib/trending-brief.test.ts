@@ -1,7 +1,8 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { readFile } from "node:fs/promises";
-import { buildTtsMetadataHeaders } from "./tts-profile";
-import { stripAllId3Tags } from "./audio-metadata";
+import { edgeMp3, edgeSpeechResponse } from "@/test-utils/edge-tts-audio";
+import { readTtsRequest } from "./tts-request-attestation";
+import { addMp3MetadataToBlob, stripAllId3Tags } from "./audio-metadata";
 import { getFunctionName } from "convex/server";
 import {
   buildTrendingBriefPrompt,
@@ -34,7 +35,6 @@ import {
 } from "./trending-brief-openai";
 import type { AiCostProviderAttempt } from "./ai-cost-ledger-contract";
 import { TTS_AI_COST_SOURCE_HEADER } from "./tts-source-attestation";
-import { TTS_QUOTA_BYPASS_HEADER } from "./tts-quota-bypass";
 
 vi.mock("convex/nextjs", () => ({
   fetchMutation: vi.fn(),
@@ -396,7 +396,10 @@ describe("cached trending brief reuse", () => {
     ).toBe(false);
   });
 
-  it("keeps incompatible unpublished audio out of the feed when narration fails", async () => {
+  it.each([
+    "tts:edge:edge-tts:en-US-AriaNeural:edge-default:ttsNorm:3",
+    "tts:edge:edge-tts:en-US-AriaNeural:edge-default:ttsNorm:3:trending-script:ai-disclosure-v1",
+  ])("rejects unfinished audio with incompatible key %s", async (ttsCacheKey) => {
     process.env.OPENAI_API_KEY = "openai-key";
     vi.stubEnv("TTS_QUOTA_BYPASS_SECRET", "server-secret");
     vi.spyOn(console, "info").mockImplementation(() => undefined);
@@ -421,10 +424,13 @@ describe("cached trending brief reuse", () => {
       keyPoints: ["One", "Two", "Three"],
       articleTitles: ["Example Trend"],
       sources: [{ title: "Example", url: "https://example.com" }],
-      audioUrl: "https://cdn.example.com/openai.mp3",
-      storageId: "openai-storage",
+      audioUrl: "https://cdn.example.com/unqualified.mp3",
+      storageId: "unqualified-audio",
+      artworkStorageId: "stored-artwork",
+      durationSeconds: 30,
+      byteLength: 2048,
       ...currentTrendingAudioMetadata,
-      ttsCacheKey: trendingTtsProfile.ttsCacheKey,
+      ttsCacheKey,
       updatedAt: Date.now(),
     };
     const { fetchMutation, fetchQuery } = await import("convex/nextjs");
@@ -450,23 +456,11 @@ describe("cached trending brief reuse", () => {
       }
       return undefined as never;
     });
-    const ttsRequests: Array<{
-      provider?: string;
-      voiceId?: string;
-      fallbackPolicy?: string;
-      expectedTtsCacheKey?: string;
-    }> = [];
+    const ttsRequests: unknown[] = [];
     vi.stubGlobal(
       "fetch",
       vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
-        ttsRequests.push(
-          JSON.parse(String(init?.body)) as {
-            provider?: string;
-            voiceId?: string;
-            fallbackPolicy?: string;
-            expectedTtsCacheKey?: string;
-          },
-        );
+        ttsRequests.push(JSON.parse(String(init?.body)));
         return Response.json({ error: "speech unavailable" }, { status: 503 });
       }),
     );
@@ -477,10 +471,10 @@ describe("cached trending brief reuse", () => {
 
     expect(ttsRequests).toEqual([
       expect.objectContaining({
-        provider: "openai",
-        voiceId: "marin",
-        fallbackPolicy: "forbid",
-        expectedTtsCacheKey: trendingTtsProfile.ttsCacheKey,
+        provider: "edge",
+        voiceId: "en-US-AriaNeural",
+        expectedTtsCacheKey:
+          "tts:edge:edge-tts:en-US-AriaNeural:edge-default:ttsNorm:3",
       }),
     ]);
     expect(persisted).toMatchObject({
@@ -818,90 +812,173 @@ describe("cached trending brief reuse", () => {
     expect(getTrendingOpenAIClient).not.toHaveBeenCalled();
   });
 
-  it("attests exact save and successful finalization payloads when reusing assets", async () => {
-    vi.stubEnv("OPENAI_API_KEY", "openai-key");
-    vi.stubEnv("TTS_QUOTA_BYPASS_SECRET", "server-secret");
-    vi.spyOn(console, "info").mockImplementation(() => undefined);
-    let persisted: Record<string, unknown> & {
-      status: string;
-      audioUrl: string | null;
-    } = {
-      _id: "brief-1",
-      trendingDate: "2026-03-11",
-      status: "failed",
-      headline: "Cached headline",
-      summary: "Cached summary",
-      podcastDescription: "Cached description",
-      spokenSummary: "Cached spoken summary",
-      keyPoints: ["One", "Two", "Three"],
-      articleTitles: ["Example Trend"],
-      sources: [{ title: "Example", url: "https://example.com" }],
-      storageId: "edge-storage",
-      artworkStorageId: "artwork-storage",
-      durationSeconds: 42,
-      byteLength: 4_200,
-      ...currentTrendingAudioMetadata,
-      audioUrl: null,
-      updatedAt: Date.now(),
-    };
-    const { fetchMutation, fetchQuery } = await import("convex/nextjs");
-    vi.mocked(fetchQuery).mockImplementation(async () => persisted as never);
-    vi.mocked(fetchMutation).mockImplementation(async (...callArgs) => {
-      const [reference, args] = callArgs;
-      const functionName = getFunctionName(reference);
-      if (functionName === "trending:claimTrendingBriefJob") {
-        return { claimed: true } as never;
-      }
-      if (functionName === "trending:saveTrendingBrief") {
-        persisted = {
-          ...persisted,
-          ...((args ?? {}) as object),
-          audioUrl:
-            (args as { status?: string }).status === "ready"
-              ? "https://cdn.example.com/edge.mp3"
-              : persisted.audioUrl,
-          updatedAt: Date.now(),
-        };
-        return "brief-1" as never;
-      }
-      if (functionName === "trending:finalizeTrendingBriefJob") {
-        return { updated: true } as never;
-      }
-      throw new Error(`Unexpected mutation: ${functionName}`);
-    });
+  it.each([
+    "valid",
+    "truncated",
+    "broken frame",
+    "storage outage",
+    "interrupted transfer",
+  ])(
+    "verifies unpublished Aria audio and only replaces proven damage (%s)",
+    async (condition) => {
+      vi.stubEnv("OPENAI_API_KEY", "openai-key");
+      vi.stubEnv("TTS_QUOTA_BYPASS_SECRET", "server-secret");
+      vi.spyOn(console, "info").mockImplementation(() => undefined);
+      vi.spyOn(console, "error").mockImplementation(() => undefined);
+      const url = "https://cdn.example.com/edge.mp3";
+      const recording = await addMp3MetadataToBlob(
+        new Blob([edgeMp3()], { type: "audio/mpeg" }),
+        { title: "Cached headline" },
+      );
+      const bytes = new Uint8Array(await recording.arrayBuffer());
+      if (condition === "broken frame") bytes[bytes.length - 144] = 0;
+      vi.mocked(renderTrendingPodcastArtworkPng).mockResolvedValue({
+        data: Uint8Array.of(1, 2, 3),
+        mimeType: "image/png",
+      });
+      const transient =
+        condition === "storage outage" || condition === "interrupted transfer";
+      const corrupt = condition === "truncated" || condition === "broken frame";
+      let reads = 0;
+      const speech: string[] = [];
+      vi.stubGlobal(
+        "fetch",
+        vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+          if (input === url) {
+            reads += 1;
+            if (condition === "storage outage" && reads === 1) {
+              return new Response(null, { status: 503 });
+            }
+            const interrupted =
+              condition === "interrupted transfer" && reads === 1;
+            const file = condition === "truncated" ? bytes.slice(0, -1) : bytes;
+            return new Response(interrupted ? file.slice(0, -1) : file, {
+              headers: {
+                "Content-Type": "audio/mpeg",
+                "Content-Length": String(file.length),
+              },
+            });
+          }
+          if (input === "https://curiogarden.org/api/tts") {
+            speech.push(JSON.parse(String(init?.body)).text);
+            return edgeSpeechResponse();
+          }
+          if (
+            input === "https://upload.example/" &&
+            init?.body instanceof Blob
+          ) {
+            return Response.json({
+              storageId:
+                init.body.type === "audio/mpeg" ? "fresh-audio" : "fresh-cover",
+            });
+          }
+          throw new Error("Unexpected request");
+        }),
+      );
+      let persisted: Record<string, unknown> & {
+        status: string;
+        audioUrl: string | null;
+      } = {
+        _id: "brief-1",
+        trendingDate: "2026-03-11",
+        status: "failed",
+        headline: "Cached headline",
+        summary: "Cached summary",
+        podcastDescription: "Cached description",
+        spokenSummary: "Cached spoken summary",
+        keyPoints: ["One", "Two", "Three"],
+        articleTitles: ["Example Trend"],
+        sources: [{ title: "Example", url: "https://example.com" }],
+        storageId: "edge-storage",
+        artworkStorageId: "artwork-storage",
+        durationSeconds: 42,
+        byteLength: recording.size,
+        ...currentTrendingAudioMetadata,
+        audioUrl: url,
+        artworkUrl: "https://cdn.example.com/cover.png",
+        updatedAt: Date.now(),
+      };
+      const { fetchMutation, fetchQuery } = await import("convex/nextjs");
+      vi.mocked(fetchQuery).mockImplementation(async () => persisted as never);
+      vi.mocked(fetchMutation).mockImplementation(async (...callArgs) => {
+        const [reference, args] = callArgs;
+        const functionName = getFunctionName(reference);
+        if (functionName === "trending:claimTrendingBriefJob") {
+          return { claimed: true } as never;
+        }
+        if (functionName === "trending:generateUploadUrl") {
+          return "https://upload.example/" as never;
+        }
+        if (functionName === "trending:saveTrendingBrief") {
+          const saved = args as { status: string; storageId?: string };
+          persisted = {
+            ...saved,
+            audioUrl: saved.storageId ? url : null,
+            updatedAt: Date.now(),
+          };
+          return "brief-1" as never;
+        }
+        if (functionName === "trending:finalizeTrendingBriefJob") {
+          return { updated: true } as never;
+        }
+        throw new Error(`Unexpected mutation: ${functionName}`);
+      });
 
-    await expect(
-      syncDailyTrendingBrief({ baseUrl: "https://curiogarden.org" }),
-    ).resolves.toMatchObject({ status: "created" });
-    expect(renderTrendingPodcastArtworkPng).not.toHaveBeenCalled();
-
-    const operationByFunction = {
-      "trending:claimTrendingBriefJob": "claim-job",
-      "trending:saveTrendingBrief": "save-record",
-      "trending:finalizeTrendingBriefJob": "finalize-job",
-    } as const;
-    const validity = await Promise.all(
-      vi.mocked(fetchMutation).mock.calls.map(async ([reference, callArgs]) => {
-        const functionName = getFunctionName(
-          reference,
-        ) as keyof typeof operationByFunction;
-        const { attestation, ...writeArgs } = (callArgs ?? {}) as Record<
-          string,
-          unknown
-        > & { attestation?: never };
-        return await verifyPublicAudioWriteAttestation({
-          pipeline: "trending",
-          operation: operationByFunction[functionName],
-          args: writeArgs,
-          attestation,
-          secret: "server-secret",
+      const run = () =>
+        syncDailyTrendingBrief({ baseUrl: "https://curiogarden.org" });
+      if (transient) {
+        await expect(run()).rejects.toThrow("validating_stored_audio");
+        expect(persisted).toMatchObject({
+          status: "failed",
+          spokenSummary: "Cached spoken summary",
+          storageId: "edge-storage",
         });
-      }),
-    );
-    expect(validity).toEqual([true, true, true, true]);
-  });
+        expect(speech).toHaveLength(0);
+      }
+      await expect(run()).resolves.toMatchObject({
+        status: "created",
+        brief: {
+          storageId: corrupt ? "fresh-audio" : "edge-storage",
+          artworkStorageId: corrupt ? "fresh-cover" : "artwork-storage",
+        },
+      });
+      expect(getTrendingOpenAIClient).not.toHaveBeenCalled();
+      expect(reads).toBe(transient ? 2 : 1);
+      expect(speech).toEqual(
+        corrupt ? [expect.stringContaining("Cached spoken summary")] : [],
+      );
+      if (condition !== "valid") return;
 
-  it("attests both upload URL requests before publishing new Mini assets", async () => {
+      const operationByFunction = {
+        "trending:claimTrendingBriefJob": "claim-job",
+        "trending:saveTrendingBrief": "save-record",
+        "trending:finalizeTrendingBriefJob": "finalize-job",
+      } as const;
+      const validity = await Promise.all(
+        vi
+          .mocked(fetchMutation)
+          .mock.calls.map(async ([reference, callArgs]) => {
+            const functionName = getFunctionName(
+              reference,
+            ) as keyof typeof operationByFunction;
+            const { attestation, ...writeArgs } = (callArgs ?? {}) as Record<
+              string,
+              unknown
+            > & { attestation?: never };
+            return await verifyPublicAudioWriteAttestation({
+              pipeline: "trending",
+              operation: operationByFunction[functionName],
+              args: writeArgs,
+              attestation,
+              secret: "server-secret",
+            });
+          }),
+      );
+      expect(validity).toEqual([true, true, true, true]);
+    },
+  );
+
+  it("signs every Aria request and both uploads before publishing the qualified episode", async () => {
     vi.stubEnv("OPENAI_API_KEY", "openai-key");
     vi.stubEnv("AI_COST_LEDGER_MODE", "observe");
     vi.stubEnv("TTS_QUOTA_BYPASS_SECRET", "server-secret");
@@ -959,7 +1036,7 @@ describe("cached trending brief reuse", () => {
       throw new Error(`Unexpected mutation: ${functionName}`);
     });
     const ttsSources: Array<string | null> = [];
-    const quotaBypassHeaders: Array<string | null> = [];
+    const speechRequests: unknown[] = [];
     vi.stubGlobal(
       "fetch",
       vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
@@ -967,13 +1044,11 @@ describe("cached trending brief reuse", () => {
         if (url === "https://curiogarden.org/api/tts") {
           const headers = new Headers(init?.headers);
           ttsSources.push(headers.get(TTS_AI_COST_SOURCE_HEADER));
-          quotaBypassHeaders.push(headers.get(TTS_QUOTA_BYPASS_HEADER));
-          return new Response(Uint8Array.of(0xff, 0xfb, 0x90, 0x64), {
-            headers: {
-              "Content-Type": "audio/mpeg",
-              ...buildTtsMetadataHeaders(trendingTtsProfile),
-            },
-          });
+          speechRequests.push(
+            await readTtsRequest(new Request(url, init), "/api/tts"),
+          );
+          expect(headers.has("X-Curio-TTS-Quota-Bypass")).toBe(false);
+          return edgeSpeechResponse();
         }
         if (url.startsWith("https://upload.example/")) {
           return Response.json({
@@ -988,7 +1063,17 @@ describe("cached trending brief reuse", () => {
       syncDailyTrendingBrief({ baseUrl: "https://curiogarden.org" }),
     ).resolves.toMatchObject({ status: "created" });
     expect(ttsSources).toEqual(["trending_podcast"]);
-    expect(quotaBypassHeaders).toEqual([expect.any(String)]);
+    expect(speechRequests).toEqual([
+      {
+        body: {
+          text: "Curio Garden used OpenAI to write this briefing from Wikimedia pageviews and linked reporting. The voice is synthetic, and the briefing may contain errors. Cached spoken summary with enough words for narration.",
+          provider: "edge",
+          voiceId: "en-US-AriaNeural",
+          expectedTtsCacheKey:
+            "tts:edge:edge-tts:en-US-AriaNeural:edge-default:ttsNorm:3",
+        },
+      },
+    ]);
 
     const readySaveArgs = vi
       .mocked(fetchMutation)
@@ -998,6 +1083,10 @@ describe("cached trending brief reuse", () => {
           (args as { status?: string }).status === "ready",
       )?.[1] as Record<string, unknown> | undefined;
     expect(readySaveArgs).toMatchObject({
+      provider: "edge",
+      voiceId: "en-US-AriaNeural",
+      ttsCacheKey:
+        "tts:edge:edge-tts:en-US-AriaNeural:edge-default:ttsNorm:3:trending-script:ai-disclosure-v2",
       ledgerAssetKey: expect.any(String),
       ledgerGeneratedAt: expect.any(Number),
     });
@@ -1155,7 +1244,7 @@ describe("cached trending brief reuse", () => {
     expect(renderTrendingPodcastArtworkPng).toHaveBeenCalledOnce();
   });
 
-  it("persists freshly generated prose after TTS failure and reuses it on retry", async () => {
+  it("narrates new prose instead of reusing orphaned audio and keeps the prose for retry", async () => {
     vi.stubEnv("OPENAI_API_KEY", "openai-key");
     vi.stubEnv("TTS_QUOTA_BYPASS_SECRET", "server-secret");
     vi.spyOn(console, "info").mockImplementation(() => undefined);
@@ -1208,7 +1297,15 @@ describe("cached trending brief reuse", () => {
       status: string;
       audioUrl: string | null;
     };
-    let persisted: PersistedBrief | null = null;
+    let persisted: PersistedBrief = {
+      ...currentTrendingAudioMetadata,
+      status: "failed",
+      audioUrl: "https://cdn.example.com/orphaned.mp3",
+      storageId: "orphaned-audio",
+      artworkStorageId: "orphaned-artwork",
+      durationSeconds: 90,
+      byteLength: 2048,
+    };
     const saveCalls: Array<Record<string, unknown>> = [];
     let uploadUrlCount = 0;
     const { fetchMutation, fetchQuery } = await import("convex/nextjs");
@@ -1227,15 +1324,15 @@ describe("cached trending brief reuse", () => {
       if (functionName === "trending:saveTrendingBrief") {
         saveCalls.push(args);
         persisted = {
-          ...(persisted ?? {}),
           ...args,
+          status: String(args.status),
           _id: "brief-1",
           audioUrl:
             args.status === "ready" && args.storageId
               ? "https://cdn.example.com/trending.mp3"
               : null,
           updatedAt: Date.now(),
-        } as PersistedBrief;
+        };
         return "brief-1" as never;
       }
       if (functionName === "trending:finalizeTrendingBriefJob") {
@@ -1257,12 +1354,7 @@ describe("cached trending brief reuse", () => {
               { status: 503 },
             );
           }
-          return new Response(Uint8Array.of(0xff, 0xfb, 0x90, 0x64), {
-            headers: {
-              "Content-Type": "audio/mpeg",
-              ...buildTtsMetadataHeaders(trendingTtsProfile),
-            },
-          });
+          return edgeSpeechResponse();
         }
         if (url.startsWith("https://upload.example/")) {
           return Response.json({
@@ -1443,12 +1535,7 @@ describe("cached trending brief reuse", () => {
               { status: 503 },
             );
           }
-          return new Response(Uint8Array.of(0xff, 0xfb, 0x90, 0x64), {
-            headers: {
-              "Content-Type": "audio/mpeg",
-              ...buildTtsMetadataHeaders(trendingTtsProfile),
-            },
-          });
+          return edgeSpeechResponse();
         }
         if (url.startsWith("https://upload.example/")) {
           return Response.json({
@@ -1676,20 +1763,13 @@ describe("hasCurrentTrendingArtworkVersion", () => {
 });
 
 describe("direct OpenAI trending generation", () => {
-  it("uses pinned Mini cache identity regardless of the interactive primary", () => {
-    vi.stubEnv("TTS_PRIMARY_PROVIDER", "edge");
+  it("adds the spoken disclosure exactly once without changing the final sentence", () => {
+    const intro =
+      "Curio Garden used OpenAI to write this briefing from Wikimedia pageviews and linked reporting. The voice is synthetic, and the briefing may contain errors.";
+    const prose = "Here is today's briefing. That is the last sentence.";
 
-    expect(getTrendingAudioCacheKey()).toBe(
-      `${trendingTtsProfile.ttsCacheKey}:trending-script:ai-disclosure-v1`,
-    );
-  });
-
-  it("adds an audible AI disclosure to the generated podcast script", () => {
-    const script = getTrendingAudioScript("Here is today's briefing.");
-
-    expect(script).toContain("AI disclosure");
-    expect(script).toContain("generated this briefing with OpenAI");
-    expect(script).toContain("Here is today's briefing.");
+    expect(getTrendingAudioScript(prose)).toBe(`${intro} ${prose}`);
+    expect(getTrendingAudioScript(`${intro} ${prose}`)).toBe(`${intro} ${prose}`);
   });
 
   it("uses Responses web search, Structured Outputs, and cited source metadata", async () => {

@@ -738,7 +738,7 @@ describe("POST /api/tts", () => {
 
     const headers = await getTrustedTtsGenerationHeaders(
       "https://curiogarden.org",
-      "trending_podcast",
+      "article_audio_export",
       { bypassOpenAiQuota: true },
     );
     const { POST } = await import("./route");
@@ -796,7 +796,7 @@ describe("POST /api/tts", () => {
     try {
       const headers = await getTrustedTtsGenerationHeaders(
         "https://curiogarden.org",
-        "trending_podcast",
+        "article_audio_export",
         { bypassOpenAiQuota: true },
       );
       const { POST } = await import("./route");
@@ -844,7 +844,7 @@ describe("POST /api/tts", () => {
     try {
       const headers = await getTrustedTtsGenerationHeaders(
         "https://curiogarden.org",
-        "trending_podcast",
+        "article_audio_export",
         { bypassOpenAiQuota: true },
       );
       const { POST } = await import("./route");
@@ -906,7 +906,7 @@ describe("POST /api/tts", () => {
 
     const headers = await getTrustedTtsGenerationHeaders(
       "https://curiogarden.org",
-      "trending_podcast",
+      "article_audio_export",
       { bypassOpenAiQuota: true },
     );
     const { POST } = await import("./route");
@@ -932,61 +932,57 @@ describe("POST /api/tts", () => {
     expect(fetchMock).toHaveBeenCalledOnce();
   });
 
-  it("pins strict Trending speech even when general OpenAI overrides differ", async () => {
-    vi.stubEnv("OPENAI_API_KEY", "test-openai-key");
-    vi.stubEnv("TTS_QUOTA_BYPASS_SECRET", "internal-secret");
-    vi.stubEnv("OPENAI_TTS_MODEL", "general-override-model");
-    vi.stubEnv("OPENAI_TTS_VOICE", "coral");
-    vi.stubEnv("OPENAI_TTS_PROMPT_VERSION", "general-override-v9");
-    vi.stubEnv("OPENAI_TTS_INSTRUCTIONS", "General override instructions.");
-    const { getTrendingTtsProfile } =
-      await import("@/lib/trending-audio-profile");
-    const trendingProfile = getTrendingTtsProfile();
-    const fetchMock = vi.fn<typeof fetch>(
-      async (input: RequestInfo | URL, init?: RequestInit) => {
-        expect(String(input)).toBe("https://api.openai.com/v1/audio/speech");
-        expect(JSON.parse(String(init?.body))).toEqual({
-          input: "This strict Trending narration uses its pinned profile.",
-          instructions: trendingProfile.instructions,
-          model: "gpt-4o-mini-tts",
-          response_format: "mp3",
-          voice: "marin",
-        });
-        return new Response(new Uint8Array([0xff, 0xfb, 0x90]), {
-          status: 200,
-          headers: { "Content-Type": "audio/mpeg" },
-        });
-      },
-    );
+  it("requires signed Trending synthesis to use the bare Aria profile", async () => {
+    vi.stubEnv("EDGE_TTS_VOICE_ID", "en-US-GuyNeural");
+    const fetchMock = vi.fn<typeof fetch>(async () => edgeSpeechResponse());
     vi.stubGlobal("fetch", fetchMock);
-
     const headers = await getTrustedTtsGenerationHeaders(
       "https://curiogarden.org",
       "trending_podcast",
-      { bypassOpenAiQuota: true },
     );
     const { POST } = await import("./route");
-    const response = await POST(
-      await signedTtsRequest("https://curiogarden.org/api/tts", {
-        method: "POST",
-        headers,
-        body: JSON.stringify({
-          text: "This strict Trending narration uses its pinned profile.",
-          provider: "openai",
-          voiceId: "marin",
-          fallbackPolicy: "forbid",
-          expectedTtsCacheKey: trendingProfile.ttsCacheKey,
+    const aria = {
+      text: "This Trending narration uses its pinned profile.",
+      provider: "edge",
+      voiceId: "en-US-AriaNeural",
+      expectedTtsCacheKey:
+        "tts:edge:edge-tts:en-US-AriaNeural:edge-default:ttsNorm:3",
+    };
+    const synthesize = async (body: unknown) =>
+      POST(
+        await signedTtsRequest("https://curiogarden.org/api/tts", {
+          method: "POST",
+          headers,
+          body: JSON.stringify(body),
         }),
-      }),
-    );
+      );
 
+    for (const stale of [
+      { provider: "openai", voiceId: "marin" },
+      { voiceId: "en-US-GuyNeural" },
+      { voiceId: undefined },
+      { expectedTtsCacheKey: undefined },
+      {
+        expectedTtsCacheKey: `${aria.expectedTtsCacheKey}:trending-script:ai-disclosure-v2`,
+      },
+    ]) {
+      expect((await synthesize({ ...aria, ...stale })).status).toBe(409);
+    }
+    expect(fetchMock).not.toHaveBeenCalled();
+
+    const response = await synthesize(aria);
     expect(response.status).toBe(200);
-    expect(response.headers.get("X-Curio-TTS-Model")).toBe("gpt-4o-mini-tts");
-    expect(response.headers.get("X-Curio-TTS-Voice")).toBe("marin");
-    expect(response.headers.get("X-Curio-TTS-Prompt-Version")).toBe(
-      trendingProfile.promptVersion,
+    expect(response.headers.get("X-Curio-TTS-Cache-Key")).toBe(
+      aria.expectedTtsCacheKey,
     );
     expect(fetchMock).toHaveBeenCalledOnce();
+    expect(String(fetchMock.mock.calls[0][0])).toBe(
+      "https://curiogarden.org/api/tts/edge",
+    );
+    expect(JSON.parse(String(fetchMock.mock.calls[0][1]?.body))).toEqual({
+      text: aria.text,
+      voiceId: aria.voiceId,
+    });
   });
 
   it("does not synthesize Edge when a trusted strict OpenAI request times out", async () => {
@@ -1020,7 +1016,7 @@ describe("POST /api/tts", () => {
 
     const headers = await getTrustedTtsGenerationHeaders(
       "https://curiogarden.org",
-      "trending_podcast",
+      "article_audio_export",
       { bypassOpenAiQuota: true },
     );
     const { POST } = await import("./route");
@@ -1109,7 +1105,7 @@ describe("POST /api/tts", () => {
 
     const headers = await getTrustedTtsGenerationHeaders(
       "https://curiogarden.org",
-      "trending_podcast",
+      "article_audio_export",
       { bypassOpenAiQuota: true },
     );
     const { POST } = await import("./route");

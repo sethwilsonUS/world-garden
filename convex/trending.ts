@@ -5,10 +5,7 @@ import { upsertTtsAudioVariant } from "./lib/ttsAudioVariants";
 import { assertPodcastAssets } from "./lib/podcastPublication";
 import { assertPublicAudioWriteAttestation } from "../lib/public-audio-write-attestation";
 import { hasPublicAudioMetadata } from "../lib/public-edge-audio-metadata";
-import {
-  assertExactCurrentTrendingAudioMetadata,
-  getTrendingAudioCacheKey,
-} from "../lib/trending-audio-profile";
+import { assertExactCurrentTrendingAudioMetadata } from "../lib/trending-audio-profile";
 import { scheduleGenerationAssetBestEffort } from "./lib/aiCostPipelineInstrumentation";
 import {
   trendingBriefDraftValidator,
@@ -373,10 +370,7 @@ export const saveTrendingBrief = mutation({
         ? args.provider
         : null;
     if (args.status === "ready" || hasPublicAudioMetadata(audioMetadata)) {
-      assertExactCurrentTrendingAudioMetadata(
-        audioMetadata,
-        getTrendingAudioCacheKey(),
-      );
+      assertExactCurrentTrendingAudioMetadata(audioMetadata, "episode");
     }
     if (args.status === "ready" && !args.storageId) {
       throw new Error("Ready Trending audio requires a stored audio asset.");
