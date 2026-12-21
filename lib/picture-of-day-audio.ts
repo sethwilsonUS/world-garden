@@ -1,3 +1,5 @@
+import { isPublishedAudioIntact } from "@/lib/published-audio";
+import { DEFAULT_EDGE_TTS_VOICE } from "@/lib/tts-profile";
 import { signTtsRequest } from "@/lib/tts-request-attestation";
 import { randomUUID } from "node:crypto";
 import { anyApi } from "convex/server";
@@ -165,15 +167,6 @@ export const buildPictureOfDaySpeechScript = ({
   return lines.join("\n\n");
 };
 
-const shouldReuseExistingPictureAudio = (
-  record: PictureOfDayAudioRecord | null,
-): record is PictureOfDayAudioRecord =>
-  Boolean(
-    record?.status === "ready" &&
-    record.audioUrl &&
-    isExactCurrentEdgeAudioMetadata(record),
-  );
-
 const getPictureOfDayAudio = async ({
   feedDate,
   pictureKey,
@@ -199,80 +192,94 @@ const generatePictureOfDayAudioRecord = async ({
   const owner = randomUUID();
   const runId = owner.slice(0, 8);
   let stage = "initializing";
-  let spokenText: string | undefined;
+  let saveFailedAudio = false;
   let committedReady = false;
   let ledgerAssetKey: string | undefined;
   let ledgerGeneratedAt: number | undefined;
   let generatedAudioReady = false;
   const title = buildPictureOfDayAudioTitle(feedDateIso);
 
-  const existing = await getPictureOfDayAudio({
-    feedDate: feedDateIso,
-    pictureKey: picture.pictureKey,
-  });
-  const previousReadyAudio = shouldReuseExistingPictureAudio(existing)
-    ? existing
-    : null;
-
-  if (shouldReuseExistingPictureAudio(existing)) {
+  const spokenText = buildPictureOfDaySpeechScript({ feedDateIso, picture });
+  const key = { feedDate: feedDateIso, pictureKey: picture.pictureKey };
+  const job = {
+    ...key,
+    scriptVersion: PICTURE_OF_DAY_AUDIO_SCRIPT_VERSION,
+    owner,
+  };
+  const reuse = async (
+    record: PictureOfDayAudioRecord | null,
+  ): Promise<PictureOfDayAudioSyncResult | null> => {
+    if (
+      record?.status !== "ready" ||
+      (record.spokenText != null && record.spokenText !== spokenText) ||
+      !(await isPublishedAudioIntact(record))
+    )
+      return null;
     return {
       status: "already_exists",
-      audio: existing,
+      audio: record,
       feedDate: feedDateIso,
-      title: existing.title || title,
+      title: record.title || title,
     };
-  }
+  };
+  const existing = await getPictureOfDayAudio(key);
+  const current = await reuse(existing);
+  if (current) return current;
 
   const claim = await fetchMutation(
     anyApi.pictureOfDay.claimPictureOfDayAudioJob,
     await withPictureOfDayWriteAttestation("claim-job", {
-      feedDate: feedDateIso,
-      pictureKey: picture.pictureKey,
-      scriptVersion: PICTURE_OF_DAY_AUDIO_SCRIPT_VERSION,
-      owner,
+      ...job,
       leaseMs: JOB_LEASE_MS,
     }),
   );
-
   if (!claim.claimed) {
-    const latest = await getPictureOfDayAudio({
-      feedDate: feedDateIso,
-      pictureKey: picture.pictureKey,
-    });
-
-    if (shouldReuseExistingPictureAudio(latest)) {
-      return {
-        status: "already_exists",
+    const latest = await getPictureOfDayAudio(key);
+    return (
+      (await reuse(latest)) ?? {
+        status: "pending",
         audio: latest,
         feedDate: feedDateIso,
-        title: latest.title || title,
-      };
-    }
-
-    return {
-      status: "pending",
-      audio: latest,
-      feedDate: feedDateIso,
-      title,
-    };
+        title,
+      }
+    );
   }
+  const finalizeReady = async () => {
+    stage = "finalizing_job";
+    const finalization = await fetchMutation(
+      anyApi.pictureOfDay.finalizePictureOfDayAudioJob,
+      await withPictureOfDayWriteAttestation("finalize-job", {
+        ...job,
+        status: "ready",
+      }),
+    );
+    if (!finalization.updated) {
+      throw new Error("Picture of the Day audio publication lease was lost.");
+    }
+  };
 
   try {
-    stage = "building_script";
-    spokenText = buildPictureOfDaySpeechScript({
-      feedDateIso,
-      picture,
-    });
+    stage = "checking_publication";
+    // A second worker may have finished between the read and our claim.
+    const latest = await getPictureOfDayAudio(key);
+    if (
+      latest?.storageId !== existing?.storageId ||
+      latest?.audioUrl !== existing?.audioUrl
+    ) {
+      const published = await reuse(latest);
+      if (published) {
+        await finalizeReady();
+        return published;
+      }
+    }
 
-    if (!previousReadyAudio) {
+    saveFailedAudio = latest?.status !== "ready";
+    if (saveFailedAudio) {
       stage = "saving_pending";
       await fetchMutation(
         anyApi.pictureOfDay.savePictureOfDayAudio,
         await withPictureOfDayWriteAttestation("save-record", {
-          feedDate: feedDateIso,
-          pictureKey: picture.pictureKey,
-          scriptVersion: PICTURE_OF_DAY_AUDIO_SCRIPT_VERSION,
-          owner,
+          ...job,
           status: "pending",
           title,
           spokenText,
@@ -287,7 +294,7 @@ const generatePictureOfDayAudioRecord = async ({
     stage = "generating_tts_audio";
     ledgerAssetKey = createAudioCacheLedgerAssetKey();
     const generatedAudio = await generateTtsAudioWithMetadata(
-      { text: spokenText, provider: "edge" },
+      { text: spokenText, provider: "edge", voiceId: DEFAULT_EDGE_TTS_VOICE },
       {
         apiBaseUrl: baseUrl,
         signRequest: signTtsRequest,
@@ -308,11 +315,11 @@ const generatePictureOfDayAudioRecord = async ({
     generatedAudioReady = true;
 
     stage = "tagging_audio";
-    const taggedAudioBlob = await addMp3MetadataToBlob(sourceAudioBlob, {
-      title,
-      artist: "Curio Garden",
-      album: PICTURE_OF_DAY_ALBUM,
-    });
+    const taggedAudioBlob = await addMp3MetadataToBlob(
+      sourceAudioBlob,
+      { title, artist: "Curio Garden", album: PICTURE_OF_DAY_ALBUM },
+      { stripExistingId3Tags: false },
+    );
 
     stage = "requesting_upload_url";
     const uploadUrl = await fetchMutation(
@@ -330,10 +337,7 @@ const generatePictureOfDayAudioRecord = async ({
     await fetchMutation(
       anyApi.pictureOfDay.savePictureOfDayAudio,
       await withPictureOfDayWriteAttestation("save-record", {
-        feedDate: feedDateIso,
-        pictureKey: picture.pictureKey,
-        scriptVersion: PICTURE_OF_DAY_AUDIO_SCRIPT_VERSION,
-        owner,
+        ...job,
         status: "ready",
         title,
         spokenText,
@@ -354,10 +358,7 @@ const generatePictureOfDayAudioRecord = async ({
     committedReady = true;
 
     stage = "reloading_saved_audio";
-    const saved = await getPictureOfDayAudio({
-      feedDate: feedDateIso,
-      pictureKey: picture.pictureKey,
-    });
+    const saved = await getPictureOfDayAudio(key);
 
     if (!saved || saved.status !== "ready" || !saved.audioUrl) {
       throw new Error(
@@ -365,20 +366,7 @@ const generatePictureOfDayAudioRecord = async ({
       );
     }
 
-    stage = "finalizing_job";
-    const finalization = await fetchMutation(
-      anyApi.pictureOfDay.finalizePictureOfDayAudioJob,
-      await withPictureOfDayWriteAttestation("finalize-job", {
-        feedDate: feedDateIso,
-        pictureKey: picture.pictureKey,
-        scriptVersion: PICTURE_OF_DAY_AUDIO_SCRIPT_VERSION,
-        owner,
-        status: "ready",
-      }),
-    );
-    if (!finalization.updated) {
-      throw new Error("Picture of the Day audio publication lease was lost.");
-    }
+    await finalizeReady();
 
     console.info(
       `[picture-of-day ${feedDateIso} run=${runId}] success bytes=${taggedAudioBlob.size}`,
@@ -407,15 +395,12 @@ const generatePictureOfDayAudioRecord = async ({
       });
     }
 
-    if (!previousReadyAudio && !committedReady) {
+    if (saveFailedAudio && !committedReady) {
       try {
         await fetchMutation(
           anyApi.pictureOfDay.savePictureOfDayAudio,
           await withPictureOfDayWriteAttestation("save-record", {
-            feedDate: feedDateIso,
-            pictureKey: picture.pictureKey,
-            scriptVersion: PICTURE_OF_DAY_AUDIO_SCRIPT_VERSION,
-            owner,
+            ...job,
             status: "failed",
             title,
             spokenText,
@@ -434,10 +419,7 @@ const generatePictureOfDayAudioRecord = async ({
       const finalization = await fetchMutation(
         anyApi.pictureOfDay.finalizePictureOfDayAudioJob,
         await withPictureOfDayWriteAttestation("finalize-job", {
-          feedDate: feedDateIso,
-          pictureKey: picture.pictureKey,
-          scriptVersion: PICTURE_OF_DAY_AUDIO_SCRIPT_VERSION,
-          owner,
+          ...job,
           status: "failed",
           lastError: detailedMessage,
         }),
@@ -468,20 +450,6 @@ export const syncPictureOfDayAudio = async ({
   picture: WikipediaPictureOfDay;
 }): Promise<PictureOfDayAudioSyncResult> => {
   const resolvedFeedDate = resolvePictureOfDayFeedDateIso(feedDateIso);
-  const existing = await getPictureOfDayAudio({
-    feedDate: resolvedFeedDate,
-    pictureKey: picture.pictureKey,
-  });
-
-  if (shouldReuseExistingPictureAudio(existing)) {
-    return {
-      status: "already_exists",
-      audio: existing,
-      feedDate: resolvedFeedDate,
-      title: existing.title || buildPictureOfDayAudioTitle(resolvedFeedDate),
-    };
-  }
-
   const storageKey = getStorageKey({
     feedDate: resolvedFeedDate,
     pictureKey: picture.pictureKey,
@@ -519,7 +487,8 @@ export const getPictureOfDayAudioState = async ({
     return { status: "missing", audioUrl: null };
   }
 
-  const hasCurrentReadyAudio = shouldReuseExistingPictureAudio(record);
+  const hasCurrentReadyAudio =
+    record.status === "ready" && Boolean(record.audioUrl?.trim());
 
   return {
     status:

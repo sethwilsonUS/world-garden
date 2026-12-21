@@ -139,6 +139,7 @@ describe("Picture of the Day audio publication writes", () => {
       owner: "worker-1",
       status: "ready" as const,
       title: "A patient bunny",
+      byteLength: 1024,
       storageId: "storage-1",
       ...edge,
     };
@@ -173,10 +174,125 @@ describe("Picture of the Day audio publication writes", () => {
     expect(insert).not.toHaveBeenCalled();
 
     await expect(
-      handler({ db: { query, insert } }, { ...writeArgs, attestation }),
+      handler(
+        {
+          db: {
+            query,
+            insert,
+            system: {
+              get: async () => ({ size: 1024, contentType: "audio/mpeg" }),
+            },
+          },
+          storage: { getUrl: async () => "https://cdn.test/picture" },
+        },
+        { ...writeArgs, attestation },
+      ),
     ).resolves.toBe("picture-audio-1");
     expect(insert).toHaveBeenCalledOnce();
   });
+
+  it.each(["pending", "failed"])(
+    "preserves a published picture recording during a %s retry",
+    async (status) => {
+      vi.stubEnv("TTS_QUOTA_BYPASS_SECRET", "publication-secret");
+      const args = {
+        feedDate: "2026-07-26",
+        pictureKey: "File:Bunny.jpg",
+        scriptVersion: 1,
+        owner: "worker-1",
+        status,
+      };
+      const attestation = await createPublicAudioWriteAttestation({
+        pipeline: "picture-of-day",
+        operation: "save-record",
+        args,
+      });
+      const first = vi
+        .fn()
+        .mockResolvedValueOnce({
+          status: "running",
+          leaseOwner: "worker-1",
+          leaseExpiresAt: Date.now() + 60_000,
+        })
+        .mockResolvedValueOnce({
+          _id: "picture-original",
+          status: "ready",
+          storageId: "original",
+        });
+      const patch = vi.fn();
+
+      await expect(
+        getHandler(savePictureOfDayAudio)(
+          { db: { query: () => ({ withIndex: () => ({ first }) }), patch } },
+          { ...args, attestation },
+        ),
+      ).resolves.toBe("picture-original");
+      expect(patch).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each([
+    ["missing", null, null],
+    [
+      "short",
+      { size: 512, contentType: "audio/mpeg" },
+      "https://cdn.test/file",
+    ],
+    [
+      "wrong media type",
+      { size: 1024, contentType: "text/html" },
+      "https://cdn.test/file",
+    ],
+    ["unavailable URL", { size: 1024, contentType: "audio/mpeg" }, null],
+  ] as const)(
+    "keeps a ready picture recording when the upload fails (%s)",
+    async (_, file, url) => {
+      vi.stubEnv("TTS_QUOTA_BYPASS_SECRET", "publication-secret");
+      const args = {
+        feedDate: "2026-07-26",
+        pictureKey: "File:Bunny.jpg",
+        scriptVersion: 1,
+        owner: "worker-1",
+        status: "ready",
+        storageId: "replacement",
+        byteLength: 1024,
+        ...getTtsMetadata(getTtsProfile("edge")),
+      };
+      const attestation = await createPublicAudioWriteAttestation({
+        pipeline: "picture-of-day",
+        operation: "save-record",
+        args,
+      });
+      const first = vi
+        .fn()
+        .mockResolvedValueOnce({
+          status: "running",
+          leaseOwner: "worker-1",
+          leaseExpiresAt: Date.now() + 60_000,
+        })
+        .mockResolvedValueOnce({
+          _id: "picture-original",
+          status: "ready",
+          storageId: "original",
+        });
+      const patch = vi.fn();
+
+      await expect(
+        getHandler(savePictureOfDayAudio)(
+          {
+            db: {
+              query: () => ({ withIndex: () => ({ first }) }),
+              system: { get: async () => file },
+              patch,
+            },
+            storage: { getUrl: async () => url },
+          },
+          { ...args, attestation },
+        ),
+      ).rejects.toThrow("complete");
+      expect(patch).not.toHaveBeenCalled();
+    },
+  );
 
   it("rejects a correctly signed ready save after its lease is reclaimed", async () => {
     vi.stubEnv("TTS_QUOTA_BYPASS_SECRET", "publication-secret");
@@ -260,7 +376,11 @@ describe("Picture of the Day audio publication writes", () => {
             query,
             insert: vi.fn(async () => "picture-audio-1"),
             patch: vi.fn(),
+            system: {
+              get: async () => ({ size: 1024, contentType: "audio/mpeg" }),
+            },
           },
+          storage: { getUrl: async () => "https://cdn.test/picture" },
           scheduler: { runAfter },
         },
         { ...writeArgs, attestation },
@@ -283,6 +403,36 @@ describe("Picture of the Day audio publication writes", () => {
     });
   });
 
+  it("does not report success after the Picture worker's lease expires", async () => {
+    vi.stubEnv("TTS_QUOTA_BYPASS_SECRET", "publication-secret");
+    const args = {
+      feedDate: "2026-07-26",
+      pictureKey: "File:Bunny.jpg",
+      scriptVersion: 1,
+      owner: "worker-1",
+      status: "ready",
+    };
+    const attestation = await createPublicAudioWriteAttestation({
+      pipeline: "picture-of-day",
+      operation: "finalize-job",
+      args,
+    });
+    const first = async () => ({
+      _id: "job-1",
+      status: "running",
+      leaseOwner: "worker-1",
+      leaseExpiresAt: Date.now() - 1,
+    });
+    const patch = vi.fn();
+    await expect(
+      getHandler(finalizePictureOfDayAudioJob)(
+        { db: { query: () => ({ withIndex: () => ({ first }) }), patch } },
+        { ...args, attestation },
+      ),
+    ).resolves.toEqual({ updated: false });
+    expect(patch).not.toHaveBeenCalled();
+  });
+
   it("rejects a finalize whose signed owner was changed, then accepts the exact payload", async () => {
     vi.stubEnv("TTS_QUOTA_BYPASS_SECRET", "publication-secret");
     const writeArgs = {
@@ -301,7 +451,9 @@ describe("Picture of the Day audio publication writes", () => {
       withIndex: vi.fn(() => ({
         first: vi.fn(async () => ({
           _id: "job-1",
+          status: "running",
           leaseOwner: "worker-1",
+          leaseExpiresAt: Date.now() + 60_000,
         })),
       })),
     }));

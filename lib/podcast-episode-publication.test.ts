@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { edgeMp3 } from "@/test-utils/edge-tts-audio";
 import type { FetchAndCacheResult } from "@/convex/articles";
 import {
   ARTICLE_SECTION_NARRATION_VERSION,
@@ -35,7 +36,8 @@ vi.mock("convex/nextjs", () => ({
   fetchQuery: mocks.fetchQuery,
 }));
 
-vi.mock("@/lib/audio-metadata", () => ({
+vi.mock("@/lib/audio-metadata", async (original) => ({
+  ...(await original<typeof import("@/lib/audio-metadata")>()),
   addMp3MetadataToBlob: mocks.addMp3MetadataToBlob,
   concatenateMp3Blobs: mocks.concatenateMp3Blobs,
 }));
@@ -116,10 +118,18 @@ const getAttestedWriteArgs = async (
 };
 
 const createAudioResponse = () =>
-  new Response(new Blob(["cached audio"], { type: "audio/mpeg" }), {
+  new Response(new Blob([edgeMp3()], { type: "audio/mpeg" }), {
     status: 200,
     headers: { "Content-Type": "audio/mpeg" },
   });
+
+const publishedEpisode = {
+  _id: "episode-1",
+  status: "ready",
+  audioUrl: "https://cache.example.test/episode.mp3",
+  artworkUrl: "https://cache.example.test/artwork.png",
+  ...edgeMetadata,
+};
 
 const createAssetUploadResponse = (
   init: RequestInit | undefined,
@@ -195,7 +205,10 @@ describe("syncFeaturedPodcastEpisode publication attestations", () => {
       const before = regenArt
         ? { ...published, artworkVersion: 1, storageId: "previous" }
         : null;
-      vi.stubGlobal("fetch", vi.fn());
+      vi.stubGlobal(
+        "fetch",
+        vi.fn(async () => createAudioResponse()),
+      );
       mocks.fetchQuery.mockResolvedValue(before);
       mocks.fetchMutation
         .mockImplementationOnce(async () => {
@@ -244,7 +257,7 @@ describe("syncFeaturedPodcastEpisode publication attestations", () => {
     });
   });
 
-  it("uses destination-scoped Edge headers for generated section audio", async () => {
+  it("signs a new Aria section without replacing an unrelated voice recording", async () => {
     const baseUrl = "https://curio.example.test";
     const generationHeaders = {
       "x-vercel-protection-bypass": "preview-secret",
@@ -252,11 +265,15 @@ describe("syncFeaturedPodcastEpisode publication attestations", () => {
     mocks.fetchQuery
       .mockResolvedValueOnce(null)
       .mockResolvedValueOnce(null)
-      .mockResolvedValueOnce({ _id: "episode-1", status: "ready" });
+      .mockResolvedValueOnce(publishedEpisode);
     mocks.fetchMutation
       .mockResolvedValueOnce({ claimed: true, attempts: 1 })
       .mockResolvedValueOnce("pending-episode")
-      .mockResolvedValueOnce({ urls: {}, metadata: {} })
+      .mockResolvedValueOnce({
+        urls: { summary: "https://cache.example.test/other.mp3" },
+        metadata: { summary: getTtsProfile("edge", "en-US-JennyNeural") },
+        storageIds: { summary: "unrelated" },
+      })
       .mockResolvedValueOnce("https://upload.example.test/section")
       .mockResolvedValueOnce("section-record")
       .mockResolvedValueOnce("https://upload.example.test/assets")
@@ -264,7 +281,7 @@ describe("syncFeaturedPodcastEpisode publication attestations", () => {
       .mockResolvedValueOnce("episode-1")
       .mockResolvedValueOnce({ updated: true });
     mocks.generateTtsAudioWithMetadata.mockResolvedValue({
-      blob: new Blob(["generated audio"], { type: "audio/mpeg" }),
+      blob: new Blob([edgeMp3()], { type: "audio/mpeg" }),
       metadata: edgeMetadata,
     });
     vi.stubGlobal(
@@ -290,7 +307,17 @@ describe("syncFeaturedPodcastEpisode publication attestations", () => {
     );
     expect(mocks.generateTtsAudioWithMetadata).toHaveBeenCalledWith(
       expect.objectContaining({ provider: "edge" }),
-      { apiBaseUrl: baseUrl, headers: generationHeaders, signRequest: expect.any(Function) },
+      {
+        apiBaseUrl: baseUrl,
+        headers: generationHeaders,
+        signRequest: expect.any(Function),
+      },
+    );
+    expect(mocks.createAudioCacheSaveAttestation).toHaveBeenCalledWith(
+      expect.objectContaining({
+        voiceId: "en-US-AriaNeural",
+        expectedExistingStorageId: undefined,
+      }),
     );
     expect(mocks.recordAudioCacheReadResultBestEffort).toHaveBeenCalledWith({
       source: "featured_podcast",
@@ -305,7 +332,7 @@ describe("syncFeaturedPodcastEpisode publication attestations", () => {
     mocks.fetchQuery
       .mockResolvedValueOnce(null)
       .mockResolvedValueOnce(null)
-      .mockResolvedValueOnce({ _id: "episode-1", status: "ready" });
+      .mockResolvedValueOnce(publishedEpisode);
     mocks.fetchMutation
       .mockResolvedValueOnce({ claimed: true, attempts: 1 })
       .mockResolvedValueOnce("pending-episode")
@@ -343,7 +370,7 @@ describe("syncFeaturedPodcastEpisode publication attestations", () => {
       source: "featured_podcast",
       provider: "edge",
       hit: true,
-      byteLength: 12,
+      byteLength: 288,
       durationSeconds: 11,
     });
     expect(mocks.fetchMutation).toHaveBeenCalledTimes(7);
@@ -387,6 +414,41 @@ describe("syncFeaturedPodcastEpisode publication attestations", () => {
     });
     expect(mocks.generateTtsAudioWithMetadata).not.toHaveBeenCalled();
   });
+
+  it.each(["audioUrl", "artworkUrl"])(
+    "does not mark the job successful if the saved %s is missing",
+    async (missing) => {
+      mocks.fetchQuery
+        .mockResolvedValueOnce(null)
+        .mockResolvedValueOnce(null)
+        .mockResolvedValueOnce({ ...publishedEpisode, [missing]: null });
+      mocks.fetchMutation
+        .mockResolvedValueOnce({ claimed: true })
+        .mockResolvedValueOnce("episode-1")
+        .mockResolvedValueOnce({
+          urls: { summary: "https://cache.example.test/summary.mp3" },
+          metadata: { summary: edgeMetadata },
+        })
+        .mockResolvedValueOnce("https://upload.example.test/assets")
+        .mockResolvedValueOnce("https://upload.example.test/assets")
+        .mockResolvedValueOnce("episode-1")
+        .mockResolvedValueOnce({ updated: true });
+      vi.stubGlobal("fetch", async (_url: string, init?: RequestInit) =>
+        init?.method === "POST"
+          ? createAssetUploadResponse(init, "1")
+          : createAudioResponse(),
+      );
+      await expect(
+        syncFeaturedPodcastEpisode({ baseUrl: "https://curio.example.test" }),
+      ).rejects.toThrow("could not be reloaded");
+      await expect(
+        getAttestedWriteArgs(6, "finalize-job"),
+      ).resolves.toMatchObject({
+        owner,
+        status: "failed",
+      });
+    },
+  );
 
   it("attests failed finalization and the failed episode record", async () => {
     mocks.fetchQuery.mockResolvedValue(null);
@@ -441,6 +503,10 @@ describe("syncFeaturedPodcastEpisode publication attestations", () => {
       artworkVersion: 2,
     };
     mocks.fetchQuery.mockResolvedValue(published);
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => createAudioResponse()),
+    );
     await expect(
       syncFeaturedPodcastEpisode({
         baseUrl: "https://curio.example.test",
@@ -522,11 +588,11 @@ describe("syncFeaturedPodcastEpisode publication attestations", () => {
       pipeline: "featured",
       date: "2026-07-26",
       sourceStorageId: "original-storage",
-      sourceByteLength: 12,
+      sourceByteLength: 288,
       storageId: "audio-storage-2",
       artworkStorageId: "artwork-storage-2",
       artworkVersion: 2,
-      byteLength: 12,
+      byteLength: 288,
       owner,
     });
     await expect(
@@ -639,7 +705,7 @@ describe("syncFeaturedPodcastEpisode publication attestations", () => {
       .mockResolvedValueOnce(existingEpisode)
       .mockResolvedValueOnce({
         ...existingEpisode,
-        ...edgeMetadata,
+        ...publishedEpisode,
         artworkVersion: 2,
       });
     mocks.fetchMutation

@@ -1,3 +1,8 @@
+import {
+  InvalidEdgeAudioError,
+  isEdgeMp3,
+  readStoredEdgeSectionAudio,
+} from "@/lib/edge-tts-audio";
 import { signTtsRequest } from "@/lib/tts-request-attestation";
 import { anyApi } from "convex/server";
 import {
@@ -38,8 +43,9 @@ import {
 } from "@/lib/audio-cache-ledger";
 import { createAudioCacheLedgerAssetKey } from "@/lib/audio-cache-ledger-key";
 import {
-  getTtsMetadata,
-  getTtsProfile,
+  doesTtsMetadataMatch,
+  DEFAULT_EDGE_TTS_VOICE,
+  getEdgeTtsProfile,
   type TtsMetadata,
 } from "@/lib/tts-profile";
 
@@ -50,6 +56,7 @@ export const HOMEPAGE_AUDIO_WARM_DEADLINE_MESSAGE =
 const MIN_SUMMARY_LENGTH = 1;
 
 type CachedSummaryAudio = {
+  storageId?: string;
   url?: string;
   metadata?: Partial<TtsMetadata>;
   durationSeconds?: number;
@@ -65,6 +72,7 @@ type WarmArticle = {
 };
 
 type SaveSummaryAudioArgs = {
+  expectedExistingStorageId?: string;
   articleId: string;
   sourceHash: string;
   blob: Blob;
@@ -99,7 +107,7 @@ export type HomepageAudioWarmDependencies = {
     sourceHash: string,
     expected: TtsMetadata,
   ) => Promise<CachedSummaryAudio>;
-  verifyAudioUrl: (url: string) => Promise<void>;
+  fetchAudio: (url: string) => Promise<Response>;
   recordCacheReadResult: (input: AudioCacheReadResultInput) => Promise<void>;
   generateAudio: (
     text: string,
@@ -153,17 +161,6 @@ export const getHomepageAudioWarmSettings = () => ({
     ),
   ),
 });
-
-const metadataMatches = (
-  actual: Partial<TtsMetadata> | undefined,
-  expected: TtsMetadata,
-): boolean =>
-  actual?.provider === expected.provider &&
-  actual.model === expected.model &&
-  actual.voiceId === expected.voiceId &&
-  actual.promptVersion === expected.promptVersion &&
-  actual.ttsNormVersion === expected.ttsNormVersion &&
-  actual.ttsCacheKey === expected.ttsCacheKey;
 
 const sanitizeError = (error: unknown): string => {
   const message = error instanceof Error ? error.message : "Unknown error";
@@ -227,25 +224,20 @@ const createProductionDependencies = (
             )
       ) as {
         urls?: Record<string, string>;
+        storageIds?: Record<string, string>;
         metadata?: Record<string, Partial<TtsMetadata>>;
         durations?: Record<string, number>;
         byteLengths?: Record<string, number>;
       };
       return {
         url: cached.urls?.summary,
+        storageId: cached.storageIds?.summary,
         metadata: cached.metadata?.summary,
         durationSeconds: cached.durations?.summary,
         byteLength: cached.byteLengths?.summary,
       };
     },
-    async verifyAudioUrl(url) {
-      signal.throwIfAborted();
-      const response = await fetch(url, { cache: "no-store", signal });
-      if (!response.ok) {
-        throw new Error(`Cached summary audio returned ${response.status}`);
-      }
-      await response.body?.cancel();
-    },
+    fetchAudio: (url) => fetch(url, { cache: "no-store", signal }),
     recordCacheReadResult: (input) =>
       recordAudioCacheReadResultBestEffort(input, signal),
     async generateAudio(text, expected) {
@@ -255,7 +247,7 @@ const createProductionDependencies = (
       );
       signal.throwIfAborted();
       return generateTtsAudioWithMetadata(
-        { text, provider: expected.provider },
+        { text, provider: expected.provider, voiceId: expected.voiceId },
         {
           apiBaseUrl: baseUrl,
           signRequest: signTtsRequest,
@@ -265,6 +257,7 @@ const createProductionDependencies = (
       );
     },
     async saveSummary({
+      expectedExistingStorageId,
       articleId,
       sourceHash,
       blob,
@@ -293,6 +286,8 @@ const createProductionDependencies = (
         sectionKey: "summary",
         sourceHash,
         storageId,
+        expectedExistingStorageId,
+        byteLength: blob.size,
         ttsNormVersion: metadata.ttsNormVersion,
         ttsCacheKey: metadata.ttsCacheKey,
         provider: metadata.provider,
@@ -302,7 +297,6 @@ const createProductionDependencies = (
         durationSeconds,
         ...(ledgerAssetKey
           ? {
-              byteLength: blob.size,
               ledgerAssetKey,
               ledgerSource: "featured_audio_warm" as const,
             }
@@ -357,7 +351,7 @@ export const warmHomepageArticleSummaries = async ({
   const run = <T>(operation: () => Promise<T>) =>
     runWithAbortSignal(signal, operation);
   const collection = collectHomepageArticleRefs(snapshot, maxArticles);
-  const expected = getTtsMetadata(getTtsProfile("edge"));
+  const expected = getEdgeTtsProfile(DEFAULT_EDGE_TTS_VOICE);
   const result: HomepageAudioWarmResult = {
     status: "completed",
     targets: collection.articles.length,
@@ -403,37 +397,31 @@ export const warmHomepageArticleSummaries = async ({
       const cached = await run(() =>
         dependencies.getCachedSummary(article._id, sourceHash, expected),
       );
-      if (cached.url && metadataMatches(cached.metadata, expected)) {
-        try {
-          await run(() => dependencies.verifyAudioUrl(cached.url!));
+      const { url } = cached;
+      const matches = doesTtsMetadataMatch(cached.metadata, expected);
+      if (url && matches) {
+        const audio = await run(async () =>
+          readStoredEdgeSectionAudio(
+            await dependencies.fetchAudio(url),
+            cached.byteLength,
+          ),
+        );
+        if (audio) {
           await recordCacheReadResult({
             source: "featured_audio_warm",
             provider: expected.provider,
             hit: true,
-            byteLength:
-              Number.isFinite(cached.byteLength) && (cached.byteLength ?? 0) > 0
-                ? cached.byteLength!
-                : 0,
+            byteLength: audio.size,
             durationSeconds:
+              cached.durationSeconds != null &&
               Number.isFinite(cached.durationSeconds) &&
-              (cached.durationSeconds ?? 0) >= 0
-                ? cached.durationSeconds!
+              cached.durationSeconds >= 0
+                ? cached.durationSeconds
                 : estimateDurationSeconds(summary),
           });
           signal.throwIfAborted();
           result.reused += 1;
           return;
-        } catch (error) {
-          signal.throwIfAborted();
-          console.warn(
-            "[homepage-audio-warm] cached summary unavailable; regenerating",
-            {
-              title: ref.title,
-              source: ref.source,
-              ttsCacheKey: expected.ttsCacheKey,
-              error: sanitizeError(error),
-            },
-          );
         }
       }
 
@@ -448,8 +436,18 @@ export const warmHomepageArticleSummaries = async ({
       const generated = await run(() =>
         dependencies.generateAudio(summary, expected),
       );
+      if (
+        !doesTtsMetadataMatch(generated.metadata, expected) ||
+        !isEdgeMp3(
+          new Uint8Array(await run(() => generated.blob.arrayBuffer())),
+        )
+      ) {
+        throw new InvalidEdgeAudioError();
+      }
       await run(() =>
         dependencies.saveSummary({
+          expectedExistingStorageId:
+            !url || matches ? cached.storageId : undefined,
           articleId: article._id,
           sourceHash,
           blob: generated.blob,
@@ -459,9 +457,6 @@ export const warmHomepageArticleSummaries = async ({
       );
       signal.throwIfAborted();
       result.generated += 1;
-      if (!metadataMatches(generated.metadata, expected)) {
-        result.degraded += 1;
-      }
     } catch (error) {
       if (signal.aborted) return;
       result.failed += 1;

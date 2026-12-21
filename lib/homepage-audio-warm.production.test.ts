@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { edgeMp3 } from "@/test-utils/edge-tts-audio";
 import type { TodayWikipediaData } from "./today-snapshot";
 import { getTtsMetadata, getTtsProfile } from "./tts-profile";
 
@@ -115,7 +116,7 @@ describe("homepage summary audio production adapter", () => {
     });
     mocks.getTrustedTtsGenerationHeaders.mockResolvedValue({});
     mocks.generateTtsAudioWithMetadata.mockResolvedValue({
-      blob: new Blob(["audio"], { type: "audio/mpeg" }),
+      blob: new Blob([edgeMp3()], { type: "audio/mpeg" }),
       metadata: edgeMetadata,
     });
     mocks.uploadBlobToConvexStorage.mockResolvedValue("storage-1");
@@ -145,7 +146,7 @@ describe("homepage summary audio production adapter", () => {
     });
     vi.stubGlobal(
       "fetch",
-      vi.fn(async () => new Response("audio", { status: 200 })),
+      vi.fn(async () => new Response(edgeMp3(), { status: 200 })),
     );
 
     const result = await warmHomepageArticleSummaries({
@@ -162,6 +163,93 @@ describe("homepage summary audio production adapter", () => {
     expect(mocks.fetchQuery).toHaveBeenCalledOnce();
     expect(mocks.fetchMutation).not.toHaveBeenCalled();
   });
+
+  it("repairs only the matching short recording and stores the actual length with the ledger off", async () => {
+    mocks.createAudioCacheLedgerAssetKey.mockReturnValue(undefined);
+    mocks.fetchMutation
+      .mockResolvedValueOnce({
+        urls: { summary: "https://audio.test/old.mp3" },
+        metadata: { summary: edgeMetadata },
+        storageIds: { summary: "storage-old" },
+        byteLengths: { summary: 576 },
+      })
+      .mockResolvedValueOnce("https://upload.test/audio")
+      .mockResolvedValueOnce("summary-record");
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => new Response(edgeMp3())),
+    );
+
+    const result = await warmHomepageArticleSummaries({
+      baseUrl: "https://curiogarden.org",
+      snapshot,
+    });
+
+    expect(result).toMatchObject({ generated: 1, reused: 0, failed: 0 });
+    expect(mocks.fetchMutation.mock.calls.at(-1)?.[1]).toMatchObject({
+      expectedExistingStorageId: "storage-old",
+      byteLength: 288,
+      storageId: "storage-1",
+      ...edgeMetadata,
+    });
+    expect(mocks.recordAudioCacheReadResultBestEffort).toHaveBeenCalledWith(
+      expect.objectContaining({ hit: false }),
+      expect.any(AbortSignal),
+    );
+  });
+
+  it.each([
+    ["storage unavailable", () => new Response(null, { status: 503 })],
+    [
+      "a short transfer",
+      () =>
+        new Response(edgeMp3(), {
+          headers: { "Content-Length": "576" },
+        }),
+    ],
+    [
+      "a late stream error",
+      () =>
+        new Response(
+          new ReadableStream({
+            start(controller) {
+              controller.enqueue(edgeMp3());
+            },
+            pull(controller) {
+              controller.error(new Error("connection lost"));
+            },
+          }),
+        ),
+    ],
+  ] as const)(
+    "does not count a hit or replace a summary after %s",
+    async (_, response) => {
+      mocks.fetchMutation.mockResolvedValue({
+        urls: { summary: "https://audio.test/old.mp3" },
+        metadata: { summary: edgeMetadata },
+        storageIds: { summary: "storage-old" },
+      });
+      vi.stubGlobal(
+        "fetch",
+        vi.fn(async () => response()),
+      );
+
+      const result = await warmHomepageArticleSummaries({
+        baseUrl: "https://curiogarden.org",
+        snapshot,
+      });
+
+      expect(result).toMatchObject({
+        status: "partial",
+        generated: 0,
+        reused: 0,
+        failed: 1,
+      });
+      expect(mocks.recordAudioCacheReadResultBestEffort).not.toHaveBeenCalled();
+      expect(mocks.generateTtsAudioWithMetadata).not.toHaveBeenCalled();
+      expect(mocks.uploadBlobToConvexStorage).not.toHaveBeenCalled();
+    },
+  );
 
   it("does not attribute upload setup failures to the cache record write", async () => {
     mocks.createAudioCacheUploadAttestation.mockRejectedValue(

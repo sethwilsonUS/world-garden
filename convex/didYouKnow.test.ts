@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import type { Id } from "./_generated/dataModel";
 import {
   claimDidYouKnowAudioJob,
+  getDidYouKnowAudioByDate,
   MAX_DID_YOU_KNOW_AUDIO_JOB_LEASE_MS,
   saveDidYouKnowAudio,
 } from "./didYouKnow";
@@ -13,6 +14,26 @@ afterEach(() => {
   vi.restoreAllMocks();
   vi.useRealTimers();
   delete process.env.TTS_QUOTA_BYPASS_SECRET;
+});
+
+it("keeps the original Did You Know recording available by date", async () => {
+  const record = {
+    feedDate: "2026-07-26",
+    status: "ready",
+    voiceId: "marin",
+    provider: "openai",
+    storageId: "historical",
+  };
+  const result = await registeredInvoker(getDidYouKnowAudioByDate)(
+    {
+      db: {
+        query: () => ({ withIndex: () => ({ first: async () => record }) }),
+      },
+      storage: { getUrl: async (id: string) => `https://cdn.test/${id}` },
+    },
+    { feedDate: record.feedDate },
+  );
+  expect(result).toEqual({ ...record, audioUrl: "https://cdn.test/historical" });
 });
 
 describe("Did You Know audio publication writes", () => {

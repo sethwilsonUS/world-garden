@@ -241,7 +241,10 @@ it("keeps Featured from before voice metadata through both sync routes", async (
     expect(audio.headers.get("Location")).toBe(featured.audioUrl);
     expect((await download()).equals(recordedBytes)).toBe(true);
   }
-  expect(fetch).toHaveBeenCalledTimes(3);
+  // Three downloads and a full storage check on each sync. No speech calls.
+  expect(vi.mocked(fetch).mock.calls.map(([url]) => url)).toEqual(
+    Array(5).fill(featured.audioUrl),
+  );
   expect(fetchMutation.mock.calls.map(([ref]) => getFunctionName(ref))).toEqual(
     ["rateLimits:consumeRouteQuota", "rateLimits:consumeRouteQuota"],
   );

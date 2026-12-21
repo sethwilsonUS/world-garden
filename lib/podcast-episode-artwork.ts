@@ -2,6 +2,7 @@ import { fetchMutation } from "convex/nextjs";
 import { api } from "@/convex/_generated/api";
 import type { Id } from "@/convex/_generated/dataModel";
 import { uploadBlobToConvexStorage } from "@/convex/lib/storageUpload";
+import { readPublishedAudio } from "./published-audio";
 import { addMp3MetadataToBlob } from "./audio-metadata";
 import { FEATURED_PODCAST_TITLE, TRENDING_PODCAST_TITLE } from "./podcast-feed";
 import { createPublicAudioWriteAttestation } from "./public-audio-write-attestation";
@@ -29,24 +30,23 @@ export const refreshPublishedEpisodeArtwork = async ({
       "Artwork refresh requires a published recording and artwork.",
     );
   }
-  const response = await fetch(episode.audioUrl, { cache: "no-store" });
-  if (response.status !== 200) {
-    throw new Error(`Fetching published audio failed: ${response.status}`);
-  }
-  const audio = await response.blob();
-  if (
-    !audio.size ||
-    (episode.byteLength != null && audio.size !== episode.byteLength)
-  ) {
+  const audio = await readPublishedAudio(episode);
+  if (!audio) {
     throw new Error("Incomplete published recording during artwork refresh.");
   }
-  const tagged = await addMp3MetadataToBlob(audio, {
-    title,
-    artist: "Curio Garden",
-    album:
-      pipeline === "featured" ? FEATURED_PODCAST_TITLE : TRENDING_PODCAST_TITLE,
-    artwork,
-  });
+  const tagged = await addMp3MetadataToBlob(
+    new Blob([Buffer.from(audio.bytes)], { type: "audio/mpeg" }),
+    {
+      title,
+      artist: "Curio Garden",
+      album:
+        pipeline === "featured"
+          ? FEATURED_PODCAST_TITLE
+          : TRENDING_PODCAST_TITLE,
+      artwork,
+    },
+    { stripExistingId3Tags: !audio.rawEdge },
+  );
   const generateUploadUrl =
     pipeline === "featured"
       ? api.podcast.generateUploadUrl
@@ -69,7 +69,7 @@ export const refreshPublishedEpisodeArtwork = async ({
     date,
     owner,
     sourceStorageId: episode.storageId as Id<"_storage">,
-    sourceByteLength: audio.size,
+    sourceByteLength: audio.sourceByteLength,
     storageId,
     artworkStorageId,
     artworkVersion,
