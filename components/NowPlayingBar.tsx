@@ -265,11 +265,12 @@ export const NowPlayingBar = ({
         `${Math.ceil(height)}px`,
       );
 
-      // Wait for the new scroll padding to take effect. The reader can
-      // already be on Retry when the bar opens or grows around an error.
+      // Wait for the new scroll padding to take effect. Only reveal focus
+      // in the playing article, including Listen buttons in its section list.
       if (focusFrame) cancelAnimationFrame(focusFrame);
       const focused = document.activeElement;
-      if (!focused?.closest("[data-article-listening-controls]")) return;
+      const article = returnFocusRef?.current?.closest("article");
+      if (!focused || !article?.contains(focused)) return;
       focusFrame = requestAnimationFrame(() => {
         if (focused !== document.activeElement) return;
         const { top, bottom } = bar.getBoundingClientRect();
@@ -292,7 +293,7 @@ export const NowPlayingBar = ({
       root.style.removeProperty(NOW_PLAYING_HEIGHT_VARIABLE);
       body.style.paddingBottom = previousBodyPadding;
     };
-  }, [visible]);
+  }, [visible, returnFocusRef]);
 
   // Play all advances on its own, and Previous or Next section changes what
   // plays without moving focus, so announce each new section once. Sections

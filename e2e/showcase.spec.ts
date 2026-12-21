@@ -1824,6 +1824,69 @@ test("Play all advances away from the article and keeps reading shortcuts out of
 const nextControlKey = (browserName: string) =>
   browserName === "webkit" && process.platform === "darwin" ? "Alt+Tab" : "Tab";
 
+const expectFocusAbovePlayer = async (control: Locator) => {
+  await expect(control).toBeFocused();
+  await expect
+    .poll(() =>
+      control.evaluate((button) => {
+        const box = button.getBoundingClientRect();
+        const bar = document.querySelector("[data-now-playing-bar]")!;
+        const header = document.querySelector('[role="banner"]')!;
+        const middle = box.left + box.width / 2;
+        return {
+          abovePlayer: box.bottom <= bar.getBoundingClientRect().top,
+          belowHeader: box.top >= header.getBoundingClientRect().bottom,
+          uncovered: [box.top + 3, box.top + box.height / 2, box.bottom - 3]
+            .every((y) => button.contains(document.elementFromPoint(middle, y))),
+        };
+      }),
+    )
+    .toEqual({ abovePlayer: true, belowHeader: true, uncovered: true });
+};
+
+for (const { width, height, textSize } of [
+  { width: 320, height: 568, textSize: 150 },
+  { width: 568, height: 320, textSize: 100 },
+  { width: 1280, height: 720, textSize: 100 },
+]) {
+  test(`keeps a focused section Listen button above Now playing at ${width}×${height}`, async ({
+    page,
+  }) => {
+    await page.setViewportSize({ width, height });
+    await page.emulateMedia({ reducedMotion: "reduce" });
+    await mockArticleData(page);
+    await mockMediaPlayback(page);
+    const ready = Promise.withResolvers<void>();
+    await page.route("**/api/tts", async (route) => {
+      await ready.promise;
+      await route.fulfill(edgeSpeechSample);
+    });
+    await page.goto("/article/Ada_Lovelace");
+    await page.addStyleTag({
+      content: `html { font-size: ${textSize}% !important; }`,
+    });
+    const listen = page.getByRole("button", { name: "Listen to Early life" });
+    await expect(listen).toBeEnabled();
+    await listen.focus();
+    await listen.evaluate((button) => {
+      const bottom = button.getBoundingClientRect().bottom;
+      window.scrollBy(0, bottom - innerHeight + 26);
+    });
+    await expect(listen).toBeFocused();
+    await page.keyboard.press("Enter");
+    const player = page.getByRole("region", { name: "Now playing" });
+    await expect(player).toBeVisible();
+    await expectFocusAbovePlayer(
+      page.getByRole("button", { name: "Generating audio for Early life" }),
+    );
+    ready.resolve();
+    await expect(
+      player.getByRole("button", { name: "Pause Early life" }),
+    ).toBeVisible();
+    await expectFocusAbovePlayer(listen);
+  });
+}
+
 for (const { width, height, textSize } of [
   { width: 320, height: 568, textSize: 100 },
   { width: 568, height: 320, textSize: 100 },
@@ -1863,29 +1926,10 @@ for (const { width, height, textSize } of [
         content: `html { font-size: ${textSize}% !important; }`,
       });
     }
-    const expectClearFocus = async (name: string) => {
-      const control = controls.getByRole("button", { name, exact: true });
-      await expect(control).toBeFocused();
-      await expect
-        .poll(() =>
-          control.evaluate((button) => {
-            const box = button.getBoundingClientRect();
-            const bar = document.querySelector("[data-now-playing-bar]")!;
-            const header = document.querySelector('[role="banner"]')!;
-            const middle = box.left + box.width / 2;
-            return {
-              abovePlayer: box.bottom <= bar.getBoundingClientRect().top,
-              belowHeader: box.top >= header.getBoundingClientRect().bottom,
-              uncovered: [
-                box.top + 3,
-                box.top + box.height / 2,
-                box.bottom - 3,
-              ].every((y) => button.contains(document.elementFromPoint(middle, y))),
-            };
-          }),
-        )
-        .toEqual({ abovePlayer: true, belowHeader: true, uncovered: true });
-    };
+    const expectClearFocus = (name: string) =>
+      expectFocusAbovePlayer(
+        controls.getByRole("button", { name, exact: true }),
+      );
 
     await playAll.press("Enter");
     await expectClearFocus("Retry Summary");
