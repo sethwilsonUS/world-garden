@@ -243,6 +243,45 @@ describe("GET /api/podcast/media/personal/[episodeId]", () => {
     ]);
   });
 
+  it.each([
+    ["GET", "bytes=0-1,3-4"],
+    ["HEAD", "bytes=0-1, -1"],
+  ])("serves authorized %s as a full response for %s", async (method, Range) => {
+    fetchMutation.mockResolvedValue({
+      title: "Mars",
+      audioUrl: "https://storage.example/private.mp3",
+      byteLength: 5,
+    });
+    upstreamFetch.mockResolvedValue(
+      new Response(method === "HEAD" ? null : "audio", {
+        headers: { "Content-Length": "5", "Content-Type": "audio/mpeg" },
+      }),
+    );
+    const { GET, HEAD } = await import("./route");
+    const handler = method === "HEAD" ? HEAD : GET;
+    const read = () =>
+      handler(
+        new NextRequest(
+          `https://curiogarden.org/api/podcast/media/personal/episode-1?token=${VALID_FEED_TOKEN}`,
+          { method, headers: { Range, Cookie: "private" } },
+        ),
+        { params: Promise.resolve({ episodeId: "episode-1" }) },
+      );
+    const response = await read();
+    expect(response.status).toBe(200);
+    expectPrivateMediaHeaders(response);
+    expect(response.headers.get("Content-Length")).toBe("5");
+    expect(response.headers.get("Content-Range")).toBeNull();
+    expect(await response.text()).toBe(method === "HEAD" ? "" : "audio");
+    expect(upstreamFetch.mock.calls[0][1].method).toBe(method);
+    expect([...upstreamFetch.mock.calls[0][1].headers]).toEqual([]);
+    fetchMutation.mockResolvedValue(null);
+    const revoked = await read();
+    expect(revoked.status).toBe(404);
+    expectPrivateMediaHeaders(revoked);
+    expect(upstreamFetch).toHaveBeenCalledOnce();
+  });
+
   it.each([20, 18_000])(
     "streams the final %i bytes with one authorized storage request",
     async (suffix) => {
