@@ -1178,6 +1178,8 @@ export default defineSchema({
     // Optional only for legacy rows. Read authorization never treats a
     // missing or unknown value as public Edge audio.
     ttsProvider: v.optional(v.string()),
+    // Older exports predate explicit access. Resolve those conservatively on read.
+    access: v.optional(v.union(v.literal("guest"), v.literal("owner"))),
     ownerTokenIdentifier: v.optional(v.string()),
     queueKey: v.optional(v.string()),
     leaseOwner: v.optional(v.string()),
@@ -1192,6 +1194,14 @@ export default defineSchema({
     .index("by_articleId", ["articleId"])
     .index("by_clientId_articleId", ["clientId", "articleId"])
     .index("by_ownerTokenIdentifier", ["ownerTokenIdentifier"])
+    .index("by_ownerTokenIdentifier_articleId", [
+      "ownerTokenIdentifier",
+      "articleId",
+    ])
+    .index("by_ownerTokenIdentifier_updatedAt", [
+      "ownerTokenIdentifier",
+      "updatedAt",
+    ])
     .index("by_queueKey_status", ["queueKey", "status", "createdAt"]),
 
   viewerArticleListenProgress: defineTable({
