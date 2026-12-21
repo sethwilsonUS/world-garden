@@ -79,10 +79,16 @@ export type SectionAudioWriteDisposition =
 const getSectionAudioWriteDisposition = (
   existing: Doc<"sectionAudio"> | null,
   incoming: SaveSectionAudioRecordArgs,
+  missingFile: boolean,
 ): SectionAudioWriteDisposition => {
   if (!existing) return "inserted";
   if (existing.storageId === incoming.storageId) return "idempotent_retry";
-  if (existing.storageId === incoming.expectedExistingStorageId)
+  // Older callers saw a cache miss without a storage ID. A missing URL
+  // alone can't authorize replacing a file that still exists.
+  if (
+    existing.storageId === incoming.expectedExistingStorageId ||
+    (incoming.expectedExistingStorageId === undefined && missingFile)
+  )
     return "inserted";
   if (
     incoming.ledgerAssetKey &&
@@ -377,17 +383,21 @@ const resolveStoredSection = async (
   ctx: Pick<QueryCtx, "storage" | "db">,
   candidates: Doc<"sectionAudio">[],
 ) => {
-  let missing: Doc<"sectionAudio"> | null = null;
+  let unavailable: Doc<"sectionAudio"> | null = null;
+  let missingFile = false;
   for (const record of candidates) {
-    if (isAria(record)) {
-      const file = await ctx.db.system.get("_storage", record.storageId);
-      if (isAccountOwnedAudioStorageContentType(file?.contentType)) continue;
-    }
+    const file = isAria(record)
+      ? await ctx.db.system.get("_storage", record.storageId)
+      : undefined;
+    if (isAccountOwnedAudioStorageContentType(file?.contentType)) continue;
     const url = await ctx.storage.getUrl(record.storageId);
-    if (url) return { record, url };
-    missing ??= record;
+    if (url) return { record, url, missingFile: false };
+    if (!unavailable) {
+      unavailable = record;
+      missingFile = file === null;
+    }
   }
-  return { record: missing, url: null };
+  return { record: unavailable, url: null, missingFile };
 };
 
 const getAllSectionAudioHandler = async (
@@ -726,13 +736,14 @@ const saveSectionAudioRecordHandler = async (
     )
     .first();
   const rows = prior ? await articleSectionRows(ctx, args.articleId) : [];
-  const { record: existing } = await resolveStoredSection(
+  const { record: existing, missingFile } = await resolveStoredSection(
     ctx,
     matchingSectionAudioVariants(shareableAriaRows(rows), args),
   );
   const ledgerWriteDisposition = getSectionAudioWriteDisposition(
     existing,
     args,
+    missingFile,
   );
   const record = {
     articleId: args.articleId,

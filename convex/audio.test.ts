@@ -2,6 +2,9 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { ACCOUNT_OWNED_AUDIO_STORAGE_CONTENT_TYPE } from "../lib/account-owned-audio-storage";
 import { getFunctionName } from "convex/server";
 import type { Id } from "./_generated/dataModel";
+import { api, internal } from "./_generated/api";
+import { createTestConvex } from "../test-utils/convex";
+import { edgeMp3 } from "../test-utils/edge-tts-audio";
 import {
   assertCurrentSectionAudioCacheContract,
   assertSectionAudioCacheAccess,
@@ -620,10 +623,13 @@ const writeContext = (rows: unknown[] = [], size = 288) => {
         }),
       }),
       system: {
-        get: async (table: string, id: string) => ({
-          ...(await read.db.system.get(table, id)),
-          size,
-        }),
+        get: async (table: string, id: string) =>
+          id === "missing"
+            ? null
+            : {
+                ...(await read.db.system.get(table, id)),
+                size,
+              },
       },
       insert: vi.fn(async (_table: string, row: Record<string, unknown>) => {
         rows.push({ ...row, _id: "audio-new" });
@@ -643,6 +649,111 @@ const writeContext = (rows: unknown[] = [], size = 288) => {
 };
 
 describe("writing Section Audio", () => {
+  it.each(["attested", "internal"])(
+    "repairs a deleted object on an %s cache miss without an observed ID and preserves the racing winner",
+    async (caller) => {
+      vi.stubEnv("AI_COST_LEDGER_MODE", "off");
+      vi.stubEnv("TTS_QUOTA_BYPASS_SECRET", "server-secret");
+      const t = createTestConvex();
+      const clip = new Blob([edgeMp3()], { type: "audio/mpeg" });
+      const { articleId, rowId, privateId, replacementId, late } = await t.run(
+        async (ctx) => {
+          const articleId = await ctx.db.insert("articles", {
+            ...article,
+            language: "en",
+            wikiPageId: "123",
+            lastFetchedAt: Date.now(),
+          });
+          const privateId = await ctx.storage.store(
+            new Blob([edgeMp3()], {
+              type: ACCOUNT_OWNED_AUDIO_STORAGE_CONTENT_TYPE,
+            }),
+          );
+          const row = { ...sharedSummary, articleId, createdAt: Date.now() };
+          await ctx.db.insert("sectionAudio", { ...row, storageId: privateId });
+          const missing = await ctx.storage.store(clip);
+          const rowId = await ctx.db.insert("sectionAudio", {
+            ...row,
+            storageId: missing,
+          });
+          await ctx.storage.delete(missing);
+          // Both callers finish uploading before either saves a cache record.
+          const replacementId = await ctx.storage.store(clip);
+          const late = await ctx.storage.store(clip);
+          return { articleId, rowId, privateId, replacementId, late };
+        },
+      );
+      const read = { ...readArgs, articleId };
+      expect((await t.query(api.audio.getAllSectionAudio, read)).urls).toEqual(
+        {},
+      );
+      const args = { ...newSummary, articleId, storageId: replacementId };
+      const saved =
+        caller === "attested"
+          ? await t.mutation(api.audio.saveSectionAudioRecord, {
+              ...args,
+              attestation: await createServerAttestation({
+                scope: AUDIO_CACHE_SAVE_ATTESTATION_SCOPE,
+                payload: buildAudioCacheSaveAttestationPayload(args),
+                secret: "server-secret",
+              }),
+            })
+          : await t.mutation(
+              internal.audio.saveSectionAudioRecordInternal,
+              args,
+            );
+      expect(saved).toBe(rowId);
+      expect(
+        await t.run((ctx) => ctx.db.get("sectionAudio", rowId)),
+      ).toMatchObject({
+        storageId: replacementId,
+        byteLength: clip.size,
+      });
+
+      expect(
+        await t.mutation(internal.audio.saveSectionAudioRecordInternal, {
+          ...args,
+          storageId: late,
+        }),
+      ).toBe(rowId);
+      const winner = await t.run((ctx) => ctx.storage.getUrl(replacementId));
+      expect(winner).toBeTruthy();
+      expect((await t.query(api.audio.getAllSectionAudio, read)).urls).toEqual({
+        summary: winner,
+      });
+      expect(await t.run((ctx) => ctx.storage.getUrl(late))).toBeNull();
+      expect(
+        await t.run((ctx) => ctx.db.system.get("_storage", privateId)),
+      ).toMatchObject({
+        contentType: ACCOUNT_OWNED_AUDIO_STORAGE_CONTENT_TYPE,
+      });
+    },
+  );
+
+  it("keeps a stored file if its URL is unavailable and no repair target was specified", async () => {
+    const ctx = writeContext([{ ...sharedSummary, _id: "live" }]);
+    ctx.storage.getUrl.mockResolvedValueOnce(null);
+    await registeredInvoker(saveSectionAudioRecordInternal)(ctx, newSummary);
+    expect(ctx.db.patch).not.toHaveBeenCalled();
+    expect(
+      (await registeredInvoker(getAllSectionAudio)(ctx, readArgs)).urls,
+    ).toEqual({
+      summary: "https://stored.example/good",
+    });
+  });
+
+  it("does not let a stale repair claim a different missing file", async () => {
+    const ctx = writeContext([
+      { ...sharedSummary, _id: "other", storageId: "missing" },
+    ]);
+    await registeredInvoker(saveSectionAudioRecordInternal)(ctx, {
+      ...newSummary,
+      expectedExistingStorageId: "different" as Id<"_storage">,
+    });
+    expect(ctx.db.patch).not.toHaveBeenCalled();
+    expect(ctx.storage.delete.mock.calls).toEqual([["storage-new"]]);
+  });
+
   it("rejects wrong voice, incomplete metadata, stale narration and mismatched bytes on either save path", async () => {
     vi.stubEnv("TTS_QUOTA_BYPASS_SECRET", "server-secret");
     const ctx = writeContext();
@@ -854,6 +965,7 @@ describe("section audio ledger scheduling", () => {
       await registeredInvoker(getAllSectionAudioInternal)(ctx, readArgs),
     ).toMatchObject({
       urls: { summary: "https://stored.example/good" },
+      storageIds: { summary: "good" },
       ledgerAssetKeys: { summary: sharedSummary.ledgerAssetKey },
     });
     expect(ctx.storage.delete).toHaveBeenCalledWith("storage-new");
