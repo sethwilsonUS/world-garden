@@ -665,6 +665,9 @@ export const startArticleAudioExport = mutation({
     );
 
     if (existing) {
+      if (retry?.status === "failed") {
+        await ctx.db.patch(retry._id, { dismissedAt: now, updatedAt: now });
+      }
       if (existing.status === "ready") {
         // A reused file may have fallen outside the tray's recent window.
         await ctx.db.patch(existing._id, { updatedAt: now });

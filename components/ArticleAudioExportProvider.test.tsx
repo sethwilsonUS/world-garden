@@ -427,6 +427,80 @@ describe("ArticleAudioExportProvider auth bridge", () => {
     },
   );
 
+  it.each([
+    { status: "ready", action: "stay" },
+    { status: "ready", action: "move away" },
+    { status: "ready", action: "sign in" },
+    { status: "queued", action: "stay" },
+  ])(
+    "handles Retry reusing another $status export when the reader chooses to $action",
+    async ({ status, action }) => {
+      const failed = {
+        _id: "failed",
+        articleId: "article-1",
+        title: "Bree",
+        status: "failed",
+        access: "guest",
+        matchesCurrentRequest: true,
+        sectionCount: 1,
+        completedSectionCount: 0,
+        createdAt: 1,
+        updatedAt: 1,
+      };
+      const existing = {
+        ...failed,
+        _id: "existing",
+        status,
+        completedSectionCount: status === "ready" ? 1 : 0,
+        createdAt: 2,
+        updatedAt: 2,
+      };
+      mocks.recent.mockReturnValue([existing, failed]);
+      await act(async () => root.render(<Harness />));
+      const alert = container.querySelector('[role="alert"]')!;
+      const polite = container.querySelector('[role="status"]')!;
+      expect(alert.textContent).toBe("Article audio export failed for Bree.");
+      const retry = Array.from(container.querySelectorAll("button")).find(
+        (button) => button.textContent === "Retry export",
+      )!;
+      const dismiss = container.querySelector("button")!;
+      const pending = Promise.withResolvers<unknown>();
+      mocks.startExport.mockReturnValueOnce(pending.promise);
+      retry.focus();
+      await act(async () => retry.click());
+      const reply = () =>
+        act(async () => {
+          pending.resolve({
+            exportId: "existing",
+            status,
+            access: "guest",
+            reused: true,
+          });
+        });
+      if (action === "sign in") {
+        await signInAs("alice");
+        await reply();
+        expect(container.textContent).not.toContain("Bree");
+        return;
+      }
+      const target =
+        action === "move away" ? container.querySelector("a")! : dismiss;
+      if (action === "move away") target.focus();
+      else await reply();
+      mocks.recent.mockReturnValue([existing]);
+      await act(async () => root.render(<Harness />));
+      if (action === "move away") await reply();
+      expect(retry.isConnected).toBe(false);
+      expect(document.activeElement).toBe(target);
+      expect(alert.textContent).toBe("");
+      expect(polite.textContent).toBe(
+        status === "ready"
+          ? "The existing download for Bree is ready."
+          : "Article audio queued for Bree.",
+      );
+    },
+  );
+
   it("announces a declined retry and leaves resubmission to the reader", async () => {
     const failed = {
       _id: "failed-job",

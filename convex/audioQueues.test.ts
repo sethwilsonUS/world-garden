@@ -512,6 +512,66 @@ describe("Article Export queues", () => {
     await expect(claimExport(exportId)).resolves.toEqual({ claimed: false });
   });
 
+  it.each(["queued", "running", "ready"])(
+    "only dismisses the retried failure when its owner can reuse a %s export",
+    async (status) => {
+      const { t, account, articles, start, claimExport, completeExport } =
+        await setup();
+      const request = () => start(0, "browser-a", "owner-a");
+      const fail = async () => {
+        const { exportId } = await request();
+        await claimExport(exportId);
+        await t.mutation(internal.articleExports.failArticleAudioExport, {
+          exportId,
+          owner: "aria:worker",
+          lastError: "Speech failed",
+        });
+        return exportId;
+      };
+      const earlier = await fail();
+      const failed = await fail();
+      const { exportId } = await request();
+      if (status !== "queued") await claimExport(exportId);
+      if (status === "ready") await completeExport(exportId);
+      const scope = {
+        clientId: "browser-b",
+        expectedAccess: { kind: "owner", userId: "owner-a" },
+      } as const;
+      const recent = async () => {
+        const jobs = await account().query(
+          api.articleExports.getRecentArticleAudioExports,
+          scope,
+        );
+        return jobs.map((job) => job._id);
+      };
+      await expect(recent()).resolves.toHaveLength(3);
+      await expect(
+        account().mutation(api.articleExports.startArticleAudioExport, {
+          ...scope,
+          articleId: articles[0].articleId,
+          retryExportId: failed,
+        }),
+      ).resolves.toMatchObject({ exportId, status, reused: true });
+      await expect(recent()).resolves.toEqual([exportId, earlier]);
+      await expect(
+        t.query(internal.articleExports.getArticleAudioExportInternal, {
+          exportId: failed,
+        }),
+      ).resolves.toMatchObject({
+        status: "failed",
+        dismissedAt: expect.any(Number),
+      });
+      if (status === "ready") {
+        await expect(
+          account().query(
+            api.articleExports.getArticleAudioExportDownloadIdentity,
+            { exportId },
+          ),
+        ).resolves.toMatchObject({ exportId, access: "owner" });
+      }
+    },
+  );
+
   it.each(["legacy Marin", "legacy Edge", "current Aria"] as const)(
     "checks a %s rendering restart and keeps packaging final",
     async (kind) => {

@@ -170,20 +170,6 @@ const ExportIcon = ({ status }: { status: TrayJob["status"] }) => {
   );
 };
 
-// The same row survives a retry. Move focus only if the reader is still
-// on its disappearing button when the subscription confirms the change.
-const retainRetryFocus = (retry: HTMLButtonElement | null) => {
-  if (!retry) return;
-  return () => {
-    if (document.activeElement === retry) {
-      retry
-        .closest("article")
-        ?.querySelector<HTMLButtonElement>("[data-dismiss-export]")
-        ?.focus();
-    }
-  };
-};
-
 export const ArticleAudioExportTray = ({
   jobs,
   onDismiss,
@@ -206,20 +192,29 @@ export const ArticleAudioExportTray = ({
     message: string;
   } | null>(null);
   const trayRef = useRef<HTMLElement>(null);
-  const dismissedIndex = useRef<number | null>(null);
-  const retainDismissFocus = useCallback((button: HTMLButtonElement | null) => {
+  const pendingDismissFocus = useRef<HTMLButtonElement | null>(null);
+  const retainTrayFocus = useCallback((button: HTMLButtonElement | null) => {
     if (!button) return;
     return () => {
       if (document.activeElement === button) {
-        dismissedIndex.current = Number(button.dataset.dismissExport);
+        pendingDismissFocus.current =
+          button
+            .closest("article")
+            ?.querySelector<HTMLButtonElement>("[data-dismiss-export]") ?? null;
       }
     };
   }, []);
 
   useLayoutEffect(() => {
-    const index = dismissedIndex.current;
-    dismissedIndex.current = null;
-    if (index === null || document.activeElement !== document.body) return;
+    const dismiss = pendingDismissFocus.current;
+    pendingDismissFocus.current = null;
+    if (!dismiss || document.activeElement !== document.body) return;
+    // Retry usually keeps the same card. Reusing another export removes it.
+    if (dismiss.isConnected) {
+      dismiss.focus();
+      return;
+    }
+    const index = Number(dismiss.dataset.dismissExport);
     const buttons = trayRef.current?.querySelectorAll<HTMLButtonElement>(
       "[data-dismiss-export]",
     );
@@ -345,7 +340,7 @@ export const ArticleAudioExportTray = ({
                         void runAction(job._id, () => onDismiss(job._id))
                       }
                       className="inline-flex min-h-[44px] min-w-[44px] items-center justify-center rounded-xl border border-border bg-surface-2 text-muted transition-colors duration-200 hover:bg-surface-3 hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent focus-visible:ring-offset-2 focus-visible:ring-offset-background"
-                      ref={retainDismissFocus}
+                      ref={retainTrayFocus}
                       data-dismiss-export={index}
                       aria-label={`Dismiss audio download status for ${recording.title}`}
                     >
@@ -404,7 +399,7 @@ export const ArticleAudioExportTray = ({
                       </a>
                     ) : job.status === "failed" && job.articleId ? (
                       <button
-                        ref={retainRetryFocus}
+                        ref={retainTrayFocus}
                         type="button"
                         onClick={() =>
                           void runAction(job._id, () =>
