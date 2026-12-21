@@ -161,14 +161,17 @@ describe("POST /api/tts", () => {
   );
 
   it.each([
-    [55_000, 200],
-    [61_000, 504],
+    [59_999, 200],
+    [60_000, 504],
   ])("bounds a slow Edge response after %i ms", async (delay, status) => {
     vi.useFakeTimers();
     vi.stubEnv("TTS_UPSTREAM_TIMEOUT_MS", undefined);
+    // Signing uses real Web Crypto. Advance the deadline only after dispatch.
+    const dispatched = Promise.withResolvers<void>();
     vi.stubGlobal(
       "fetch",
       vi.fn(async () => {
+        dispatched.resolve();
         await new Promise((resolve) => setTimeout(resolve, delay));
         return edgeSpeechResponse();
       }),
@@ -180,8 +183,8 @@ describe("POST /api/tts", () => {
         body: JSON.stringify({ text: "Roads ".repeat(650), provider: "edge" }),
       }),
     );
-    await vi.waitFor(() => expect(fetch).toHaveBeenCalledOnce());
-    await vi.advanceTimersByTimeAsync(61_000);
+    await dispatched.promise;
+    await vi.advanceTimersByTimeAsync(delay);
     expect((await pending).status).toBe(status);
     expect(fetch).toHaveBeenCalledOnce();
   });
@@ -192,12 +195,18 @@ describe("POST /api/tts", () => {
       vi.useFakeTimers();
       vi.stubEnv("TTS_UPSTREAM_TIMEOUT_MS", "150");
       const caller = new AbortController();
-      const stream = new ReadableStream<Uint8Array>({
-        start(controller) {
-          controller.enqueue(edgeMp3());
-          setTimeout(() => controller.close(), 300);
+      const reading = Promise.withResolvers<void>();
+      const stream = new ReadableStream<Uint8Array>(
+        {
+          async pull(controller) {
+            controller.enqueue(edgeMp3());
+            reading.resolve();
+            await new Promise((resolve) => setTimeout(resolve, 300));
+            controller.close();
+          },
         },
-      });
+        { highWaterMark: 0 },
+      );
       const upstream = edgeSpeechResponse(stream);
       vi.stubGlobal("fetch", vi.fn().mockResolvedValue(upstream));
       const { POST } = await import("./route");
@@ -208,7 +217,8 @@ describe("POST /api/tts", () => {
           signal: caller.signal,
         }),
       );
-      await vi.waitFor(() => expect(upstream.bodyUsed).toBe(true));
+      await reading.promise;
+      expect(upstream.bodyUsed).toBe(true);
       if (reason === "cancelled") caller.abort();
       await vi.advanceTimersByTimeAsync(350);
       expect((await pending).status).toBe(reason === "cancelled" ? 499 : 504);
