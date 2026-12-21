@@ -215,6 +215,38 @@ const getActiveViewerEpisodes = async (
 const isGenerating = (episode: PersonalPlaylistEpisodeDoc) =>
   episode.status === "queued" || episode.status === "running";
 
+// An expired lease frees the worker, but its episode keeps its playlist position.
+const eligiblePlaylistHead = (
+  episodes: PersonalPlaylistEpisodeDoc[],
+  now: number,
+  excludeEpisodeId?: Id<"personalPlaylistEpisodes">,
+) => {
+  if (
+    episodes.some(
+      (episode) =>
+        episode.status === "running" && (episode.leaseExpiresAt ?? 0) > now,
+    )
+  ) {
+    return null;
+  }
+  return (
+    episodes.find(
+      (episode) => episode._id !== excludeEpisodeId && isGenerating(episode),
+    ) ?? null
+  );
+};
+
+const changedPlaylistHeadId = (
+  before: PersonalPlaylistEpisodeDoc[],
+  after: PersonalPlaylistEpisodeDoc[],
+  now: number,
+) => {
+  const head = eligiblePlaylistHead(after, now);
+  return head && head._id !== eligiblePlaylistHead(before, now)?._id
+    ? head._id
+    : undefined;
+};
+
 const assertPlaylistCapacity = (episodes: PersonalPlaylistEpisodeDoc[]) => {
   if (episodes.filter(isGenerating).length >= AUDIO_QUEUE_CAPACITY) {
     throw new ConvexError(
@@ -677,8 +709,13 @@ export const moveViewerPlaylistEpisodeForCtx = async (
   const [movedEpisode] = reorderedEpisodes.splice(currentIndex, 1);
   reorderedEpisodes.splice(nextIndex, 0, movedEpisode);
 
-  await rewriteActiveViewerQueue(ctx, reorderedEpisodes, Date.now());
-  return { moved: true, position: nextIndex };
+  const now = Date.now();
+  await rewriteActiveViewerQueue(ctx, reorderedEpisodes, now);
+  return {
+    moved: true,
+    position: nextIndex,
+    wakeEpisodeId: changedPlaylistHeadId(episodes, reorderedEpisodes, now),
+  };
 };
 
 export const removeViewerPlaylistEpisodeForCtx = async (
@@ -698,17 +735,23 @@ export const removeViewerPlaylistEpisodeForCtx = async (
   }
 
   const now = Date.now();
+  const episodes = await getActiveViewerEpisodes(
+    ctx,
+    args.viewerTokenIdentifier,
+  );
+  const remaining = episodes.filter(
+    (candidate) => candidate._id !== args.episodeId,
+  );
   await ctx.db.patch(args.episodeId, {
     removedAt: now,
     updatedAt: now,
   });
+  await rewriteActiveViewerQueue(ctx, remaining, now);
 
-  const activeEpisodes = (
-    await getActiveViewerEpisodes(ctx, args.viewerTokenIdentifier)
-  ).filter((candidate) => candidate._id !== args.episodeId);
-  await rewriteActiveViewerQueue(ctx, activeEpisodes, now);
-
-  return { removed: true };
+  return {
+    removed: true,
+    wakeEpisodeId: changedPlaylistHeadId(episodes, remaining, now),
+  };
 };
 
 export const retryViewerPlaylistEpisodeForCtx = async (
@@ -766,12 +809,7 @@ export const getNextQueuedEpisodeForViewerForCtx = async (
     ctx,
     args.viewerTokenIdentifier,
   );
-  return (
-    episodes.find(
-      (episode) =>
-        episode._id !== args.excludeEpisodeId && episode.status === "queued",
-    ) ?? null
-  );
+  return eligiblePlaylistHead(episodes, Date.now(), args.excludeEpisodeId);
 };
 
 const hasActiveEpisodeLease = (
@@ -808,35 +846,27 @@ export const markViewerPlaylistEpisodeRunningForCtx = async (
   }
 
   const now = Date.now();
-  const isExpiredRunningEpisode =
-    episode.status === "running" && (episode.leaseExpiresAt ?? 0) <= now;
-  if (episode.status !== "queued" && !isExpiredRunningEpisode) {
-    return {
-      claimed: false,
-      viewerTokenIdentifier:
-        episode.status === "running" ? episode.viewerTokenIdentifier : null,
-    };
+  if (!isGenerating(episode)) {
+    return { claimed: false, viewerTokenIdentifier: null };
   }
 
   const viewerEpisodes = await getActiveViewerEpisodes(
     ctx,
     episode.viewerTokenIdentifier,
   );
-  const otherRunningEpisode = viewerEpisodes.find(
-    (candidate) =>
-      candidate._id !== args.episodeId &&
-      candidate.status === "running" &&
-      (candidate.leaseExpiresAt ?? 0) > now,
-  );
-
-  const firstQueued = viewerEpisodes.find((item) => item.status === "queued");
-  if (
-    otherRunningEpisode ||
-    (episode.status === "queued" && firstQueued?._id !== episode._id)
-  ) {
+  const head = eligiblePlaylistHead(viewerEpisodes, now);
+  if (!head) {
     return {
       claimed: false,
       viewerTokenIdentifier: episode.viewerTokenIdentifier,
+    };
+  }
+
+  if (head._id !== args.episodeId) {
+    return {
+      claimed: false,
+      viewerTokenIdentifier: null,
+      wakeEpisodeId: head._id,
     };
   }
 

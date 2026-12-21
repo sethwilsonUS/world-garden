@@ -630,7 +630,13 @@ describe("article audio export worker leases", () => {
     record: Record<string, unknown>;
     queueRecords?: Array<Record<string, unknown>>;
   }) => {
-    const collections = [queueRecords];
+    const records = [record, ...queueRecords];
+    const running = records.filter((entry) => entry.status === "running");
+    const collections = [
+      running.filter((entry) => Number(entry.leaseExpiresAt) > now),
+      records.filter((entry) => entry.status === "queued"),
+      running,
+    ];
     const query = vi.fn(() => {
       const records = collections.shift() ?? [];
       const chain = {
@@ -895,7 +901,7 @@ describe("article audio export worker leases", () => {
     );
   });
 
-  it("ignores an expired sibling lease when claiming queued work", async () => {
+  it("keeps a queued export ahead of a later expired sibling", async () => {
     vi.spyOn(Date, "now").mockReturnValue(now);
     const { ctx, patch } = createClaimContext({
       record: queuedRecord,
@@ -903,6 +909,7 @@ describe("article audio export worker leases", () => {
         {
           ...queuedRecord,
           _id: "stale-sibling",
+          createdAt: 2,
           status: "running",
           leaseOwner: "dead-worker",
           leaseExpiresAt: now - 1,

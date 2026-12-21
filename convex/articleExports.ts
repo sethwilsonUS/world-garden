@@ -558,6 +558,34 @@ const activeExports = (
   return scoped.order("asc");
 };
 
+// A live worker blocks the whole queue. Otherwise the two status indexes
+// each contribute their earliest candidate, including legacy expired leases.
+const getExportQueueState = async (
+  ctx: Pick<QueryCtx, "db">,
+  scope: ArticleAudioExportQueueRecord,
+  excludeExportId?: Id<"articleAudioExports">,
+) => {
+  const now = Date.now();
+  const [live] = await activeExports(ctx, scope, "running")
+    .filter((q) => q.gt(q.field("leaseExpiresAt"), now))
+    .take(1);
+  if (live?.leaseExpiresAt != null && live.leaseExpiresAt > now) {
+    return { head: null, busyUntil: live.leaseExpiresAt };
+  }
+
+  const limit = excludeExportId ? 2 : 1;
+  const [queued, expired] = await Promise.all([
+    activeExports(ctx, scope, "queued").take(limit),
+    activeExports(ctx, scope, "running").take(limit),
+  ]);
+  const head = [...queued, ...expired]
+    .toSorted(
+      (a, b) => a.createdAt - b.createdAt || a._creationTime - b._creationTime,
+    )
+    .find((candidate) => candidate._id !== excludeExportId);
+  return { head: head ?? null, busyUntil: null };
+};
+
 export const startArticleAudioExport = mutation({
   args: {
     clientId: v.string(),
@@ -746,12 +774,12 @@ export const dismissArticleAudioExport = mutation({
     });
     if (record.status === "running" || record.status === "queued") {
       // A later worker might already have yielded to the dismissed head.
-      const [next] = await activeExports(ctx, record, "queued").take(1);
-      if (next) {
+      const { head } = await getExportQueueState(ctx, record);
+      if (head) {
         await ctx.scheduler.runAfter(
           0,
           internal.articleExports.processArticleAudioExport,
-          { exportId: next._id },
+          { exportId: head._id },
         );
       }
     }
@@ -801,10 +829,8 @@ export const getNextQueuedArticleAudioExportForQueue = internalQuery({
     ) {
       return null;
     }
-    const queued = await activeExports(ctx, scope, "queued").take(
-      args.excludeExportId ? 2 : 1,
-    );
-    return queued.find((record) => record._id !== args.excludeExportId) ?? null;
+    const { head } = await getExportQueueState(ctx, scope, args.excludeExportId);
+    return head;
   },
 });
 
@@ -855,27 +881,20 @@ export const markArticleAudioExportRunning = internalMutation({
     }
 
     const queueKey = record.queueKey ?? getArticleAudioExportQueueKey(record);
-    const [otherRunningRecord] = await activeExports(ctx, record, "running")
-      .filter((q) => q.gt(q.field("leaseExpiresAt"), now))
-      .take(1);
-
-    if (otherRunningRecord && (otherRunningRecord.leaseExpiresAt ?? 0) > now) {
-      await scheduleRetryAt(otherRunningRecord.leaseExpiresAt!);
+    const { head, busyUntil } = await getExportQueueState(ctx, record);
+    if (busyUntil != null) {
+      await scheduleRetryAt(busyUntil);
       return { claimed: false };
     }
 
-    // Scheduled actions can arrive out of order. Only the head of this
-    // queue may acquire the free worker, even for a pre-existing backlog.
-    if (record.status === "queued") {
-      const [head] = await activeExports(ctx, record, "queued").take(1);
-      if (head && head._id !== args.exportId) {
-        await ctx.scheduler.runAfter(
-          0,
-          internal.articleExports.processArticleAudioExport,
-          { exportId: head._id },
-        );
-        return { claimed: false };
-      }
+    if (!head) return { claimed: false };
+    if (head._id !== args.exportId) {
+      await ctx.scheduler.runAfter(
+        0,
+        internal.articleExports.processArticleAudioExport,
+        { exportId: head._id },
+      );
+      return { claimed: false };
     }
 
     await ctx.db.patch(args.exportId, {

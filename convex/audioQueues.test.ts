@@ -1,3 +1,4 @@
+import { getFunctionName } from "convex/server";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createTestConvex } from "../test-utils/convex";
 import { ARTICLE_SECTION_NARRATION_VERSION } from "../lib/section-narration";
@@ -27,6 +28,19 @@ const setup = async () => {
     return rows;
   });
 
+  const immediateWorkers = async () => {
+    const jobs = await t.run((ctx) =>
+      ctx.db.system.query("_scheduled_functions").collect(),
+    );
+    return jobs
+      .filter(
+        (job) =>
+          job.state.kind === "pending" &&
+          job.scheduledTime <= Math.ceil(job._creationTime),
+      )
+      .map(({ name, args }) => ({ name, args }));
+  };
+
   const account = (userId = "owner-a") =>
     t.withIdentity({ subject: userId, tokenIdentifier: `issuer|${userId}` });
 
@@ -38,7 +52,10 @@ const setup = async () => {
       expectedAccess: userId ? { kind: "owner", userId } : { kind: "guest" },
     });
   };
-  const claimExport = async (exportId: Id<"articleAudioExports">) => {
+  const claimExport = async (
+    exportId: Id<"articleAudioExports">,
+    owner = "worker",
+  ) => {
     const job = await t.query(
       internal.articleExports.getArticleAudioExportInternal,
       { exportId },
@@ -46,7 +63,7 @@ const setup = async () => {
     if (!job?.requestedTtsMetadata) throw new Error("Missing export metadata");
     return t.mutation(internal.articleExports.markArticleAudioExportRunning, {
       exportId,
-      owner: "worker",
+      owner,
       sectionCount: 1,
       ttsMetadata: job.requestedTtsMetadata,
     });
@@ -125,6 +142,7 @@ const setup = async () => {
 
   return {
     t,
+    immediateWorkers,
     articles,
     start,
     account,
@@ -206,15 +224,36 @@ describe("Article Export queues", () => {
     });
   });
 
-  it("prevents an expired worker from renewing after the queue hands off", async () => {
-    const { t, start, claimExport } = await setup();
+  it("wakes an expired export before newer work and rejects progress from its old worker", async () => {
+    const { t, start, claimExport, immediateWorkers } = await setup();
     const expired = await start(0);
     await claimExport(expired.exportId);
     const next = await start(1);
+    const head = () =>
+      t.query(internal.articleExports.getNextQueuedArticleAudioExportForQueue, {
+        queueKey: "client:browser-a",
+        legacyClientId: "browser-a",
+      });
+    await expect(head()).resolves.toBeNull();
     vi.setSystemTime(Date.now() + 11 * 60_000);
+    await expect(head()).resolves.toMatchObject({ _id: expired.exportId });
+    const before = await immediateWorkers();
     await expect(claimExport(next.exportId)).resolves.toEqual({
-      claimed: true,
+      claimed: false,
     });
+    expect((await immediateWorkers()).slice(before.length)).toEqual([
+      {
+        name: getFunctionName(
+          internal.articleExports.processArticleAudioExport,
+        ),
+        args: [{ exportId: expired.exportId }],
+      },
+    ]);
+    await expect(claimExport(expired.exportId, "replacement")).resolves.toEqual(
+      {
+        claimed: true,
+      },
+    );
     await expect(
       t.mutation(internal.articleExports.updateArticleAudioExportProgress, {
         exportId: expired.exportId,
@@ -223,6 +262,37 @@ describe("Article Export queues", () => {
         stage: "packaging",
       }),
     ).resolves.toEqual({ updated: false });
+  });
+
+  it("keeps a later expired export behind an older queued one and wakes it on dismissal", async () => {
+    const { t, start, claimExport, immediateWorkers } = await setup();
+    const first = await start(0);
+    const expired = await start(1);
+    await t.run((ctx) =>
+      ctx.db.patch(expired.exportId, {
+        status: "running",
+        leaseOwner: "lost",
+        leaseExpiresAt: undefined,
+      }),
+    );
+    await expect(claimExport(expired.exportId)).resolves.toEqual({
+      claimed: false,
+    });
+    await expect(claimExport(first.exportId)).resolves.toEqual({
+      claimed: true,
+    });
+    const before = await immediateWorkers();
+    await t.mutation(api.articleExports.dismissArticleAudioExport, {
+      exportId: first.exportId,
+      clientId: "browser-a",
+      expectedAccess: { kind: "guest" },
+    });
+    expect((await immediateWorkers()).slice(before.length)).toMatchObject([
+      { args: [{ exportId: expired.exportId }] },
+    ]);
+    await expect(claimExport(expired.exportId)).resolves.toEqual({
+      claimed: true,
+    });
   });
 
   it("discards a late upload if an older client dismissed a job with a live lease", async () => {
@@ -307,10 +377,104 @@ describe("Personal Playlist queues", () => {
     ).resolves.toMatchObject({ quotas: [] });
   });
 
-  it("grants a single worker to the first queued episode after a reorder", async () => {
-    const { add, account, claimEpisode } = await setup();
+  it("schedules a newly admitted playlist episode in the same mutation, with no duplicate on reuse", async () => {
+    const { t, articles, immediateWorkers } = await setup();
+    const admit = () =>
+      t.mutation(
+        internal.personalPlaylist.upsertViewerPlaylistEpisodeInternal,
+        {
+          viewerTokenIdentifier: "issuer|owner-a",
+          articleId: articles[0].articleId,
+          wikiPageId: "0",
+          slug: articles[0].slug,
+          title: "Article 0",
+          sectionCount: 1,
+          narrationHash: "initial",
+        },
+      );
+    const { episodeId } = await admit();
+    await admit();
+    expect(await immediateWorkers()).toEqual([
+      {
+        name: getFunctionName(
+          internal.personalPlaylist.processViewerPlaylistEpisode,
+        ),
+        args: [{ episodeId }],
+      },
+    ]);
+  });
+
+  it("wakes the next eligible episode when the current one is removed", async () => {
+    const { add, remove, claimEpisode, immediateWorkers } = await setup();
     const first = await add(0);
     const second = await add(1);
+    const third = await add(2);
+    await claimEpisode(first.episodeId);
+    const before = await immediateWorkers();
+    await remove(third.episodeId);
+    expect(await immediateWorkers()).toEqual(before);
+    await remove(first.episodeId);
+    expect((await immediateWorkers()).slice(before.length)).toMatchObject([
+      { args: [{ episodeId: second.episodeId }] },
+    ]);
+  });
+
+  it("immediately wakes the new playlist head when a scheduled worker loses its place after a reorder", async () => {
+    const { add, account, claimEpisode, immediateWorkers } = await setup();
+    const first = await add(0);
+    const second = await add(1);
+    const initial = await immediateWorkers();
+    await account().mutation(api.personalPlaylist.moveViewerPlaylistEpisode, {
+      episodeId: second.episodeId,
+      direction: "up",
+    });
+    const before = await immediateWorkers();
+    expect(before.slice(initial.length)).toMatchObject([
+      { args: [{ episodeId: second.episodeId }] },
+    ]);
+    await expect(claimEpisode(first.episodeId)).resolves.toMatchObject({
+      claimed: false,
+    });
+    const after = await immediateWorkers();
+    expect(after.slice(before.length)).toEqual([
+      {
+        name: getFunctionName(
+          internal.personalPlaylist.processViewerPlaylistEpisode,
+        ),
+        args: [{ episodeId: second.episodeId }],
+      },
+    ]);
+    await expect(claimEpisode(second.episodeId)).resolves.toMatchObject({
+      claimed: true,
+    });
+    await expect(claimEpisode(first.episodeId)).resolves.toMatchObject({
+      claimed: false,
+    });
+    expect(await immediateWorkers()).toEqual(after);
+  });
+
+  it("orders expired leases with queued episodes and respects reordering without interrupting a live worker", async () => {
+    const { t, account, add, claimEpisode, completeEpisode, immediateWorkers } =
+      await setup();
+    const first = await add(0);
+    const second = await add(1);
+    const next = () =>
+      t.query(internal.personalPlaylist.getNextQueuedEpisodeForViewerInternal, {
+        viewerTokenIdentifier: "issuer|owner-a",
+      });
+
+    await claimEpisode(first.episodeId);
+    await expect(next()).resolves.toBeNull();
+    vi.setSystemTime(Date.now() + 9 * 60_000);
+    await expect(next()).resolves.toMatchObject({ _id: first.episodeId });
+    const before = await immediateWorkers();
+    await expect(claimEpisode(second.episodeId)).resolves.toMatchObject({
+      claimed: false,
+    });
+    expect((await immediateWorkers()).slice(before.length)).toMatchObject([
+      { args: [{ episodeId: first.episodeId }] },
+    ]);
+
     await account().mutation(api.personalPlaylist.moveViewerPlaylistEpisode, {
       episodeId: second.episodeId,
       direction: "up",
@@ -321,8 +485,10 @@ describe("Personal Playlist queues", () => {
     await expect(claimEpisode(second.episodeId)).resolves.toMatchObject({
       claimed: true,
     });
+    await completeEpisode(second.episodeId);
+    await expect(next()).resolves.toMatchObject({ _id: first.episodeId });
     await expect(claimEpisode(first.episodeId)).resolves.toMatchObject({
-      claimed: false,
+      claimed: true,
     });
   });
 

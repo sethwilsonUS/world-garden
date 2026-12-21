@@ -1208,13 +1208,15 @@ describe("personal playlist data helpers", () => {
     expect(getStorageUrl).not.toHaveBeenCalled();
   });
 
-  it("honors another worker's active lease and claims after it expires", async () => {
+  it("honors another worker's lease and hands work back to the earlier episode after expiry", async () => {
+    const headId =
+      "personalPlaylistEpisodes-1" as Id<"personalPlaylistEpisodes">;
     const targetId =
       "personalPlaylistEpisodes-2" as Id<"personalPlaylistEpisodes">;
     const { ctx, getEpisodes } = createCtx({
       episodes: [
         buildEpisode({
-          _id: "personalPlaylistEpisodes-1" as Id<"personalPlaylistEpisodes">,
+          _id: headId,
           articleId: "article-1" as Id<"articles">,
           slug: "mars",
           title: "Mars",
@@ -1245,10 +1247,16 @@ describe("personal playlist data helpers", () => {
         episodeId: targetId,
         owner: "worker-b",
       }),
+    ).resolves.toMatchObject({ claimed: false, wakeEpisodeId: headId });
+    await expect(
+      markViewerPlaylistEpisodeRunningForCtx(ctx, {
+        episodeId: headId,
+        owner: "worker-b",
+      }),
     ).resolves.toEqual({ claimed: true, viewerTokenIdentifier: "user-1" });
 
     expect(
-      getEpisodes().find((episode) => episode._id === targetId),
+      getEpisodes().find((episode) => episode._id === headId),
     ).toMatchObject({
       status: "running",
       stage: "rendering_audio",

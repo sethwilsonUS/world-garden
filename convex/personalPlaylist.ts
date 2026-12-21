@@ -1,4 +1,5 @@
 import {
+  type MutationCtx,
   action,
   internalAction,
   internalMutation,
@@ -6,6 +7,7 @@ import {
   mutation,
   query,
 } from "./_generated/server";
+import type { Id } from "./_generated/dataModel";
 import { api, internal } from "./_generated/api";
 import { v } from "convex/values";
 import { getAuthenticatedViewerTokenIdentifier } from "./bookmarks";
@@ -56,6 +58,16 @@ export {
   removeViewerPlaylistEpisodeForCtx,
   upsertViewerPlaylistEpisodeForCtx,
 };
+
+const schedulePlaylistEpisode = (
+  ctx: Pick<MutationCtx, "scheduler">,
+  episodeId: Id<"personalPlaylistEpisodes">,
+) =>
+  ctx.scheduler.runAfter(
+    0,
+    internal.personalPlaylist.processViewerPlaylistEpisode,
+    { episodeId },
+  );
 
 const moveDirectionValidator = v.union(v.literal("up"), v.literal("down"));
 const ttsMetadataValidator = v.object({
@@ -158,7 +170,7 @@ export const addViewerPlaylistEpisodeBySlug = action({
       thumbnailUrl?: string;
     };
 
-    const result: UpsertViewerPlaylistEpisodeResult = await ctx.runMutation(
+    return await ctx.runMutation(
       internal.personalPlaylist.upsertViewerPlaylistEpisodeInternal,
       {
         viewerTokenIdentifier,
@@ -173,18 +185,6 @@ export const addViewerPlaylistEpisodeBySlug = action({
         requestedTtsMetadata: args.ttsMetadata,
       },
     );
-
-    if (result.shouldSchedule) {
-      await ctx.scheduler.runAfter(
-        0,
-        internal.personalPlaylist.processViewerPlaylistEpisode,
-        {
-          episodeId: result.episodeId,
-        },
-      );
-    }
-
-    return result;
   },
 });
 
@@ -196,11 +196,12 @@ export const moveViewerPlaylistEpisode = mutation({
   async handler(ctx, args) {
     const viewerTokenIdentifier =
       await getAuthenticatedViewerTokenIdentifier(ctx);
-    return await moveViewerPlaylistEpisodeForCtx(ctx, {
-      viewerTokenIdentifier,
-      episodeId: args.episodeId,
-      direction: args.direction,
-    });
+    const { wakeEpisodeId, ...result } = await moveViewerPlaylistEpisodeForCtx(
+      ctx,
+      { ...args, viewerTokenIdentifier },
+    );
+    if (wakeEpisodeId) await schedulePlaylistEpisode(ctx, wakeEpisodeId);
+    return result;
   },
 });
 
@@ -211,10 +212,13 @@ export const removeViewerPlaylistEpisode = mutation({
   async handler(ctx, args) {
     const viewerTokenIdentifier =
       await getAuthenticatedViewerTokenIdentifier(ctx);
-    return await removeViewerPlaylistEpisodeForCtx(ctx, {
-      viewerTokenIdentifier,
-      episodeId: args.episodeId,
-    });
+    const { wakeEpisodeId, ...result } =
+      await removeViewerPlaylistEpisodeForCtx(ctx, {
+        viewerTokenIdentifier,
+        episodeId: args.episodeId,
+      });
+    if (wakeEpisodeId) await schedulePlaylistEpisode(ctx, wakeEpisodeId);
+    return result;
   },
 });
 
@@ -237,18 +241,7 @@ export const retryViewerPlaylistEpisode = mutation({
       requestedTtsMetadata: args.ttsMetadata,
     });
 
-    if (!result.queued) {
-      return result;
-    }
-
-    await ctx.scheduler.runAfter(
-      0,
-      internal.personalPlaylist.processViewerPlaylistEpisode,
-      {
-        episodeId: args.episodeId,
-      },
-    );
-
+    if (result.queued) await schedulePlaylistEpisode(ctx, args.episodeId);
     return result;
   },
 });
@@ -334,7 +327,11 @@ export const upsertViewerPlaylistEpisodeInternal = internalMutation({
     requestedTtsMetadata: v.optional(ttsMetadataValidator),
   },
   async handler(ctx, args) {
-    return await upsertViewerPlaylistEpisodeForCtx(ctx, args);
+    const result = await upsertViewerPlaylistEpisodeForCtx(ctx, args);
+    if (result.shouldSchedule) {
+      await schedulePlaylistEpisode(ctx, result.episodeId);
+    }
+    return result;
   },
 });
 
@@ -384,7 +381,11 @@ export const markViewerPlaylistEpisodeRunningInternal = internalMutation({
     owner: v.string(),
   },
   async handler(ctx, args) {
-    return await markViewerPlaylistEpisodeRunningForCtx(ctx, args);
+    const { wakeEpisodeId, ...claim } =
+      await markViewerPlaylistEpisodeRunningForCtx(ctx, args);
+    // The new head may have already yielded to this worker before a reorder.
+    if (wakeEpisodeId) await schedulePlaylistEpisode(ctx, wakeEpisodeId);
+    return claim;
   },
 });
 
