@@ -3,6 +3,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createTestConvex } from "../test-utils/convex";
 import { ARTICLE_SECTION_NARRATION_VERSION } from "../lib/section-narration";
 import { getTtsMetadata, getTtsProfile } from "../lib/tts-profile";
+import { createTestSection } from "../lib/test-section-narration";
 import type { Id } from "./_generated/dataModel";
 import { api, internal } from "./_generated/api";
 
@@ -188,6 +189,20 @@ beforeEach(() => {
 afterEach(() => {
   vi.useRealTimers();
 });
+
+const legacyExportLease = (provider: "edge" | "openai" = "openai") => {
+  const metadata = getTtsMetadata(getTtsProfile(provider));
+  return {
+    access: undefined,
+    ttsProvider: provider,
+    ttsCacheKey: metadata.ttsCacheKey,
+    requestedTtsMetadata: metadata,
+    leaseOwner: "legacy",
+    leaseExpiresAt: Date.now() + 60_000,
+    status: "running",
+    stage: "rendering_audio",
+  } as const;
+};
 
 describe("Article Export queues", () => {
   it("refuses a stale Marin request without queuing a guest or private export", async () => {
@@ -458,22 +473,157 @@ describe("Article Export queues", () => {
     await expect(claimExport(exportId)).resolves.toEqual({ claimed: false });
   });
 
+  it.each(["legacy Marin", "legacy Edge", "current Aria"] as const)(
+    "checks a %s rendering restart and keeps packaging final",
+    async (kind) => {
+      const { t, articles, start, claimExport } = await setup();
+      await t.run((ctx) =>
+        ctx.db.patch(articles[0].articleId, {
+          sections: [
+            createTestSection({ title: "West", content: "Western lands." }),
+            createTestSection({ title: "East", content: "Eastern lands." }),
+          ],
+        }),
+      );
+      const { exportId } = await start(0, "browser-a", "owner-a");
+      const owner = kind === "current Aria" ? "aria:worker" : "legacy";
+      if (kind === "current Aria") {
+        await claimExport(exportId);
+      } else {
+        const lease = legacyExportLease(
+          kind === "legacy Marin" ? "openai" : "edge",
+        );
+        await t.run((ctx) => ctx.db.patch(exportId, lease));
+      }
+      const progress = (
+        completedSectionCount: number,
+        stage: "rendering_audio" | "packaging" = "rendering_audio",
+      ) =>
+        t.mutation(internal.articleExports.updateArticleAudioExportProgress, {
+          exportId,
+          owner,
+          completedSectionCount,
+          stage,
+        });
+      expect(await progress(2)).toEqual({ updated: true });
+      expect(await progress(0)).toEqual({ updated: false });
+      expect(await progress(1)).toEqual({ updated: kind === "legacy Marin" });
+      expect(await progress(2, "packaging")).toEqual({ updated: false });
+      expect(await progress(3)).toEqual({ updated: true });
+      expect(await progress(3, "packaging")).toEqual({ updated: true });
+      expect(await progress(3)).toEqual({ updated: false });
+
+      const job = await t.run((ctx) => ctx.db.get(exportId));
+      const storageId = await t.run((ctx) =>
+        ctx.storage.store(
+          new Blob(["audio"], {
+            type: "application/vnd.curiogarden.account-audio",
+          }),
+        ),
+      );
+      expect(
+        await t.mutation(internal.articleExports.completeArticleAudioExport, {
+          exportId,
+          owner,
+          storageId,
+          expectedViewerTokenIdentifier: "issuer|owner-a",
+          byteLength: 5,
+          producedTtsCacheKey: getTtsProfile("edge").ttsCacheKey,
+          narrationHash: job!.narrationHash!,
+        }),
+      ).toEqual({ completed: true });
+    },
+  );
+
+  it("hands a live legacy rendering error to Aria once in place, before the next job", async () => {
+    const { t, start, claimExport, immediateWorkers } = await setup();
+    const { exportId } = await start(0, "browser-a", "owner-a");
+    const next = await start(1, "browser-a", "owner-a");
+    const original = await t.run(async (ctx) => {
+      const original = await ctx.db.get(exportId);
+      await ctx.db.patch(exportId, {
+        ...legacyExportLease(),
+        completedSectionCount: 1,
+      });
+      return original;
+    });
+    const fail = (owner: string) =>
+      t.mutation(internal.articleExports.failArticleAudioExport, {
+        exportId,
+        owner,
+        lastError: "Rendering stopped",
+      });
+    const before = await immediateWorkers();
+    expect(await Promise.all([fail("legacy"), fail("legacy")])).toEqual([
+      { failed: false },
+      { failed: false },
+    ]);
+    expect((await immediateWorkers()).slice(before.length)).toMatchObject([
+      { args: [{ exportId }] },
+    ]);
+    expect(await t.run((ctx) => ctx.db.get(exportId))).toMatchObject({
+      status: "queued",
+      createdAt: original!.createdAt,
+      ownerTokenIdentifier: "issuer|owner-a",
+      completedSectionCount: 0,
+    });
+    await expect(claimExport(exportId)).resolves.toMatchObject({
+      claimed: true,
+    });
+    await expect(fail("legacy")).resolves.toEqual({ failed: false });
+    expect(await t.run((ctx) => ctx.db.get(exportId))).toMatchObject({
+      status: "running",
+      access: "owner",
+      ttsProvider: "edge",
+      leaseOwner: "aria:worker",
+    });
+    await expect(fail("aria:worker")).resolves.toEqual({ failed: true });
+    await expect(fail("legacy")).resolves.toEqual({ failed: false });
+    expect((await immediateWorkers()).slice(before.length)).toMatchObject([
+      { args: [{ exportId }] },
+      { args: [{ exportId: next.exportId }] },
+    ]);
+    await expect(claimExport(exportId)).resolves.toEqual({ claimed: false });
+  });
+
+  it.each(["expired", "packaging"] as const)(
+    "does not hand off a legacy %s error as an unfinished rendering pass",
+    async (stage) => {
+      const { t, start, immediateWorkers } = await setup();
+      const { exportId } = await start(0);
+      await t.run((ctx) =>
+        ctx.db.patch(exportId, {
+          status: "running",
+          stage: stage === "packaging" ? "packaging" : "rendering_audio",
+          leaseOwner: "legacy",
+          leaseExpiresAt: Date.now() + (stage === "expired" ? 0 : 60_000),
+        }),
+      );
+      const before = await immediateWorkers();
+      expect(
+        await t.mutation(internal.articleExports.failArticleAudioExport, {
+          exportId,
+          owner: "legacy",
+          lastError: "Stopped",
+        }),
+      ).toEqual({ failed: stage === "packaging" });
+      expect(await immediateWorkers()).toEqual(before);
+      expect((await t.run((ctx) => ctx.db.get(exportId)))?.status).toBe(
+        stage === "packaging" ? "failed" : "running",
+      );
+    },
+  );
+
   it.each(["marin", "fallback", "incomplete", "changed"] as const)(
     "preserves a live pre-switch lease and validates its %s completion",
     async (outcome) => {
       const { t, account, start, claimExport } = await setup();
       const { exportId } = await start(0, "browser-a", "owner-a");
-      const metadata = getTtsMetadata(getTtsProfile("openai"));
-      const owner = "old-live-worker";
+      const lease = legacyExportLease();
+      const { leaseOwner: owner, requestedTtsMetadata: metadata } = lease;
       const storageId = await t.run(async (ctx) => {
         await ctx.db.patch(exportId, {
-          access: undefined,
-          ttsProvider: metadata.provider,
-          ttsCacheKey: metadata.ttsCacheKey,
-          requestedTtsMetadata: metadata,
-          leaseOwner: owner,
-          leaseExpiresAt: Date.now() + 60_000,
-          status: "running",
+          ...lease,
           stage: outcome === "incomplete" ? "rendering_audio" : "packaging",
           completedSectionCount: outcome === "incomplete" ? 0 : 1,
         });

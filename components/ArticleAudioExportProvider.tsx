@@ -45,6 +45,7 @@ type ArticleAudioExportJob = {
 
 type StartingJob = {
   articleId: string;
+  retryExportId?: string;
   title: string;
   startedAt: number;
 };
@@ -199,8 +200,12 @@ export const ArticleAudioExportProvider = ({
     const activeCount = jobs.filter(
       (job) => job.status === "running" || job.status === "queued",
     ).length;
+    // Retrying updates a visible row in place. A second pending card could
+    // push the focused Retry control out of a full tray before the reply.
     const optimisticJobs = startingJobs
-      .filter((job) => !activeArticleIds.has(job.articleId))
+      .filter(
+        (job) => !job.retryExportId && !activeArticleIds.has(job.articleId),
+      )
       .slice(0, Math.max(0, AUDIO_QUEUE_CAPACITY - activeCount))
       .map(
         (job) =>
@@ -269,11 +274,6 @@ export const ArticleAudioExportProvider = ({
   );
 
   useEffect(() => {
-    if (trayJobs.length === 0) {
-      previousStatusesRef.current = {};
-      return;
-    }
-
     let nextPolite = "";
     let nextAssertive = "";
     const nextStatuses: Record<string, string> = {};
@@ -287,33 +287,32 @@ export const ArticleAudioExportProvider = ({
         continue;
       }
 
-      if (job._id.startsWith("pending-")) continue;
-
-      if (!previousStatus && job.status === "queued") {
-        nextPolite = `Article audio queued for ${job.title}.`;
+      if (job._id.startsWith("pending-") || previousStatus === job.status)
         continue;
-      }
 
-      if (previousStatus !== job.status) {
-        if (job.status === "ready") {
-          nextPolite = `Article audio for ${job.title} is ready to download.`;
-        } else if (job.status === "failed") {
-          nextAssertive = `Article audio export failed for ${job.title}.`;
-        }
+      if (job.status === "queued") {
+        nextPolite = `Article audio queued for ${job.title}.`;
+      } else if (job.status === "running" && previousStatus === "failed") {
+        nextPolite = `Preparing article audio for ${job.title}.`;
+      } else if (job.status === "ready") {
+        nextPolite = `Article audio for ${job.title} is ready to download.`;
+      } else if (job.status === "failed") {
+        nextAssertive = `Article audio export failed for ${job.title}.`;
       }
     }
 
+    const emptied =
+      !trayJobs.length && Object.keys(previousStatusesRef.current).length > 0;
     previousStatusesRef.current = nextStatuses;
 
-    if (!nextPolite && !nextAssertive) return;
+    if (!emptied && !nextPolite && !nextAssertive) return;
 
     let cancelled = false;
     queueMicrotask(() => {
       if (cancelled) return;
-      setAnnouncements((current) => ({
-        polite: nextPolite || current.polite,
-        assertive: nextAssertive || current.assertive,
-      }));
+      // Clear the opposite region so repeated failures and retries always
+      // change its text, even when the same job fails twice in a row.
+      setAnnouncements({ polite: nextPolite, assertive: nextAssertive });
     });
 
     return () => {
@@ -349,7 +348,12 @@ export const ArticleAudioExportProvider = ({
         setClientId((current) => current ?? resolvedClientId);
       }
 
-      const pending = { articleId, title, startedAt: Date.now() };
+      const pending = {
+        articleId,
+        title,
+        retryExportId,
+        startedAt: Date.now(),
+      };
       setStartingJobs((current) =>
         current.some((job) => job.articleId === articleId)
           ? current

@@ -364,6 +364,69 @@ describe("ArticleAudioExportProvider auth bridge", () => {
     expect(context().jobs).toHaveLength(5);
   });
 
+  it.each([
+    ["queued", "Article audio queued for Bree."],
+    ["running", "Preparing article audio for Bree."],
+  ])(
+    "announces each same-ID retry into %s and keeps focus in the tray",
+    async (next, message) => {
+      const show = async (status: string) => {
+        mocks.recent.mockReturnValue([
+          {
+            _id: "export-1",
+            articleId: "article-1",
+            title: "Bree",
+            status,
+            access: "guest",
+            matchesCurrentRequest: true,
+            sectionCount: 2,
+            completedSectionCount: 0,
+            createdAt: 1,
+            updatedAt: 1,
+          },
+        ]);
+        await act(async () => root.render(<Harness />));
+      };
+      const outside = document.createElement("button");
+      container.before(outside);
+      await show("queued");
+      const polite = container.querySelector('[role="status"]')!;
+      const alert = container.querySelector('[role="alert"]')!;
+      expect(polite.textContent).toBe("Article audio queued for Bree.");
+      for (const moveAway of [false, true]) {
+        await show("failed");
+        expect(alert.textContent).toBe("Article audio export failed for Bree.");
+        expect(polite.textContent).toBe("");
+        const retry = Array.from(container.querySelectorAll("button")).find(
+          (button) => button.textContent === "Retry export",
+        )!;
+        const pending = Promise.withResolvers<unknown>();
+        mocks.startExport.mockReturnValueOnce(pending.promise);
+        retry.focus();
+        await act(async () => retry.click());
+        expect(document.activeElement).toBe(retry);
+        expect(container.querySelectorAll("article")).toHaveLength(1);
+        if (moveAway) outside.focus();
+        await show(next);
+        expect(alert.textContent).toBe("");
+        expect(polite.textContent).toBe(message);
+        const dismiss = container.querySelector(
+          'button[aria-label="Dismiss audio download status for Bree"]',
+        );
+        expect(document.activeElement).toBe(moveAway ? outside : dismiss);
+        await act(async () => {
+          pending.resolve({
+            exportId: "export-1",
+            status: "queued",
+            access: "guest",
+          });
+        });
+        expect(document.activeElement).toBe(moveAway ? outside : dismiss);
+      }
+      outside.remove();
+    },
+  );
+
   it("announces a declined retry and leaves resubmission to the reader", async () => {
     const failed = {
       _id: "failed-job",

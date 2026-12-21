@@ -1042,10 +1042,20 @@ export const updateArticleAudioExportProgress = internalMutation({
       return { updated: false };
     }
 
+    // A live worker from before cutover could restart the entire recording
+    // in Edge and report section one again. New claims have a single pass.
+    const legacyRestart =
+      !args.owner.startsWith(ARIA_LEASE_PREFIX) &&
+      record.ttsProvider === "openai" &&
+      record.stage === "rendering_audio" &&
+      args.stage === "rendering_audio" &&
+      args.completedSectionCount === 1;
     if (
       args.stage === "queued" ||
+      (record.stage === "packaging" && args.stage !== "packaging") ||
       !Number.isSafeInteger(args.completedSectionCount) ||
-      args.completedSectionCount < record.completedSectionCount ||
+      (!legacyRestart &&
+        args.completedSectionCount < record.completedSectionCount) ||
       args.completedSectionCount > record.sectionCount ||
       (args.stage === "packaging" &&
         args.completedSectionCount !== record.sectionCount)
@@ -1321,16 +1331,23 @@ export const failArticleAudioExport = internalMutation({
       return { failed: false };
     }
 
+    // A worker that was already rendering when speech switched over can
+    // release its unfinished job to Aria once. Failed rows stay terminal.
+    const handoff =
+      !args.owner.startsWith(ARIA_LEASE_PREFIX) &&
+      record.stage === "rendering_audio" &&
+      canAccessArticleAudioExport(record, record.ownerTokenIdentifier ?? null);
     await ctx.db.patch(args.exportId, {
-      status: "failed",
-      stage: undefined,
-      lastError: args.lastError,
+      status: handoff ? "queued" : "failed",
+      stage: handoff ? "queued" : undefined,
+      completedSectionCount: handoff ? 0 : record.completedSectionCount,
+      lastError: handoff ? undefined : args.lastError,
       leaseOwner: undefined,
       leaseExpiresAt: undefined,
       updatedAt: now,
     });
     await wakeExportQueue(ctx, record);
-    return { failed: true };
+    return { failed: !handoff };
   },
 });
 
