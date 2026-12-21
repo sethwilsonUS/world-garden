@@ -116,19 +116,19 @@ Node toolchain, runs ESLint plus anti-slop and both supported TypeScript compile
 executes the complete [Vitest](https://vitest.dev/) unit suite:
 
 ```bash
-npm run check       # toolchain + lint + both typecheck paths + all Vitest tests
-npm run typecheck   # TypeScript 7 CLI + TypeScript 6 tooling compatibility
+npm run check       # toolchain + lint + typecheck + architecture + Vitest
+npm run typecheck   # TypeScript 7 and 6 on the app, then TypeScript 6 on Convex
 npm run test        # Vitest once
 npm run test:watch  # Vitest watch mode
 npm run docs:check  # validate local Markdown links and anchors
 ```
 
-The [Playwright](https://playwright.dev/) suite runs Chromium journeys and
+The [Playwright](https://playwright.dev/) suite runs Chromium and WebKit journeys and
 [axe](https://github.com/dequelabs/axe-core-npm) accessibility scans against
 the keyless local-mode app:
 
 ```bash
-npx playwright install chromium # one-time local browser install
+npx playwright install chromium webkit # one-time local browser install
 npm run test:e2e
 ```
 
@@ -154,6 +154,9 @@ python -m ruff check _python/
 ```
 
 ### Checking the Edge speech release
+
+Follow the [audio release guide](docs/audio-release.md) for local fault tests,
+isolated Preview checks and recovery during a speech outage.
 
 On December 21, 2026, we tested [edge-tts 7.4.2](https://pypi.org/project/edge-tts/7.4.2/)
 with Python 3.12. [7.4.1](https://github.com/rany2/edge-tts/releases/tag/7.4.1)

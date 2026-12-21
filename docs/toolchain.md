@@ -23,10 +23,16 @@ therefore follows Microsoft's side-by-side migration pattern:
 
 - `@typescript/native` supplies the TypeScript 7 `tsc` executable;
 - the `typescript` npm alias supplies the TypeScript 6 API and `tsc6`;
-- `npm run typecheck` runs both compiler paths.
+- `npm run typecheck` runs both compiler paths on the app, then runs
+  `npm run typecheck:convex` with TypeScript 6 on [the Convex project](../convex/tsconfig.json).
 
-Remove the TypeScript 6 alias and the tooling typecheck after TypeScript ships
-its new API and both Next.js and typescript-eslint declare support for it.
+The root project allows ESNext APIs such as `Promise.withResolvers` that the
+Convex ES2023 library excludes. The separate check catches those uses in
+functions, their dependencies and tests before deployment. Both CI and
+`npm run check` use the same `typecheck` command.
+
+Once Next.js and typescript-eslint support the new compiler API, migrate the
+Convex check before removing the TypeScript 6 alias and the tooling check.
 
 ## ESLint 10 transition
 
