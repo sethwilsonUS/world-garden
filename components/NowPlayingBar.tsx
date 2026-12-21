@@ -198,9 +198,12 @@ export const NowPlayingBar = ({
   onJumpToSection,
 }: NowPlayingBarProps) => {
   const barRef = useRef<HTMLElement>(null);
+  const primaryRef = useRef<HTMLButtonElement>(null);
+  const focusedControl = useRef<HTMLElement | null>(null);
   const hadFocusOnRemoval = useRef(false);
   const attachBar = useCallback((bar: HTMLElement | null) => {
     if (!bar) {
+      focusedControl.current = null;
       // React detaches this ref before removing the focused descendant.
       hadFocusOnRemoval.current =
         barRef.current?.contains(document.activeElement) ?? false;
@@ -217,6 +220,19 @@ export const NowPlayingBar = ({
     string | null
   >(null);
   const visible = isNowPlayingVisible(playback) || Boolean(error);
+
+  useLayoutEffect(() => {
+    // Disabling a focused slider or skip button needn't fire blur. Wait
+    // until the primary button has its new name before handing off focus.
+    const control = focusedControl.current;
+    if (
+      control?.matches(":disabled") &&
+      (document.activeElement === control ||
+        document.activeElement === document.body)
+    ) {
+      primaryRef.current?.focus();
+    }
+  }, [playback.status, error]);
 
   useLayoutEffect(() => {
     // A route unmount never runs this update. An outside control keeps focus.
@@ -293,6 +309,7 @@ export const NowPlayingBar = ({
 
   const isLoading = playback.status === "loading";
   const isPaused = playback.status === "paused";
+  const playAllFailed = playback.mode === "play_all" && !!error;
   const displayTitle = sectionTitle ?? articleTitle;
   const controlLabel = error
     ? "Retry"
@@ -368,30 +385,40 @@ export const NowPlayingBar = ({
       {liveRegions}
       <section
         ref={attachBar}
+        onFocusCapture={(event) => {
+          focusedControl.current = event.target;
+        }}
+        onBlurCapture={(event) => {
+          if (!event.target.matches(":disabled")) focusedControl.current = null;
+        }}
         aria-label="Now playing"
         data-now-playing-bar
         className="fixed inset-x-0 bottom-0 z-50 max-h-[60dvh] overflow-y-auto border-t border-border bg-surface-2 pb-[max(0.5rem,env(safe-area-inset-bottom))] pt-2 shadow-[0_-8px_24px_rgba(0,0,0,0.18)] [overflow-wrap:anywhere]"
       >
         <div className="@container mx-auto flex max-w-3xl flex-wrap items-center gap-x-2 gap-y-1 px-3 sm:px-4">
           <div
-            className={`flex min-w-0 gap-2 ${minimized ? "flex-[1_1_17em] items-center" : "w-full items-start"}`}
+            className={`flex min-w-0 gap-2 ${playAllFailed ? "w-full flex-wrap" : minimized ? "flex-[1_1_17em] items-center" : "w-full items-start"}`}
           >
-            <div className="min-w-0 flex-1">
+            <div className={playAllFailed ? "w-full" : "min-w-0 flex-1"}>
               <p className="m-0 line-clamp-2 text-sm font-semibold leading-snug text-foreground sm:text-base">
                 {articleTitle}
               </p>
               {error && (
-                <p role="alert" className="m-0 text-sm text-critical">
+                <p
+                  role={playAllFailed ? undefined : "alert"}
+                  className="m-0 text-sm text-critical"
+                >
                   {error}
                 </p>
               )}
-              {sectionDescription && (
+              {!playAllFailed && sectionDescription && (
                 <p className="@max-[32em]:sr-only @min-[32em]:m-0 @min-[32em]:line-clamp-1 @min-[32em]:text-sm @min-[32em]:leading-snug @min-[32em]:text-muted">
                   {sectionDescription}
                 </p>
               )}
             </div>
             <button
+              ref={primaryRef}
               type="button"
               onClick={
                 error ? onRetry : isLoading ? undefined : onTogglePlayback
@@ -415,6 +442,19 @@ export const NowPlayingBar = ({
                 {error ? null : controlLabel}
               </span>
             </button>
+            {playAllFailed && canGoToNext && (
+              <button
+                type="button"
+                aria-label={`Skip ${displayTitle}`}
+                className={controlClass}
+                onClick={() => {
+                  primaryRef.current?.focus();
+                  goToNextSection();
+                }}
+              >
+                Skip
+              </button>
+            )}
             <button
               type="button"
               aria-expanded={!minimized}

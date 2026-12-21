@@ -1,6 +1,6 @@
 "use client";
 
-import { useMemo, type Ref } from "react";
+import { useMemo, type RefObject } from "react";
 import type { Section, WikipediaRevisionIdentity } from "@/lib/data-context";
 import { buildArticleNarrationTracks } from "@/lib/section-narration";
 import type { PlaybackRate } from "@/hooks/usePlaybackRate";
@@ -23,7 +23,7 @@ import {
 } from "@/components/TableOfContents";
 
 type ArticleListeningControlsProps = {
-  playAllButtonRef?: Ref<HTMLButtonElement>;
+  playAllButtonRef?: RefObject<HTMLButtonElement | null>;
   identity: Pick<WikipediaRevisionIdentity, "title" | "revisionId"> & {
     narrationVersion: number;
   };
@@ -36,6 +36,7 @@ type ArticleListeningControlsProps = {
   downloadStatus?: "queued" | "running" | "ready" | "failed" | null;
   downloadStage?: "queued" | "rendering_audio" | "packaging" | null;
   onPlayAll: () => void;
+  onRetry?: () => void;
   onWarmPlayAll?: () => void;
   onStopPlayAll: () => void;
   onTogglePlayAll?: () => void;
@@ -99,6 +100,7 @@ export const ArticleListeningControls = ({
   downloadStatus = null,
   downloadStage = null,
   onPlayAll,
+  onRetry,
   onWarmPlayAll,
   onStopPlayAll,
   onTogglePlayAll,
@@ -113,12 +115,14 @@ export const ArticleListeningControls = ({
 
   const isGenerating = playback.status === "loading";
   const isPaused = playback.status === "paused";
-  const isSpeaking =
-    playback.status === "playing" || playback.status === "paused";
   const isPlayingAll =
-    playback.mode === "play_all" &&
-    playback.status !== "idle" &&
-    playback.status !== "error";
+    playback.mode === "play_all" && playback.status !== "idle";
+  const failedSection =
+    isPlayingAll && playback.status === "error"
+      ? playback.sectionIdx === null
+        ? "Summary"
+        : (sections[playback.sectionIdx]?.title ?? "section")
+      : null;
 
   const narrationTracks = useMemo(
     () =>
@@ -143,7 +147,6 @@ export const ArticleListeningControls = ({
   const playableCount = narrationTracks.length;
   const summaryOnly = sectionTracks.length === 0;
   const isPlayAllLoading = isPlayingAll && isGenerating;
-  const canSkipSection = isPlayingAll && (isSpeaking || isGenerating);
   const playAllBlocked = !isPlayingAll && (isGenerating || downloading);
 
   let totalSeconds = 0;
@@ -242,7 +245,9 @@ export const ArticleListeningControls = ({
           onTouchStart={onWarmPlayAll}
           onClick={(e) => {
             if (playAllBlocked) return;
-            if (isPlayingAll) {
+            if (failedSection) {
+              onRetry?.();
+            } else if (isPlayingAll) {
               if (isPlayAllLoading) {
                 onStopPlayAll();
               } else {
@@ -254,7 +259,7 @@ export const ArticleListeningControls = ({
             e.currentTarget.focus();
           }}
           aria-disabled={playAllBlocked || undefined}
-          aria-label={playAllLabel}
+          aria-label={failedSection ? `Retry ${failedSection}` : playAllLabel}
           className={`inline-flex min-h-[48px] max-w-full flex-wrap items-center justify-center gap-[10px] rounded-xl px-[22px] py-[12px] text-center text-base font-semibold leading-snug transition-colors duration-200 motion-reduce:transition-none focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent focus-visible:ring-offset-2 focus-visible:ring-offset-background ${
             isPlayingAll
               ? "cursor-pointer border border-border bg-surface-3 text-foreground"
@@ -263,7 +268,7 @@ export const ArticleListeningControls = ({
                 : "search-submit cursor-pointer border-0 bg-btn-primary text-btn-primary-text"
           }`}
         >
-          {playAllContent}
+          {failedSection ? "Retry" : playAllContent}
         </button>
         {!isPlayingAll && !isGenerating && (
           <span
@@ -275,10 +280,30 @@ export const ArticleListeningControls = ({
           </span>
         )}
 
+        {isPlayingAll && (!summaryOnly || failedSection) && onSkipSection && (
+          <button
+            type="button"
+            onClick={() => {
+              if (failedSection) playAllButtonRef?.current?.focus();
+              onSkipSection();
+            }}
+            className={`${secondaryButtonClass} cursor-pointer`}
+            aria-label={
+              failedSection ? `Skip ${failedSection}` : "Skip section"
+            }
+          >
+            <SkipNextIcon />
+            <span>{failedSection ? "Skip" : "Skip section"}</span>
+          </button>
+        )}
+
         {isPlayingAll && !isPlayAllLoading && (
           <button
             type="button"
-            onClick={onStopPlayAll}
+            onClick={() => {
+              playAllButtonRef?.current?.focus();
+              onStopPlayAll();
+            }}
             className={`${secondaryButtonClass} cursor-pointer`}
             aria-label={
               summaryOnly ? "Stop summary" : "Stop playing all sections"
@@ -286,21 +311,6 @@ export const ArticleListeningControls = ({
           >
             <StopIcon />
             <span>Stop</span>
-          </button>
-        )}
-
-        {isPlayingAll && !summaryOnly && onSkipSection && (
-          <button
-            type="button"
-            onClick={onSkipSection}
-            disabled={!canSkipSection}
-            className={`${secondaryButtonClass} ${
-              !canSkipSection ? "cursor-not-allowed" : "cursor-pointer"
-            }`}
-            aria-label="Skip section"
-          >
-            <SkipNextIcon />
-            <span>Skip section</span>
           </button>
         )}
 
