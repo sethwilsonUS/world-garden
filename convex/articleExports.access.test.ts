@@ -163,11 +163,22 @@ const sharedBrowser = (seed: Export[] = []) => {
 
 describe("Article Exports in a shared browser", () => {
   it("only reuses the requesting account’s work or this guest browser’s work", async () => {
+    vi.stubEnv("EDGE_TTS_VOICE_ID", "en-US-GuyNeural");
     const { as } = sharedBrowser();
     const guestJob = await as(guest).start();
     const aliceJob = await as(alice).start();
     const bobJob = await as(bob).start();
 
+    for (const viewer of [guest, alice, bob]) {
+      expect(await as(viewer).recent()).toMatchObject([
+        {
+          access: viewer.kind,
+          ttsProvider: "edge",
+          ttsCacheKey: aria,
+          requestedTtsMetadata: { voiceId: "en-US-AriaNeural" },
+        },
+      ]);
+    }
     expect(guestJob).toMatchObject({ access: "guest", reused: false });
     expect(aliceJob).toMatchObject({ access: "owner", reused: false });
     expect(bobJob).toMatchObject({ access: "owner", reused: false });
@@ -315,16 +326,21 @@ describe("Article Exports in a shared browser", () => {
         _id: oldMarin._id,
         access: "owner",
         ttsCacheKey: marin,
-        matchesCurrentRequest: true,
+        matchesCurrentRequest: false,
       },
       {
         _id: fallback._id,
         ttsCacheKey: marin,
         producedTtsCacheKey: aria,
-        matchesCurrentRequest: false,
+        matchesCurrentRequest: true,
       },
-      { _id: edge._id, access: "owner", matchesCurrentRequest: false },
+      { _id: edge._id, access: "owner", matchesCurrentRequest: true },
     ]);
+    expect(await as(alice).start()).toMatchObject({
+      exportId: fallback._id,
+      reused: true,
+      access: "owner",
+    });
     expect(JSON.stringify(history)).not.toContain("storage-secret");
     expect(await as(bob).recent()).toEqual([]);
     expect(await as(alice).recent(bob)).toEqual([]);

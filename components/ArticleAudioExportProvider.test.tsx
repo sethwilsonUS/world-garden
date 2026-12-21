@@ -394,6 +394,12 @@ describe("ArticleAudioExportProvider auth bridge", () => {
     expect(
       container.querySelector('article [role="alert"]')?.textContent,
     ).toContain("Refresh the page and try again.");
+    expect(mocks.startExport).toHaveBeenCalledWith(
+      expect.objectContaining({
+        retryExportId: "failed-job",
+        expectedAccess: { kind: "guest" },
+      }),
+    );
     expect(mocks.startExport).toHaveBeenCalledOnce();
     expect(context().isStartingArticle("article-1")).toBe(false);
   });

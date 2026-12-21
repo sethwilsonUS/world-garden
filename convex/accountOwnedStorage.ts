@@ -1,9 +1,11 @@
 import { v } from "convex/values";
+import { isPublishedArticleAudioForCtx } from "./lib/accountOwnedStorage";
 import { internal } from "./_generated/api";
 import type { Doc } from "./_generated/dataModel";
 import { internalMutation, type MutationCtx } from "./_generated/server";
 import {
   ACCOUNT_OWNED_AUDIO_ORPHAN_GRACE_MS,
+  GUEST_ARTICLE_EXPORT_CONTENT_TYPE,
   ACCOUNT_OWNED_AUDIO_SWEEP_KEY,
   isAccountOwnedAudioStorageContentType,
 } from "../lib/account-owned-audio-storage";
@@ -95,17 +97,29 @@ export const sweepAccountOwnedStorageOrphansForCtx = async (
   let deleted = 0;
   let preserved = 0;
   for (const file of result.page) {
-    if (!isAccountOwnedAudioStorageContentType(file.contentType)) continue;
+    const guestExport = file.contentType === GUEST_ARTICLE_EXPORT_CONTENT_TYPE;
+    if (
+      !guestExport &&
+      !isAccountOwnedAudioStorageContentType(file.contentType)
+    )
+      continue;
     marked += 1;
     const ledger = await ctx.db
       .query("accountOwnedStorage")
       .withIndex("by_storageId", (query) => query.eq("storageId", file._id))
       .first();
-    if (ledger) {
+    // A worker can die after registering a private upload but before
+    // publishing it. The ledger alone cannot establish that it became ready.
+    if (
+      (ledger && ledger.kind !== "article_audio_export") ||
+      ((guestExport || ledger) &&
+        (await isPublishedArticleAudioForCtx(ctx, file._id)))
+    ) {
       preserved += 1;
       continue;
     }
     await ctx.storage.delete(file._id);
+    if (ledger) await ctx.db.delete(ledger._id);
     deleted += 1;
   }
 

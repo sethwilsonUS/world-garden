@@ -343,6 +343,7 @@ export default defineSchema({
     byteLength: v.optional(v.number()),
     ledgerAssetKey: v.optional(v.string()),
   })
+    .index("by_storageId", ["storageId"])
     .index("by_article_section", ["articleId", "sectionKey"])
     .index("by_article_section_tts", [
       "articleId",
@@ -1185,11 +1186,14 @@ export default defineSchema({
     queueKey: v.optional(v.string()),
     leaseOwner: v.optional(v.string()),
     leaseExpiresAt: v.optional(v.number()),
+    recoveryWorkerId: v.optional(v.id("_scheduled_functions")),
     lastError: v.optional(v.string()),
     dismissedAt: v.optional(v.number()),
     createdAt: v.number(),
     updatedAt: v.number(),
   })
+    .index("by_storageId", ["storageId"])
+    .index("by_recovery", ["status", "dismissedAt", "leaseExpiresAt"])
     .index("by_clientId", ["clientId"])
     .index("by_clientId_updatedAt", ["clientId", "updatedAt"])
     .index("by_articleId", ["articleId"])

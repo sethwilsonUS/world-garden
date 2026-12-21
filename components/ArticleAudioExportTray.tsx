@@ -178,7 +178,11 @@ export const ArticleAudioExportTray = ({
 }: {
   jobs: TrayJob[];
   onDismiss: (exportId: string) => void | Promise<void>;
-  onRetry: (articleId: string, title: string) => void | Promise<unknown>;
+  onRetry: (
+    articleId: string,
+    title: string,
+    exportId: string,
+  ) => void | Promise<unknown>;
   politeAnnouncement: string;
   assertiveAnnouncement: string;
 }) => {
@@ -357,7 +361,7 @@ export const ArticleAudioExportTray = ({
                         type="button"
                         onClick={() =>
                           void runAction(job._id, () =>
-                            onRetry(job.articleId!, job.title),
+                            onRetry(job.articleId!, job.title, job._id),
                           )
                         }
                         className="btn-primary min-h-[44px] max-w-full flex-wrap px-[16px] py-[8px] text-center text-sm"

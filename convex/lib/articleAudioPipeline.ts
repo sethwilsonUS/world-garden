@@ -1,9 +1,21 @@
 import { signTtsRequest } from "../../lib/tts-request-attestation";
 import { type Id } from "../_generated/dataModel";
 import { titleToSlug } from "./wikipedia";
-import { addMp3MetadataToBlob } from "../../lib/audio-metadata";
+import { readStoredEdgeSectionAudio } from "../../lib/edge-tts-audio";
+import { addMp3Metadata, addMp3MetadataToBlob } from "../../lib/audio-metadata";
 import { generateTtsAudioWithMetadata } from "../../lib/tts-client";
-import { getTrustedTtsGenerationHeaders } from "../../lib/tts-quota-bypass";
+import {
+  MAX_ARTWORK_IMAGE_BYTES,
+  readBoundedImageBytes,
+} from "../../lib/artwork-image";
+import {
+  createRequestDeadline,
+  runWithAbortSignal,
+} from "../../lib/request-deadline";
+import {
+  getEdgeTtsGenerationHeaders,
+  getTrustedTtsGenerationHeaders,
+} from "../../lib/tts-quota-bypass";
 import type { TtsAiCostSource } from "../../lib/tts-source-attestation";
 import {
   buildArticleNarrationHash,
@@ -11,7 +23,9 @@ import {
   type SectionNarration,
 } from "../../lib/section-narration";
 import {
+  DEFAULT_EDGE_TTS_VOICE,
   doesTtsMetadataMatch,
+  getEdgeTtsProfile,
   getTtsMetadata,
   getTtsProfile,
   isTtsMetadataValid,
@@ -20,6 +34,9 @@ import {
 } from "../../lib/tts-profile";
 
 const TTS_WORDS_PER_SECOND = 2.5;
+export const ARTICLE_AUDIO_TTS_METADATA = getTtsMetadata(
+  getEdgeTtsProfile(DEFAULT_EDGE_TTS_VOICE),
+);
 
 export type ArticleAudioSource = {
   _id: Id<"articles">;
@@ -44,24 +61,11 @@ export type ArticleAudioSection = {
   sourceHash: string;
 };
 
-export type AssembleArticleAudioArgs<TStorageId = string> = {
+type AssemblyOptions<TStorageId> = {
   article: ArticleAudioSource;
   albumTitle: string;
   baseUrl: string;
   aiCostSource: TtsAiCostSource;
-  requestedTtsMetadata?: TtsMetadata;
-  preferredProvider?: TtsProvider;
-  getCachedSectionAudioUrls: (args: {
-    ttsCacheKey: string;
-    sourceHashes: Array<{ sectionKey: string; sourceHash: string }>;
-  }) => Promise<Record<string, string | null | undefined>>;
-  saveSectionAudio: (args: {
-    sectionKey: string;
-    sourceHash: string;
-    blob: Blob;
-    durationSeconds: number;
-    metadata: TtsMetadata;
-  }) => Promise<string>;
   saveCombinedAudio: (args: {
     stream: ReadableStream<Uint8Array>;
     contentType: string;
@@ -75,6 +79,44 @@ export type AssembleArticleAudioArgs<TStorageId = string> = {
     stage: "rendering_audio" | "packaging";
   }) => Promise<void> | void;
 };
+
+type LegacyPlaylistAssemblyArgs<TStorageId> = AssemblyOptions<TStorageId> & {
+  requestedTtsMetadata?: TtsMetadata;
+  preferredProvider?: TtsProvider;
+  getCachedSectionAudioUrls: (args: {
+    ttsCacheKey: string;
+    sourceHashes: Array<{ sectionKey: string; sourceHash: string }>;
+  }) => Promise<Record<string, string | null | undefined>>;
+  saveSectionAudio: (args: {
+    sectionKey: string;
+    sourceHash: string;
+    blob: Blob;
+    durationSeconds: number;
+    metadata: TtsMetadata;
+  }) => Promise<string>;
+};
+
+export type AssembleArticleAudioArgs<TStorageId = string> =
+  AssemblyOptions<TStorageId> & {
+    getCachedSectionAudio: (args: {
+      ttsCacheKey: string;
+      sourceHashes: Array<{ sectionKey: string; sourceHash: string }>;
+    }) => Promise<{
+      urls: Record<string, string>;
+      metadata: Record<string, Partial<TtsMetadata>>;
+      byteLengths: Record<string, number>;
+      storageIds?: Record<string, Id<"_storage">>;
+    }>;
+    saveSectionAudio: (args: {
+      sectionKey: string;
+      sourceHash: string;
+      blob: Blob;
+      durationSeconds: number;
+      metadata: TtsMetadata;
+      expectedExistingStorageId?: Id<"_storage">;
+      signal: AbortSignal;
+    }) => Promise<void>;
+  };
 
 export type AssembleArticleAudioResult<TStorageId = string> = {
   storageId: TStorageId;
@@ -203,34 +245,47 @@ export const fetchArticleArtwork = async ({
     return undefined;
   }
 
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 20_000);
   try {
-    const response = await fetch(
-      `${baseUrl}/api/article/${encodeURIComponent(resolvedSlug)}/artwork`,
-      { cache: "no-store" },
-    );
-    const mimeType = response.headers
-      .get("Content-Type")
-      ?.split(";")[0]
-      ?.trim();
-
-    if (!response.ok || !mimeType?.startsWith("image/")) {
-      return undefined;
-    }
-
-    const data = new Uint8Array(await response.arrayBuffer());
-    if (data.length === 0) return undefined;
-
-    return {
-      data,
-      mimeType,
-      description: title,
-    };
+    return await runWithAbortSignal(controller.signal, async () => {
+      const response = await fetch(
+        `${baseUrl}/api/article/${encodeURIComponent(resolvedSlug)}/artwork`,
+        {
+          cache: "no-store",
+          headers: getEdgeTtsGenerationHeaders(baseUrl),
+          redirect: "error",
+          signal: controller.signal,
+        },
+      );
+      const mimeType = response.headers
+        .get("Content-Type")
+        ?.split(";")[0]
+        ?.trim();
+      if (
+        response.status !== 200 ||
+        !mimeType?.startsWith("image/") ||
+        Number(response.headers.get("Content-Length")) > MAX_ARTWORK_IMAGE_BYTES
+      ) {
+        void response.body?.cancel().catch(() => {});
+        return undefined;
+      }
+      const data = await readBoundedImageBytes(
+        response,
+        MAX_ARTWORK_IMAGE_BYTES,
+        controller,
+      );
+      return data ? { data, mimeType, description: title } : undefined;
+    });
   } catch {
     return undefined;
+  } finally {
+    clearTimeout(timeout);
   }
 };
 
-export const assembleArticleAudio = async <TStorageId = string>({
+// Only the existing playlist worker still uses provider selection.
+export const assembleLegacyPlaylistAudio = async <TStorageId = string>({
   article,
   albumTitle,
   baseUrl,
@@ -241,7 +296,7 @@ export const assembleArticleAudio = async <TStorageId = string>({
   saveSectionAudio,
   saveCombinedAudio,
   onProgress,
-}: AssembleArticleAudioArgs<TStorageId>): Promise<
+}: LegacyPlaylistAssemblyArgs<TStorageId>): Promise<
   AssembleArticleAudioResult<TStorageId>
 > => {
   const sections = getArticleAudioSections(article);
@@ -429,4 +484,178 @@ export const assembleArticleAudio = async <TStorageId = string>({
       : currentTtsMetadata,
     true,
   );
+};
+
+// Resolve and verify a single track on demand. Keep the bytes we checked:
+// a competing cache save can discard our upload in favor of another winner.
+export const assembleArticleAudio = async <TStorageId = string>({
+  article,
+  albumTitle,
+  baseUrl,
+  aiCostSource,
+  getCachedSectionAudio,
+  saveSectionAudio,
+  saveCombinedAudio,
+  onProgress,
+}: AssembleArticleAudioArgs<TStorageId>): Promise<
+  AssembleArticleAudioResult<TStorageId>
+> => {
+  const sections = getArticleAudioSections(article);
+  if (!sections.length) {
+    throw new Error("Article does not contain any narratable source tracks.");
+  }
+  const metadata = ARTICLE_AUDIO_TTS_METADATA;
+  const cached = await getCachedSectionAudio({
+    ttsCacheKey: metadata.ttsCacheKey,
+    sourceHashes: sections.map(({ sectionKey, sourceHash }) => ({
+      sectionKey,
+      sourceHash,
+    })),
+  });
+  const artwork = await fetchArticleArtwork({
+    baseUrl,
+    slug: article.slug,
+    title: article.title,
+  });
+  const tag = addMp3Metadata(new Uint8Array(), {
+    title: article.title,
+    artist: "Curio Garden",
+    album: albumTitle,
+    artwork,
+  });
+  let generatedSectionCount = 0;
+  let reusedSectionCount = 0;
+  const abort = new AbortController();
+  const { signal } = abort;
+  const readSection = async ({
+    sectionKey,
+    text,
+    sourceHash,
+  }: ArticleAudioSection): Promise<Blob> => {
+    const url = cached.urls[sectionKey];
+    const matches = doesTtsMetadataMatch(cached.metadata[sectionKey], metadata);
+    if (url && matches) {
+      const read = createRequestDeadline(
+        30_000,
+        "Section Audio read timed out.",
+        signal,
+      );
+      try {
+        const clip = await runWithAbortSignal(read.signal, async () => {
+          const response = await fetch(url, {
+            cache: "no-store",
+            signal: read.signal,
+          });
+          return await readStoredEdgeSectionAudio(
+            response,
+            cached.byteLengths[sectionKey],
+          );
+        });
+        if (clip) {
+          reusedSectionCount++;
+          return clip;
+        }
+      } finally {
+        read.dispose();
+      }
+    }
+    const generated = await generateTtsAudioWithMetadata(
+      {
+        text,
+        provider: metadata.provider,
+        voiceId: metadata.voiceId,
+        expectedTtsCacheKey: metadata.ttsCacheKey,
+      },
+      {
+        apiBaseUrl: baseUrl,
+        signRequest: signTtsRequest,
+        headers: await getTrustedTtsGenerationHeaders(baseUrl, aiCostSource),
+        signal,
+      },
+    );
+    if (!doesTtsMetadataMatch(generated.metadata, metadata)) {
+      throw new Error("The narrator changed during article assembly.");
+    }
+    const write = createRequestDeadline(
+      30_000,
+      "Section Audio upload timed out.",
+      signal,
+    );
+    try {
+      await runWithAbortSignal(write.signal, () =>
+        saveSectionAudio({
+          sectionKey,
+          sourceHash,
+          blob: generated.blob,
+          durationSeconds: estimateDurationSeconds(text),
+          metadata,
+          expectedExistingStorageId:
+            !url || matches ? cached.storageIds?.[sectionKey] : undefined,
+          signal: write.signal,
+        }),
+      );
+    } finally {
+      write.dispose();
+    }
+    generatedSectionCount++;
+    return generated.blob;
+  };
+
+  let index = 0;
+  let byteLength = tag.byteLength;
+  let finished = false;
+  const stream = new ReadableStream<Uint8Array>(
+    {
+      start(controller) {
+        controller.enqueue(tag);
+      },
+      async pull(controller) {
+        if (index === sections.length) {
+          await onProgress?.({
+            completedSectionCount: index,
+            sectionCount: index,
+            stage: "packaging",
+          });
+          finished = true;
+          controller.close();
+          return;
+        }
+        const clip = await readSection(sections[index]);
+        index += 1;
+        signal.throwIfAborted();
+        await onProgress?.({
+          completedSectionCount: index,
+          sectionCount: sections.length,
+          stage: "rendering_audio",
+        });
+        byteLength += clip.size;
+        controller.enqueue(new Uint8Array(await clip.arrayBuffer()));
+      },
+      cancel(reason) {
+        abort.abort(reason);
+      },
+    },
+    { highWaterMark: 0 },
+  );
+
+  try {
+    const upload = await saveCombinedAudio({
+      stream,
+      contentType: "audio/mpeg",
+    });
+    if (!finished || upload.byteLength !== byteLength) {
+      throw new Error("The article audio upload was incomplete.");
+    }
+    return {
+      ...upload,
+      durationSeconds: estimateDurationSeconds(sections.map((s) => s.text)),
+      sectionCount: sections.length,
+      generatedSectionCount,
+      reusedSectionCount,
+      narrationHash: buildArticleNarrationHash(article),
+      metadata,
+    };
+  } finally {
+    abort.abort();
+  }
 };

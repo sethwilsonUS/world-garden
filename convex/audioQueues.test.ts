@@ -52,38 +52,62 @@ const setup = async () => {
       expectedAccess: userId ? { kind: "owner", userId } : { kind: "guest" },
     });
   };
-  const claimExport = async (
+  const claimExport = (
     exportId: Id<"articleAudioExports">,
-    owner = "worker",
-  ) => {
-    const job = await t.query(
-      internal.articleExports.getArticleAudioExportInternal,
-      { exportId },
-    );
-    if (!job?.requestedTtsMetadata) throw new Error("Missing export metadata");
-    return t.mutation(internal.articleExports.markArticleAudioExportRunning, {
+    owner = "aria:worker",
+  ) =>
+    t.mutation(internal.articleExports.markArticleAudioExportRunning, {
       exportId,
       owner,
-      sectionCount: 1,
-      ttsMetadata: job.requestedTtsMetadata,
     });
-  };
-  const completeExport = async (exportId: Id<"articleAudioExports">) => {
+  const completeExport = async (
+    exportId: Id<"articleAudioExports">,
+    fault?: "missing track" | "wrong voice" | "short upload" | "source changed",
+  ) => {
     const job = await t.query(
       internal.articleExports.getArticleAudioExportInternal,
       { exportId },
     );
     if (!job?.narrationHash || !job.ttsCacheKey)
       throw new Error("Missing export identity");
+    const owner = "aria:worker";
+    if (fault !== "missing track") {
+      await t.mutation(
+        internal.articleExports.updateArticleAudioExportProgress,
+        {
+          exportId,
+          owner,
+          completedSectionCount: job.sectionCount,
+          stage: "packaging",
+        },
+      );
+    }
+    if (fault === "source changed") {
+      await t.run((ctx) =>
+        ctx.db.patch(job.articleId, {
+          summary: "Entirely different narration.",
+        }),
+      );
+    }
     const storageId = await t.run((ctx) =>
-      ctx.storage.store(new Blob(["audio"])),
+      ctx.storage.store(
+        new Blob(["audio"], {
+          type: job.ownerTokenIdentifier
+            ? "application/vnd.curiogarden.account-audio"
+            : "audio/mpeg; curio=article-export",
+        }),
+      ),
     );
     return t.mutation(internal.articleExports.completeArticleAudioExport, {
       exportId,
-      owner: "worker",
+      owner,
       storageId,
-      byteLength: 5,
-      producedTtsCacheKey: job.ttsCacheKey,
+      expectedViewerTokenIdentifier: job.ownerTokenIdentifier,
+      byteLength: fault === "short upload" ? 6 : 5,
+      producedTtsCacheKey:
+        fault === "wrong voice"
+          ? getTtsProfile("openai").ttsCacheKey
+          : job.ttsCacheKey,
       narrationHash: job.narrationHash,
     });
   };
@@ -166,6 +190,274 @@ afterEach(() => {
 });
 
 describe("Article Export queues", () => {
+  it("refuses a stale Marin request without queuing a guest or private export", async () => {
+    const { t, account, articles, immediateWorkers } = await setup();
+    const args = {
+      clientId: "browser-a",
+      articleId: articles[0].articleId,
+      expectedTtsProvider: "openai" as const,
+    };
+    await expect(
+      account().mutation(api.articleExports.startArticleAudioExport, {
+        ...args,
+        expectedAccess: { kind: "owner", userId: "owner-a" },
+      }),
+    ).rejects.toThrow(/refresh/i);
+    await expect(
+      t.mutation(api.articleExports.startArticleAudioExport, {
+        ...args,
+        expectedAccess: { kind: "guest" },
+      }),
+    ).rejects.toThrow(/refresh/i);
+    expect(await immediateWorkers()).toHaveLength(0);
+  });
+
+  it.each(["queued", "running"] as const)(
+    "reuses legacy %s work before capacity and resets it to Aria on the winning claim",
+    async (status) => {
+      const { t, start, account, claimExport } = await setup();
+      const request = (index: number) => start(index, "browser-a", "owner-a");
+      const { exportId } = await request(0);
+      const marin = getTtsMetadata(getTtsProfile("openai"));
+      await t.run((ctx) =>
+        ctx.db.patch(exportId, {
+          status,
+          access: undefined,
+          queueKey: undefined,
+          stage: "packaging",
+          sectionCount: 12,
+          completedSectionCount: 12,
+          ttsProvider: "openai",
+          requestedTtsMetadata: marin,
+          ttsCacheKey: marin.ttsCacheKey,
+          leaseOwner: "legacy",
+          leaseExpiresAt: Date.now(),
+        }),
+      );
+      for (let index = 1; index < 5; index++) await request(index);
+      await expect(start(0, "browser-b", "owner-a")).resolves.toMatchObject({
+        reused: true,
+        exportId,
+        access: "owner",
+      });
+      const claims = await Promise.all([
+        claimExport(exportId, "aria:first"),
+        claimExport(exportId, "aria:second"),
+      ]);
+      expect(claims.filter((claim) => claim.claimed)).toHaveLength(1);
+      const history = await account().query(
+        api.articleExports.getRecentArticleAudioExports,
+        {
+          clientId: "browser-b",
+          expectedAccess: { kind: "owner", userId: "owner-a" },
+          limit: 5,
+        },
+      );
+      expect(history.find((row) => row._id === exportId)).toMatchObject({
+        access: "owner",
+        ttsProvider: "edge",
+        requestedTtsMetadata: { voiceId: "en-US-AriaNeural" },
+        completedSectionCount: 0,
+        sectionCount: 1,
+        stage: "rendering_audio",
+        matchesCurrentRequest: true,
+      });
+    },
+  );
+
+  it("declines an old worker and rejects unclaimed and expired failures", async () => {
+    const { t, start, claimExport } = await setup();
+    const { exportId } = await start(0);
+    const fail = () =>
+      t.mutation(internal.articleExports.failArticleAudioExport, {
+        exportId,
+        owner: "aria:worker",
+        lastError: "Too late",
+      });
+    await expect(fail()).resolves.toEqual({ failed: false });
+    await expect(
+      t.mutation(internal.articleExports.markArticleAudioExportRunning, {
+        exportId,
+        owner: "previous-deployment",
+        sectionCount: 1,
+        ttsMetadata: getTtsMetadata(getTtsProfile("openai")),
+      }),
+    ).resolves.toEqual({ claimed: false });
+    await expect(claimExport(exportId)).resolves.toMatchObject({
+      claimed: true,
+    });
+    const job = await t.query(
+      internal.articleExports.getArticleAudioExportInternal,
+      { exportId },
+    );
+    vi.setSystemTime(job!.leaseExpiresAt!);
+    await expect(fail()).resolves.toEqual({ failed: false });
+    await expect(claimExport(exportId, "aria:new")).resolves.toMatchObject({
+      claimed: true,
+    });
+  });
+
+  it.each([undefined, "future-provider", "openai"])(
+    "fails a legacy ownerless %s head closed and lets the next guest proceed",
+    async (ttsProvider) => {
+      const { t, start, claimExport, immediateWorkers } = await setup();
+      const first = await start(0);
+      const next = await start(1);
+      await t.run((ctx) =>
+        ctx.db.patch(first.exportId, {
+          ttsProvider,
+          access: undefined,
+          requestedTtsMetadata: undefined,
+          ttsCacheKey:
+            ttsProvider === "openai"
+              ? getTtsProfile("openai").ttsCacheKey
+              : undefined,
+        }),
+      );
+      const before = await immediateWorkers();
+      await expect(claimExport(first.exportId)).resolves.toEqual({
+        claimed: false,
+      });
+      expect((await immediateWorkers()).slice(before.length)).toMatchObject([
+        { args: [{ exportId: next.exportId }] },
+      ]);
+      await expect(claimExport(next.exportId)).resolves.toMatchObject({
+        claimed: true,
+      });
+    },
+  );
+
+  it("repairs only stranded queue heads once, even when two scans race", async () => {
+    const { t, start, account, immediateWorkers, claimExport } = await setup();
+    const queued = await start(0);
+    await start(1);
+    const expired = await start(2, "browser-b", "owner-b");
+    const active = await start(3, "browser-c");
+    await claimExport(active.exportId);
+    await start(4, "browser-c");
+    const failed = await start(5, "browser-d");
+    const dismissed = await start(6, "browser-e");
+    await start(7, "browser-f", "owner-a");
+    await account().mutation(api.accountDeletion.initiateAccountDeletion, {
+      clerkUserId: "owner-a",
+    });
+    await t.run(async (ctx) => {
+      await ctx.db.patch(expired.exportId, {
+        status: "running",
+        leaseExpiresAt: undefined,
+        leaseOwner: "lost",
+        queueKey: undefined,
+      });
+      await ctx.db.patch(failed.exportId, { status: "failed" });
+      await ctx.db.patch(dismissed.exportId, { dismissedAt: Date.now() });
+    });
+    const before = await immediateWorkers();
+    const repair = () =>
+      t.mutation(internal.articleExports.recoverArticleAudioExports, {});
+    await Promise.all([repair(), repair()]);
+    const pending = (await immediateWorkers()).slice(before.length);
+    for (const job of pending) {
+      if (
+        job.name ===
+        getFunctionName(internal.articleExports.recoverArticleAudioExports)
+      ) {
+        await t.mutation(
+          internal.articleExports.recoverArticleAudioExports,
+          job.args[0],
+        );
+      }
+    }
+    const woke = (await immediateWorkers())
+      .slice(before.length)
+      .filter(
+        (job) =>
+          job.name ===
+          getFunctionName(internal.articleExports.processArticleAudioExport),
+      );
+    expect(woke.map((job) => job.args[0].exportId)).toEqual([
+      queued.exportId,
+      expired.exportId,
+    ]);
+    const claims = await Promise.all([
+      claimExport(expired.exportId),
+      claimExport(expired.exportId, "aria:other"),
+    ]);
+    expect(claims.filter(({ claimed }) => claimed)).toHaveLength(1);
+  });
+
+  it.each([
+    "missing track",
+    "wrong voice",
+    "short upload",
+    "source changed",
+  ] as const)(
+    "rejects publication after %s while the lease is still active",
+    async (fault) => {
+      const { t, start, claimExport, completeExport } = await setup();
+      const { exportId } = await start(0);
+      await claimExport(exportId);
+      await expect(completeExport(exportId, fault)).resolves.toMatchObject({
+        completed: false,
+      });
+      await expect(
+        t.query(api.articleExports.getArticleAudioExportDownloadIdentity, {
+          exportId,
+        }),
+      ).resolves.toBeNull();
+    },
+  );
+
+  it("only retries the owner’s failed ID explicitly, behind accepted jobs and within capacity", async () => {
+    const { t, account, articles, start, claimExport } = await setup();
+    const { exportId } = await start(0, "browser-a", "owner-a");
+    await claimExport(exportId);
+    await t.mutation(internal.articleExports.failArticleAudioExport, {
+      exportId,
+      owner: "aria:worker",
+      lastError: "Speech failed",
+    });
+    await expect(claimExport(exportId)).resolves.toEqual({ claimed: false });
+    const retry = {
+      clientId: "browser-a",
+      articleId: articles[0].articleId,
+      retryExportId: exportId,
+    };
+    await expect(
+      t.mutation(api.articleExports.startArticleAudioExport, {
+        ...retry,
+        expectedAccess: { kind: "guest" },
+      }),
+    ).rejects.toThrow(/refresh/i);
+    await expect(
+      account("owner-b").mutation(api.articleExports.startArticleAudioExport, {
+        ...retry,
+        expectedAccess: { kind: "owner", userId: "owner-b" },
+      }),
+    ).rejects.toThrow(/refresh/i);
+    const request = () =>
+      account().mutation(api.articleExports.startArticleAudioExport, {
+        ...retry,
+        clientId: "browser-b",
+        expectedAccess: { kind: "owner", userId: "owner-a" },
+      });
+    const ahead = await start(1, "browser-a", "owner-a");
+    for (let i = 2; i <= 5; i++) await start(i, "browser-a", "owner-a");
+    await expect(request()).rejects.toThrow(/queue is full/i);
+    await account().mutation(api.articleExports.dismissArticleAudioExport, {
+      exportId: ahead.exportId,
+      clientId: "browser-a",
+      expectedAccess: { kind: "owner", userId: "owner-a" },
+    });
+    for (const response of await Promise.all([request(), request()])) {
+      expect(response).toMatchObject({
+        exportId,
+        access: "owner",
+        status: "queued",
+      });
+    }
+    await expect(claimExport(exportId)).resolves.toEqual({ claimed: false });
+  });
+
   it("admits only one concurrent request for the fifth slot, then reuses a duplicate", async () => {
     const { start } = await setup();
     const first = await start(0);
@@ -206,20 +498,20 @@ describe("Article Export queues", () => {
     await expect(claimExport(second.exportId)).resolves.toEqual({
       claimed: false,
     });
-    await expect(claimExport(first.exportId)).resolves.toEqual({
+    await expect(claimExport(first.exportId)).resolves.toMatchObject({
       claimed: true,
     });
     await expect(claimExport(second.exportId)).resolves.toEqual({
       claimed: false,
     });
     const independent = await start(0, "browser-a", "owner-b");
-    await expect(claimExport(independent.exportId)).resolves.toEqual({
+    await expect(claimExport(independent.exportId)).resolves.toMatchObject({
       claimed: true,
     });
     await expect(completeExport(first.exportId)).resolves.toEqual({
       completed: true,
     });
-    await expect(claimExport(second.exportId)).resolves.toEqual({
+    await expect(claimExport(second.exportId)).resolves.toMatchObject({
       claimed: true,
     });
   });
@@ -249,15 +541,15 @@ describe("Article Export queues", () => {
         args: [{ exportId: expired.exportId }],
       },
     ]);
-    await expect(claimExport(expired.exportId, "replacement")).resolves.toEqual(
-      {
-        claimed: true,
-      },
-    );
+    await expect(
+      claimExport(expired.exportId, "aria:replacement"),
+    ).resolves.toMatchObject({
+      claimed: true,
+    });
     await expect(
       t.mutation(internal.articleExports.updateArticleAudioExportProgress, {
         exportId: expired.exportId,
-        owner: "worker",
+        owner: "aria:worker",
         completedSectionCount: 1,
         stage: "packaging",
       }),
@@ -278,7 +570,7 @@ describe("Article Export queues", () => {
     await expect(claimExport(expired.exportId)).resolves.toEqual({
       claimed: false,
     });
-    await expect(claimExport(first.exportId)).resolves.toEqual({
+    await expect(claimExport(first.exportId)).resolves.toMatchObject({
       claimed: true,
     });
     const before = await immediateWorkers();
@@ -290,7 +582,7 @@ describe("Article Export queues", () => {
     expect((await immediateWorkers()).slice(before.length)).toMatchObject([
       { args: [{ exportId: expired.exportId }] },
     ]);
-    await expect(claimExport(expired.exportId)).resolves.toEqual({
+    await expect(claimExport(expired.exportId)).resolves.toMatchObject({
       claimed: true,
     });
   });
@@ -319,7 +611,7 @@ describe("Article Export queues", () => {
       expectedAccess: { kind: "guest" },
     });
     await expect(start(5)).resolves.toMatchObject({ status: "queued" });
-    await expect(claimExport(second.exportId)).resolves.toEqual({
+    await expect(claimExport(second.exportId)).resolves.toMatchObject({
       claimed: true,
     });
     await expect(completeExport(first.exportId)).resolves.toMatchObject({

@@ -3,6 +3,7 @@ import type { UserIdentity } from "convex/server";
 import { internal } from "./_generated/api";
 import { type Doc, type Id } from "./_generated/dataModel";
 import {
+  type MutationCtx,
   type QueryCtx,
   internalAction,
   internalMutation,
@@ -13,6 +14,7 @@ import {
 import { TTS_NORM_VERSION } from "../lib/tts-normalize";
 import { titleToSlug } from "./lib/wikipedia";
 import {
+  ARTICLE_AUDIO_TTS_METADATA,
   assembleArticleAudio,
   getArticleAudioSections,
   type ArticleAudioSource,
@@ -23,15 +25,15 @@ import {
 } from "./lib/storageUpload";
 import {
   buildTtsCacheKey,
-  getTtsMetadata,
-  getTtsProfile,
-  isTtsMetadataValid,
-  type TtsMetadata,
+  doesTtsMetadataMatch,
   type TtsProvider,
 } from "../lib/tts-profile";
 import { buildArticleNarrationHash } from "../lib/section-narration";
 import { getAudioGenerationBaseUrl } from "../lib/audio-generation-url";
-import { getCombinedAudioStorageContentType } from "../lib/account-owned-audio-storage";
+import {
+  GUEST_ARTICLE_EXPORT_CONTENT_TYPE,
+  getCombinedAudioStorageContentType,
+} from "../lib/account-owned-audio-storage";
 import { createAudioCacheLedgerAssetKey } from "../lib/audio-cache-ledger-key";
 import {
   ARTICLE_AUDIO_EXPORT_READ_ATTESTATION_SCOPE,
@@ -46,6 +48,7 @@ import {
 import {
   deleteAccountOwnedStorageForCtx,
   hasAccountOwnedAudioStorageMarkerForCtx,
+  isPublishedArticleAudioForCtx,
   registerAccountOwnedStorageForCtx,
 } from "./lib/accountOwnedStorage";
 import {
@@ -96,9 +99,6 @@ const serverAttestationValidator = v.object({
   signature: v.string(),
 });
 
-export const isRequestedTtsMetadataValid = (metadata: TtsMetadata): boolean =>
-  isTtsMetadataValid(metadata);
-
 export const normalizeRecentArticleAudioExportLimit = (
   value?: number,
 ): number => {
@@ -110,16 +110,6 @@ export const normalizeRecentArticleAudioExportLimit = (
     Math.min(Math.trunc(value), MAX_RECENT_ARTICLE_AUDIO_EXPORT_LIMIT),
   );
 };
-
-export const resolveRequestedArticleExportTtsMetadata = (
-  metadata: TtsMetadata | undefined,
-  preferredProvider?: TtsProvider,
-): TtsMetadata =>
-  metadata &&
-  isTtsMetadataValid(metadata) &&
-  (preferredProvider == null || metadata.provider === preferredProvider)
-    ? metadata
-    : getTtsMetadata(getTtsProfile(preferredProvider));
 
 type ArticleAudioExportQueueRecord = {
   clientId: string;
@@ -157,10 +147,6 @@ type ArticleAudioExportAccessRecord = Partial<
     | "ownerTokenIdentifier"
   >
 >;
-
-export const getArticleAudioExportProvider = (
-  isAuthenticated: boolean,
-): TtsProvider => (isAuthenticated ? "openai" : "edge");
 
 export const normalizeArticleAudioExportProvider = (
   provider: string | undefined,
@@ -241,6 +227,7 @@ export const getArticleExportSections = getArticleAudioSections;
 type ReusableArticleAudioExport = {
   status: string;
   updatedAt: number;
+  leaseExpiresAt?: number;
   dismissedAt?: number;
   producedTtsCacheKey?: string;
   ttsCacheKey?: string;
@@ -265,9 +252,14 @@ export const isArticleAudioExportReusable = (
   narrationHash: string,
 ): boolean =>
   record.narrationHash === narrationHash &&
+  // Unclaimed and expired work always restarts in Aria, even when the
+  // original request was for another voice. Leave live legacy workers alone.
   (record.status === "ready"
-    ? (record.producedTtsCacheKey ?? record.ttsCacheKey)
-    : record.ttsCacheKey) === ttsCacheKey;
+    ? (record.producedTtsCacheKey ?? record.ttsCacheKey) === ttsCacheKey
+    : record.status === "queued" ||
+      (record.status === "running" &&
+        (record.leaseExpiresAt ?? 0) <= Date.now()) ||
+      record.ttsCacheKey === ttsCacheKey);
 
 export const findReusableArticleAudioExport = <
   TRecord extends ReusableArticleAudioExport,
@@ -285,7 +277,11 @@ export const findReusableArticleAudioExport = <
           record.status === "running" ||
           record.status === "ready"),
     )
-    .sort((a, b) => b.updatedAt - a.updatedAt)[0];
+    .sort(
+      (a, b) =>
+        Number(b.status === "ready") - Number(a.status === "ready") ||
+        b.updatedAt - a.updatedAt,
+    )[0];
 
 // Deliberately omit queue and storage identifiers, lease details, and raw
 // worker errors. Packaging errors can include a storage URL.
@@ -345,9 +341,7 @@ export const getRecentArticleAudioExports = query({
     );
 
     const limit = normalizeRecentArticleAudioExportLimit(args.limit);
-    const activeKey = getTtsProfile(
-      getArticleAudioExportProvider(!!identity),
-    ).ttsCacheKey;
+    const activeKey = ARTICLE_AUDIO_TTS_METADATA.ttsCacheKey;
     const recent = [];
     for (const record of accessibleRecords) {
       const article = await ctx.db.get(record.articleId);
@@ -586,10 +580,25 @@ const getExportQueueState = async (
   return { head: head ?? null, busyUntil: null };
 };
 
+const wakeExportQueue = async (
+  ctx: MutationCtx,
+  scope: ArticleAudioExportQueueRecord,
+) => {
+  const { head } = await getExportQueueState(ctx, scope);
+  if (head) {
+    await ctx.scheduler.runAfter(
+      0,
+      internal.articleExports.processArticleAudioExport,
+      { exportId: head._id },
+    );
+  }
+};
+
 export const startArticleAudioExport = mutation({
   args: {
     clientId: v.string(),
     articleId: v.id("articles"),
+    retryExportId: v.optional(v.id("articleAudioExports")),
     // Validate older tabs too, so the mutation can return a refresh instruction.
     expectedAccess: v.optional(expectedAccessValidator),
     expectedTtsProvider: v.optional(
@@ -612,9 +621,9 @@ export const startArticleAudioExport = mutation({
       throw new Error("Article not found");
     }
 
-    const ttsProvider = getArticleAudioExportProvider(
-      ownerTokenIdentifier != null,
-    );
+    const requestedTtsMetadata = ARTICLE_AUDIO_TTS_METADATA;
+    const { provider: ttsProvider, ttsCacheKey: activeTtsCacheKey } =
+      requestedTtsMetadata;
     if (
       args.expectedTtsProvider != null &&
       args.expectedTtsProvider !== ttsProvider
@@ -626,8 +635,6 @@ export const startArticleAudioExport = mutation({
       ttsProvider,
       ownerTokenIdentifier,
     });
-    const requestedTtsMetadata = getTtsMetadata(getTtsProfile(ttsProvider));
-    const activeTtsCacheKey = requestedTtsMetadata.ttsCacheKey;
     const narrationHash = buildArticleNarrationHash(article);
     const now = Date.now();
     const exports = ctx.db.query("articleAudioExports");
@@ -640,12 +647,23 @@ export const startArticleAudioExport = mutation({
       : exports.withIndex("by_clientId_articleId", (q) =>
           q.eq("clientId", args.clientId).eq("articleId", args.articleId),
         );
+    const accessible = (await candidates.collect()).filter(
+      (record) =>
+        record.ownerTokenIdentifier === ownerTokenIdentifier &&
+        canAccessArticleAudioExport(record, ownerTokenIdentifier ?? null),
+    );
+    const retry = args.retryExportId
+      ? accessible.find(
+          (record) =>
+            record._id === args.retryExportId &&
+            record.dismissedAt == null &&
+            record.narrationHash === narrationHash,
+        )
+      : undefined;
+    if (args.retryExportId && !retry) throw new ConvexError(ACCESS_CHANGED);
+
     const existing = findReusableArticleAudioExport(
-      (await candidates.collect()).filter(
-        (record) =>
-          record.ownerTokenIdentifier === ownerTokenIdentifier &&
-          canAccessArticleAudioExport(record, ownerTokenIdentifier ?? null),
-      ),
+      accessible,
       activeTtsCacheKey,
       narrationHash,
     );
@@ -673,14 +691,10 @@ export const startArticleAudioExport = mutation({
       };
     }
 
-    const sectionCount = getArticleExportSections({
-      _id: article._id,
-      title: article.title,
-      slug: article.slug,
-      summary: article.summary,
-      thumbnailUrl: article.thumbnailUrl,
-      sections: article.sections,
-    }).length;
+    if (retry && retry.status !== "failed")
+      throw new ConvexError(ACCESS_CHANGED);
+    const sectionCount = getArticleExportSections(article).length;
+    let queuedAt = now;
 
     if (sectionCount > 0) {
       const scope = { clientId: args.clientId, ownerTokenIdentifier };
@@ -688,6 +702,11 @@ export const startArticleAudioExport = mutation({
         activeExports(ctx, scope, "queued").take(AUDIO_QUEUE_CAPACITY),
         activeExports(ctx, scope, "running").take(AUDIO_QUEUE_CAPACITY),
       ]);
+      // A retry retains its old Convex creation time, so a millisecond tie
+      // would otherwise let it jump ahead of an already accepted request.
+      for (const job of [...queued, ...running]) {
+        queuedAt = Math.max(queuedAt, job.createdAt + (retry ? 1 : 0));
+      }
       if (queued.length + running.length >= AUDIO_QUEUE_CAPACITY) {
         throw new ConvexError(
           `Your article export queue is full. Up to ${AUDIO_QUEUE_CAPACITY} exports can be queued or running. Try again when one finishes.`,
@@ -695,7 +714,7 @@ export const startArticleAudioExport = mutation({
       }
     }
 
-    const exportId = await ctx.db.insert("articleAudioExports", {
+    const request = {
       clientId: args.clientId,
       articleId: args.articleId,
       slug: article.slug ?? titleToSlug(article.title),
@@ -715,9 +734,21 @@ export const startArticleAudioExport = mutation({
         sectionCount > 0
           ? undefined
           : "Article does not contain any narratable source tracks.",
-      createdAt: now,
+      createdAt: queuedAt,
       updatedAt: now,
-    });
+    } as const;
+    // Explicit Retry reserves a new place in line but keeps the original ID.
+    const exportId =
+      retry?._id ?? (await ctx.db.insert("articleAudioExports", request));
+    if (retry) {
+      await ctx.db.patch(exportId, {
+        ...request,
+        producedTtsCacheKey: undefined,
+        recoveryWorkerId: undefined,
+        leaseOwner: undefined,
+        leaseExpiresAt: undefined,
+      });
+    }
 
     if (sectionCount > 0) {
       await ctx.scheduler.runAfter(
@@ -773,15 +804,7 @@ export const dismissArticleAudioExport = mutation({
       leaseExpiresAt: undefined,
     });
     if (record.status === "running" || record.status === "queued") {
-      // A later worker might already have yielded to the dismissed head.
-      const { head } = await getExportQueueState(ctx, record);
-      if (head) {
-        await ctx.scheduler.runAfter(
-          0,
-          internal.articleExports.processArticleAudioExport,
-          { exportId: head._id },
-        );
-      }
+      await wakeExportQueue(ctx, record);
     }
 
     return { dismissed: true };
@@ -829,83 +852,155 @@ export const getNextQueuedArticleAudioExportForQueue = internalQuery({
     ) {
       return null;
     }
-    const { head } = await getExportQueueState(ctx, scope, args.excludeExportId);
+    const { head } = await getExportQueueState(
+      ctx,
+      scope,
+      args.excludeExportId,
+    );
     return head;
   },
 });
+
+// Invoke with {} once at cutover. The periodic pass also covers an action
+// lost before it could claim work or a watchdog that ran before a renewal.
+export const recoverArticleAudioExports = internalMutation({
+  args: {
+    status: v.optional(v.union(v.literal("queued"), v.literal("running"))),
+    cursor: v.optional(v.string()),
+  },
+  async handler(ctx, { status = "queued", cursor }) {
+    const now = Date.now();
+    const page = await ctx.db
+      .query("articleAudioExports")
+      .withIndex("by_recovery", (q) => {
+        const active = q.eq("status", status).eq("dismissedAt", undefined);
+        return status === "running"
+          ? active.lte("leaseExpiresAt", now)
+          : active;
+      })
+      .paginate({ numItems: 32, cursor: cursor ?? null });
+
+    let scheduled = 0;
+    for (const record of page.page) {
+      if (
+        record.ownerTokenIdentifier &&
+        (await isViewerAccountDeletionActiveForCtx(
+          ctx,
+          record.ownerTokenIdentifier,
+        ))
+      )
+        continue;
+      const { head } = await getExportQueueState(ctx, record);
+      if (head?._id !== record._id) continue;
+      if (record.recoveryWorkerId) {
+        const worker = await ctx.db.system.get(
+          "_scheduled_functions",
+          record.recoveryWorkerId,
+        );
+        if (
+          worker?.state.kind === "pending" ||
+          worker?.state.kind === "inProgress"
+        )
+          continue;
+      }
+      const recoveryWorkerId = await ctx.scheduler.runAfter(
+        0,
+        internal.articleExports.processArticleAudioExport,
+        { exportId: record._id },
+      );
+      await ctx.db.patch(record._id, { recoveryWorkerId });
+      scheduled++;
+    }
+    if (!page.isDone || status === "queued") {
+      await ctx.scheduler.runAfter(
+        0,
+        internal.articleExports.recoverArticleAudioExports,
+        page.isDone
+          ? { status: "running" }
+          : { status, cursor: page.continueCursor },
+      );
+    }
+    return { scanned: page.page.length, scheduled };
+  },
+});
+
+const ARIA_LEASE_PREFIX = "aria:";
 
 export const markArticleAudioExportRunning = internalMutation({
   args: {
     exportId: v.id("articleAudioExports"),
     owner: v.string(),
-    sectionCount: v.number(),
-    ttsMetadata: ttsMetadataValidator,
+    // A preceding deployment may still have an action waiting to claim.
+    sectionCount: v.optional(v.number()),
+    ttsMetadata: v.optional(ttsMetadataValidator),
   },
   async handler(ctx, args) {
+    const declined = { claimed: false } as const;
+    if (!args.owner.startsWith(ARIA_LEASE_PREFIX)) return declined;
     const record = await ctx.db.get(args.exportId);
+    const now = Date.now();
     if (
       !record ||
       record.dismissedAt != null ||
       record.status === "ready" ||
-      record.status === "failed"
+      record.status === "failed" ||
+      (record.status === "running" && (record.leaseExpiresAt ?? 0) > now) ||
+      (record.ownerTokenIdentifier &&
+        (await isViewerAccountDeletionActiveForCtx(
+          ctx,
+          record.ownerTokenIdentifier,
+        )))
     ) {
-      return { claimed: false };
-    }
-    if (
-      record.ownerTokenIdentifier &&
-      (await isViewerAccountDeletionActiveForCtx(
-        ctx,
-        record.ownerTokenIdentifier,
-      ))
-    ) {
-      return { claimed: false };
+      return declined;
     }
 
-    const now = Date.now();
-    const scheduleRetryAt = async (leaseExpiresAt: number) => {
-      await ctx.scheduler.runAfter(
-        Math.max(0, leaseExpiresAt - now) +
-          ARTICLE_AUDIO_EXPORT_WATCHDOG_GRACE_MS,
-        internal.articleExports.processArticleAudioExport,
-        { exportId: args.exportId },
-      );
-    };
-
-    if (record.status === "running" && (record.leaseExpiresAt ?? 0) > now) {
-      await scheduleRetryAt(record.leaseExpiresAt!);
-      return { claimed: false };
-    }
-
-    if (record.status !== "queued" && record.status !== "running") {
-      return { claimed: false };
-    }
-
-    const queueKey = record.queueKey ?? getArticleAudioExportQueueKey(record);
-    const { head, busyUntil } = await getExportQueueState(ctx, record);
-    if (busyUntil != null) {
-      await scheduleRetryAt(busyUntil);
-      return { claimed: false };
-    }
-
-    if (!head) return { claimed: false };
+    const { head } = await getExportQueueState(ctx, record);
+    if (!head) return declined;
     if (head._id !== args.exportId) {
       await ctx.scheduler.runAfter(
         0,
         internal.articleExports.processArticleAudioExport,
         { exportId: head._id },
       );
-      return { claimed: false };
+      return declined;
     }
 
+    // Resolve access against the original voice and ownership before changing
+    // anything. An unknown ownerless job must never turn into a guest file.
+    const access = authorizedExportAccess(
+      record,
+      record.ownerTokenIdentifier ?? null,
+    );
+    const article = access ? await ctx.db.get(record.articleId) : null;
+    const sectionCount = article ? getArticleExportSections(article).length : 0;
+    if (!access || !article || !sectionCount) {
+      await ctx.db.patch(args.exportId, {
+        status: "failed",
+        stage: undefined,
+        leaseOwner: undefined,
+        leaseExpiresAt: undefined,
+        lastError: !access
+          ? ACCESS_CHANGED
+          : "Article narration is unavailable.",
+        updatedAt: now,
+      });
+      await wakeExportQueue(ctx, record);
+      return declined;
+    }
     await ctx.db.patch(args.exportId, {
       status: "running",
       stage: "rendering_audio",
-      queueKey,
-      sectionCount: args.sectionCount,
+      access,
+      queueKey: getArticleAudioExportQueueKey(record),
+      sectionCount,
       completedSectionCount: 0,
-      requestedTtsMetadata: args.ttsMetadata,
-      ttsCacheKey: args.ttsMetadata.ttsCacheKey,
+      narrationHash: buildArticleNarrationHash(article),
+      ttsProvider: ARTICLE_AUDIO_TTS_METADATA.provider,
+      requestedTtsMetadata: ARTICLE_AUDIO_TTS_METADATA,
+      ttsCacheKey: ARTICLE_AUDIO_TTS_METADATA.ttsCacheKey,
+      producedTtsCacheKey: undefined,
       lastError: undefined,
+      recoveryWorkerId: undefined,
       leaseOwner: args.owner,
       leaseExpiresAt: now + ARTICLE_AUDIO_EXPORT_LEASE_MS,
       updatedAt: now,
@@ -915,8 +1010,11 @@ export const markArticleAudioExportRunning = internalMutation({
       internal.articleExports.processArticleAudioExport,
       { exportId: args.exportId },
     );
-
-    return { claimed: true };
+    return {
+      claimed: true as const,
+      article: { ...article, slug: article.slug ?? record.slug },
+      ownerTokenIdentifier: record.ownerTokenIdentifier,
+    };
   },
 });
 
@@ -957,6 +1055,16 @@ export const updateArticleAudioExportProgress = internalMutation({
       return { updated: false };
     }
 
+    if (
+      args.stage === "queued" ||
+      !Number.isSafeInteger(args.completedSectionCount) ||
+      args.completedSectionCount < record.completedSectionCount ||
+      args.completedSectionCount > record.sectionCount ||
+      (args.stage === "packaging" &&
+        args.completedSectionCount !== record.sectionCount)
+    )
+      return { updated: false };
+
     await ctx.db.patch(args.exportId, {
       status: "running",
       stage: args.stage,
@@ -982,6 +1090,12 @@ export const completeArticleAudioExport = internalMutation({
     const record = await ctx.db.get(args.exportId);
     const now = Date.now();
 
+    if (
+      record?.storageId !== args.storageId &&
+      (await isPublishedArticleAudioForCtx(ctx, args.storageId))
+    ) {
+      return { completed: false };
+    }
     if (!record) {
       await deleteAccountOwnedStorageForCtx(
         ctx,
@@ -1014,20 +1128,7 @@ export const completeArticleAudioExport = internalMutation({
       record.narrationHash === args.narrationHash &&
       record.completedSectionCount === record.sectionCount;
 
-    if (exactDuplicate) {
-      if (record.ownerTokenIdentifier) {
-        const registration = await registerAccountOwnedStorageForCtx(ctx, {
-          viewerTokenIdentifier: record.ownerTokenIdentifier,
-          storageId: args.storageId,
-          kind: "article_audio_export",
-          parentId: String(args.exportId),
-        });
-        if (!registration.registered) {
-          return { completed: false };
-        }
-      }
-      return { completed: true };
-    }
+    if (exactDuplicate) return { completed: true };
 
     if (!hasActiveExportLease(record, args.owner, now)) {
       if (record.storageId !== args.storageId) {
@@ -1039,6 +1140,40 @@ export const completeArticleAudioExport = internalMutation({
         return { completed: false, uploadAlreadyDiscarded: true };
       }
       return { completed: false };
+    }
+
+    // A previous deployment can finish only its already-live lease. A new
+    // worker must have packaged the exact recording selected at claim time.
+    if (args.owner.startsWith(ARIA_LEASE_PREFIX)) {
+      const article = await ctx.db.get(record.articleId);
+      const upload = await ctx.db.system.get("_storage", args.storageId);
+      if (
+        !article ||
+        !upload ||
+        upload.size !== args.byteLength ||
+        upload.contentType !==
+          getCombinedAudioStorageContentType(
+            GUEST_ARTICLE_EXPORT_CONTENT_TYPE,
+            record.ownerTokenIdentifier !== undefined,
+          ) ||
+        args.byteLength <= 0 ||
+        record.stage !== "packaging" ||
+        record.sectionCount <= 0 ||
+        record.completedSectionCount !== record.sectionCount ||
+        record.ownerTokenIdentifier !== args.expectedViewerTokenIdentifier ||
+        !authorizedExportAccess(
+          record,
+          args.expectedViewerTokenIdentifier ?? null,
+        ) ||
+        !doesTtsMetadataMatch(
+          record.requestedTtsMetadata,
+          ARTICLE_AUDIO_TTS_METADATA,
+        ) ||
+        args.producedTtsCacheKey !== ARTICLE_AUDIO_TTS_METADATA.ttsCacheKey ||
+        record.narrationHash !== args.narrationHash ||
+        buildArticleNarrationHash(article) !== args.narrationHash
+      )
+        return { completed: false };
     }
 
     if (record.ownerTokenIdentifier) {
@@ -1065,6 +1200,7 @@ export const completeArticleAudioExport = internalMutation({
       leaseExpiresAt: undefined,
       updatedAt: now,
     });
+    await wakeExportQueue(ctx, record);
     return { completed: true };
   },
 });
@@ -1077,7 +1213,10 @@ export const discardArticleAudioExportUpload = internalMutation({
   },
   async handler(ctx, args) {
     const record = await ctx.db.get(args.exportId);
-    if (record?.storageId === args.storageId) {
+    if (
+      record?.storageId === args.storageId ||
+      (await isPublishedArticleAudioForCtx(ctx, args.storageId))
+    ) {
       return { discarded: false, referenced: true };
     }
 
@@ -1107,6 +1246,9 @@ export const registerArticleAudioExportUpload = internalMutation({
   async handler(ctx, args) {
     const record = await ctx.db.get(args.exportId);
     const now = Date.now();
+    if (await isPublishedArticleAudioForCtx(ctx, args.storageId)) {
+      return { registered: false };
+    }
     if (!record || !hasActiveExportLease(record, args.owner, now)) {
       if (record?.storageId !== args.storageId) {
         await deleteAccountOwnedStorageForCtx(
@@ -1149,15 +1291,7 @@ export const failArticleAudioExport = internalMutation({
   async handler(ctx, args) {
     const record = await ctx.db.get(args.exportId);
     const now = Date.now();
-    if (
-      !record ||
-      record.dismissedAt != null ||
-      record.status === "ready" ||
-      record.status === "failed" ||
-      (record.status === "running" &&
-        record.leaseOwner !== args.owner &&
-        (record.leaseExpiresAt ?? 0) > now)
-    ) {
+    if (!record || !hasActiveExportLease(record, args.owner, now)) {
       return { failed: false };
     }
     if (
@@ -1178,6 +1312,7 @@ export const failArticleAudioExport = internalMutation({
       leaseExpiresAt: undefined,
       updatedAt: now,
     });
+    await wakeExportQueue(ctx, record);
     return { failed: true };
   },
 });
@@ -1194,118 +1329,13 @@ export const processArticleAudioExport = internalAction({
       getAudioGenerationBaseUrl(),
       args.baseUrl,
     );
-    const scheduleNextQueuedExport = async (
-      queueKey: string,
-      legacyClientId: string,
-    ) => {
-      const nextQueued = await ctx.runQuery(
-        internal.articleExports.getNextQueuedArticleAudioExportForQueue,
-        {
-          queueKey,
-          legacyClientId,
-          excludeExportId: args.exportId,
-        },
-      );
-
-      if (!nextQueued) return;
-
-      await ctx.scheduler.runAfter(
-        0,
-        internal.articleExports.processArticleAudioExport,
-        {
-          exportId: nextQueued._id,
-        },
-      );
-    };
-
-    const record = await ctx.runQuery(
-      internal.articleExports.getArticleAudioExportInternal,
-      {
-        exportId: args.exportId,
-      },
-    );
-
-    if (
-      !record ||
-      record.dismissedAt != null ||
-      record.status === "ready" ||
-      record.status === "failed"
-    ) {
-      return;
-    }
-    const queueKey = record.queueKey ?? getArticleAudioExportQueueKey(record);
-    const owner = crypto.randomUUID();
-    const ttsProvider = normalizeArticleAudioExportProvider(record.ttsProvider);
-
-    if (!ttsProvider) {
-      const failure = await ctx.runMutation(
-        internal.articleExports.failArticleAudioExport,
-        {
-          exportId: args.exportId,
-          owner,
-          lastError: "Audio voice provider is missing or unsupported.",
-        },
-      );
-      if (failure.failed) {
-        await scheduleNextQueuedExport(queueKey, record.clientId);
-      }
-      return;
-    }
-
-    const article = await ctx.runQuery(
-      internal.articleExports.getArticleExportSource,
-      {
-        articleId: record.articleId,
-      },
-    );
-
-    if (!article) {
-      const failure = await ctx.runMutation(
-        internal.articleExports.failArticleAudioExport,
-        {
-          exportId: args.exportId,
-          owner,
-          lastError: "Article not found.",
-        },
-      );
-      if (failure.failed) {
-        await scheduleNextQueuedExport(queueKey, record.clientId);
-      }
-      return;
-    }
-
-    const sections = getArticleExportSections(article);
-    if (sections.length === 0) {
-      const failure = await ctx.runMutation(
-        internal.articleExports.failArticleAudioExport,
-        {
-          exportId: args.exportId,
-          owner,
-          lastError: "Article does not contain any narratable source tracks.",
-        },
-      );
-      if (failure.failed) {
-        await scheduleNextQueuedExport(queueKey, record.clientId);
-      }
-      return;
-    }
-
-    const requestedTtsMetadata = resolveRequestedArticleExportTtsMetadata(
-      record.requestedTtsMetadata,
-      ttsProvider,
-    );
+    const owner = ARIA_LEASE_PREFIX + crypto.randomUUID();
     const claim = await ctx.runMutation(
       internal.articleExports.markArticleAudioExportRunning,
-      {
-        exportId: args.exportId,
-        owner,
-        sectionCount: sections.length,
-        ttsMetadata: requestedTtsMetadata,
-      },
+      { exportId: args.exportId, owner },
     );
-    if (!claim.claimed) {
-      return;
-    }
+    if (!claim.claimed) return;
+    const { article, ownerTokenIdentifier } = claim;
 
     let uploadedCombinedStorageId: Id<"_storage"> | null = null;
     const discardCombinedUpload = async () => {
@@ -1316,9 +1346,9 @@ export const processArticleAudioExport = internalAction({
           {
             exportId: args.exportId,
             storageId: uploadedCombinedStorageId,
-            ...(record.ownerTokenIdentifier
+            ...(ownerTokenIdentifier
               ? {
-                  expectedViewerTokenIdentifier: record.ownerTokenIdentifier,
+                  expectedViewerTokenIdentifier: ownerTokenIdentifier,
                 }
               : {}),
           },
@@ -1345,16 +1375,11 @@ export const processArticleAudioExport = internalAction({
 
     try {
       const result = await assembleArticleAudio({
-        preferredProvider: ttsProvider,
         aiCostSource: "article_audio_export",
-        article: {
-          ...article,
-          slug: article.slug ?? record.slug,
-        },
+        article,
         albumTitle: "Curio Garden Article Audio",
         baseUrl,
-        requestedTtsMetadata,
-        getCachedSectionAudioUrls: async ({ ttsCacheKey, sourceHashes }) => {
+        getCachedSectionAudio: async ({ ttsCacheKey, sourceHashes }) => {
           const cachedAudio = await ctx.runQuery(
             internal.audio.getAllSectionAudioInternal,
             {
@@ -1364,7 +1389,7 @@ export const processArticleAudioExport = internalAction({
               sourceHashes,
             },
           );
-          return cachedAudio.urls;
+          return cachedAudio;
         },
         saveSectionAudio: async ({
           sectionKey,
@@ -1372,6 +1397,8 @@ export const processArticleAudioExport = internalAction({
           blob,
           durationSeconds,
           metadata,
+          expectedExistingStorageId,
+          signal,
         }) => {
           const ledgerAssetKey = createAudioCacheLedgerAssetKey();
           let storageId: Id<"_storage">;
@@ -1380,7 +1407,11 @@ export const processArticleAudioExport = internalAction({
               internal.audio.generateUploadUrlInternal,
               {},
             );
-            storageId = await uploadBlobToConvexStorage(uploadUrl, blob);
+            storageId = await uploadBlobToConvexStorage(
+              uploadUrl,
+              blob,
+              signal,
+            );
             await ctx.runMutation(
               internal.audio.saveSectionAudioRecordInternal,
               {
@@ -1395,9 +1426,10 @@ export const processArticleAudioExport = internalAction({
                 voiceId: metadata.voiceId,
                 promptVersion: metadata.promptVersion,
                 durationSeconds,
+                byteLength: blob.size,
+                expectedExistingStorageId,
                 ...(ledgerAssetKey
                   ? {
-                      byteLength: blob.size,
                       ledgerAssetKey,
                       ledgerSource: "article_audio_export" as const,
                     }
@@ -1414,13 +1446,8 @@ export const processArticleAudioExport = internalAction({
             }
             throw error;
           }
-          const storageUrl = await ctx.storage.getUrl(storageId);
-          if (!storageUrl) {
-            throw new Error("Stored section audio URL could not be resolved.");
-          }
-          return storageUrl;
         },
-        saveCombinedAudio: async ({ stream, contentType }) => {
+        saveCombinedAudio: async ({ stream }) => {
           const uploadUrl = await ctx.runMutation(
             internal.audio.generateUploadUrlInternal,
             {},
@@ -1429,8 +1456,8 @@ export const processArticleAudioExport = internalAction({
             uploadUrl,
             stream,
             getCombinedAudioStorageContentType(
-              contentType,
-              record.ownerTokenIdentifier !== undefined,
+              GUEST_ARTICLE_EXPORT_CONTENT_TYPE,
+              ownerTokenIdentifier !== undefined,
             ),
           );
           uploadedCombinedStorageId = upload.storageId;
@@ -1472,9 +1499,9 @@ export const processArticleAudioExport = internalAction({
               exportId: args.exportId,
               owner,
               storageId: result.storageId,
-              ...(record.ownerTokenIdentifier
+              ...(ownerTokenIdentifier
                 ? {
-                    expectedViewerTokenIdentifier: record.ownerTokenIdentifier,
+                    expectedViewerTokenIdentifier: ownerTokenIdentifier,
                   }
                 : {}),
               byteLength: result.byteLength,
@@ -1508,34 +1535,20 @@ export const processArticleAudioExport = internalAction({
           uploadedCombinedStorageId = null;
           return;
         }
-        const disposition = await discardCombinedUpload();
-        if (disposition === "referenced") {
-          await scheduleNextQueuedExport(queueKey, record.clientId);
-        }
-        return;
+        throw new Error("Article audio export could not be published.");
       }
       uploadedCombinedStorageId = null;
-      await scheduleNextQueuedExport(queueKey, record.clientId);
     } catch (error) {
       const disposition = await discardCombinedUpload();
-      if (disposition === "referenced") {
-        await scheduleNextQueuedExport(queueKey, record.clientId);
-        return;
-      }
-      const failure = await ctx.runMutation(
-        internal.articleExports.failArticleAudioExport,
-        {
-          exportId: args.exportId,
-          owner,
-          lastError:
-            error instanceof Error
-              ? error.message
-              : "Article audio export failed.",
-        },
-      );
-      if (failure.failed) {
-        await scheduleNextQueuedExport(queueKey, record.clientId);
-      }
+      if (disposition === "referenced") return;
+      await ctx.runMutation(internal.articleExports.failArticleAudioExport, {
+        exportId: args.exportId,
+        owner,
+        lastError:
+          error instanceof Error
+            ? error.message
+            : "Article audio export failed.",
+      });
     }
   },
 });

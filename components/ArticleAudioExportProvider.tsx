@@ -322,7 +322,15 @@ export const ArticleAudioExportProvider = ({
   }, [trayJobs]);
 
   const queueExport = useCallback(
-    async ({ articleId, title }: { articleId: string; title: string }) => {
+    async ({
+      articleId,
+      title,
+      retryExportId,
+    }: {
+      articleId: string;
+      title: string;
+      retryExportId?: string;
+    }) => {
       if (isAuthBridgePending) {
         throw new Error(
           "Article audio exports are still connecting to your account. Try again in a moment.",
@@ -352,6 +360,9 @@ export const ArticleAudioExportProvider = ({
         const result = await startExport({
           clientId: resolvedClientId,
           articleId: articleId as Id<"articles">,
+          ...(retryExportId
+            ? { retryExportId: retryExportId as Id<"articleAudioExports"> }
+            : {}),
           expectedAccess,
         });
         if (result.access !== expectedAccess.kind) {
@@ -460,7 +471,9 @@ export const ArticleAudioExportProvider = ({
             }
             return dismissExport(exportId);
           }}
-          onRetry={(articleId, title) => queueExport({ articleId, title })}
+          onRetry={(articleId, title, retryExportId) =>
+            queueExport({ articleId, title, retryExportId })
+          }
           politeAnnouncement={announcements.polite}
           assertiveAnnouncement={announcements.assertive}
         />
