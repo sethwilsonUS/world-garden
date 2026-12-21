@@ -396,4 +396,59 @@ describe("ArticleAudioExportProvider auth bridge", () => {
     expect(container.textContent).toContain("Narrated by Aria");
     expect(container.textContent).toContain("Narrated by Marin");
   });
+
+  it("distinguishes unlabeled recordings by creation order without guessing the voice", async () => {
+    const recording = {
+      _id: "oldest",
+      articleId: "article-1",
+      title: "Bree",
+      status: "ready",
+      access: "owner",
+      ownerUserId: "alice",
+      ttsCacheKey:
+        "tts:openai:gpt-4o-mini-tts:marin:curio-warm-narrator-v1:ttsNorm:3",
+      matchesCurrentRequest: false,
+      sectionCount: 1,
+      completedSectionCount: 1,
+      createdAt: 1,
+      updatedAt: 6,
+    };
+    mocks.auth.isSignedIn = true;
+    mocks.auth.userId = "alice";
+    mocks.convexAuth.isAuthenticated = true;
+    mocks.recent.mockReturnValue([
+      { ...recording, _id: "second", createdAt: 2, updatedAt: 7 },
+      recording,
+      {
+        ...recording,
+        _id: "fallback",
+        createdAt: 3,
+        updatedAt: 3,
+        producedTtsCacheKey:
+          "tts:edge:edge-tts:en-US-AriaNeural:edge-default:ttsNorm:3",
+      },
+    ]);
+    await act(async () => {
+      root.render(<Harness />);
+    });
+    expect(container.textContent).not.toContain("Marin");
+    expect(container.textContent).toContain("Narrated by Aria");
+    for (const [id, ordinal] of [
+      ["oldest", 1],
+      ["second", 2],
+    ]) {
+      const label = `Bree, recording ${ordinal} of 3`;
+      const link = container.querySelector(
+        `a[aria-label="Download audio for ${label}"]`,
+      );
+      expect(link?.getAttribute("href")).toBe(
+        `/api/article/audio-export/${id}?download=1`,
+      );
+      const card = link?.closest("article");
+      expect(card?.textContent).toContain(`Recording ${ordinal} of 3`);
+      expect(card?.querySelector("button")?.getAttribute("aria-label")).toBe(
+        `Dismiss audio download status for ${label}`,
+      );
+    }
+  });
 });

@@ -39,9 +39,39 @@ const recordedVoice = (job: TrayJob): string | undefined => {
   return undefined;
 };
 
-const progressLabel = (job: TrayJob, voice?: string): string => {
+const describeRecording = (job: TrayJob, jobs: TrayJob[]) => {
+  const title = job.title;
+  if (job.kind !== "export" || job.status !== "ready") return { title };
+  const voice = recordedVoice(job);
+  if (voice) {
+    return {
+      title: `${title}, narrated by ${voice}`,
+      detail: `Narrated by ${voice}.`,
+    };
+  }
+
+  // Reusing a file can change its position in the tray, but not its creation order.
+  const recordings = jobs
+    .filter(
+      (other) =>
+        other.kind === "export" &&
+        other.status === "ready" &&
+        other.title === title,
+    )
+    .toSorted(
+      (a, b) => a.createdAt - b.createdAt || a._id.localeCompare(b._id),
+    );
+  if (recordings.length < 2) return { title };
+  const position = `${recordings.indexOf(job) + 1} of ${recordings.length}`;
+  return {
+    title: `${title}, recording ${position}`,
+    detail: `Recording ${position}.`,
+  };
+};
+
+const progressLabel = (job: TrayJob, detail?: string): string => {
   if (job.progressLabelOverride) return job.progressLabelOverride;
-  if (voice) return `Narrated by ${voice}.`;
+  if (detail) return detail;
   if (job.status === "ready") return "Your article audio file is ready.";
   if (job.status === "failed") {
     return (
@@ -213,7 +243,7 @@ export const ArticleAudioExportTray = ({
       >
         <div className="pointer-events-auto flex max-h-[calc(100dvh_-_32px_-_var(--now-playing-height,0px)_-_env(safe-area-inset-bottom))] w-full max-w-[26rem] flex-col gap-[12px] overflow-y-auto overscroll-contain pr-[2px]">
           {jobs.map((job) => {
-            const voice = recordedVoice(job);
+            const recording = describeRecording(job, jobs);
             const progressPercent =
               job.sectionCount > 0
                 ? Math.max(
@@ -255,7 +285,7 @@ export const ArticleAudioExportTray = ({
                         {job.title}
                       </h2>
                       <p className="mt-2 text-sm leading-[1.6] text-foreground-2">
-                        {progressLabel(job, voice)}
+                        {progressLabel(job, recording.detail)}
                       </p>
                     </div>
 
@@ -265,7 +295,7 @@ export const ArticleAudioExportTray = ({
                         void runAction(job._id, () => onDismiss(job._id))
                       }
                       className="inline-flex min-h-[44px] min-w-[44px] items-center justify-center rounded-xl border border-border bg-surface-2 text-muted transition-colors duration-200 hover:bg-surface-3 hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent focus-visible:ring-offset-2 focus-visible:ring-offset-background"
-                      aria-label={`Dismiss audio download status for ${job.title}${voice ? `, narrated by ${voice}` : ""}`}
+                      aria-label={`Dismiss audio download status for ${recording.title}`}
                     >
                       <svg
                         viewBox="0 0 24 24"
@@ -315,7 +345,7 @@ export const ArticleAudioExportTray = ({
                           `/api/article/audio-export/${job._id}?download=1`
                         }
                         className="btn-primary min-h-[44px] max-w-full flex-wrap px-[16px] py-[8px] text-center text-sm no-underline"
-                        aria-label={`Download audio for ${job.title}${voice ? `, narrated by ${voice}` : ""}`}
+                        aria-label={`Download audio for ${recording.title}`}
                         download
                       >
                         {job.kind === "download"

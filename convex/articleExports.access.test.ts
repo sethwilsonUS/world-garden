@@ -375,6 +375,67 @@ describe("Article Exports in a shared browser", () => {
     expect(await as(guest).recent()).toEqual([]);
   });
 
+  it.each([undefined, marin, aria])(
+    "allows the earlier server to proxy a legacy OpenAI request for its owner (produced %s)",
+    async (producedTtsCacheKey) => {
+      const secret = "test-only";
+      vi.stubEnv("TTS_QUOTA_BYPASS_SECRET", secret);
+      const row = recording({
+        ownerTokenIdentifier: "https://clerk.example|alice",
+        ttsProvider: "openai",
+        ttsCacheKey: marin,
+        producedTtsCacheKey,
+      });
+      const { as } = sharedBrowser([row]);
+      const priorRead = await createServerAttestation({
+        secret,
+        scope: "article-audio-export:read",
+        payload: [row._id, marin],
+      });
+      expect(await as(guest).serverRead(row, priorRead)).toBeNull();
+      expect(await as(bob).serverRead(row, priorRead)).toBeNull();
+      expect(await as(alice).serverRead(row, priorRead)).toEqual({
+        _id: row._id,
+        title: row.title,
+        status: "ready",
+        access: "owner",
+        ttsProvider: "openai",
+        audioUrl: "https://storage.example/storage-secret",
+      });
+      expect(await as(alice).status(row)).toMatchObject({ audioUrl: null });
+    },
+  );
+
+  it.each([
+    { access: "owner" as const },
+    { access: "guest" as const },
+    { ownerTokenIdentifier: undefined },
+    { ttsProvider: "edge" },
+    { ttsProvider: undefined },
+    { queueKey: "client:shared-browser" },
+    { narrationHash: "old-article" },
+    { producedTtsCacheKey: "unrecognized" },
+  ])(
+    "denies legacy server reads for an ineligible record %j",
+    async (overrides) => {
+      const secret = "test-only";
+      vi.stubEnv("TTS_QUOTA_BYPASS_SECRET", secret);
+      const row = recording({
+        ownerTokenIdentifier: "https://clerk.example|alice",
+        ttsProvider: "openai",
+        ttsCacheKey: marin,
+        ...overrides,
+      });
+      const { as } = sharedBrowser([row]);
+      const priorRead = await createServerAttestation({
+        secret,
+        scope: "article-audio-export:read",
+        payload: [row._id, marin],
+      });
+      expect(await as(alice).serverRead(row, priorRead)).toBeNull();
+    },
+  );
+
   it("requires both the owner and a current server read attestation for private Edge files", async () => {
     const secret = "test-only";
     vi.stubEnv("TTS_QUOTA_BYPASS_SECRET", secret);

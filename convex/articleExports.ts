@@ -493,16 +493,25 @@ export const getArticleAudioExportForServer = mutation({
     attestation: serverAttestationValidator,
   },
   async handler(ctx, args) {
-    const validAttestation = await verifyServerAttestation({
+    const read = {
       attestation: args.attestation,
-      scope: ARTICLE_AUDIO_EXPORT_READ_ATTESTATION_SCOPE,
-      payload: buildArticleAudioExportReadAttestationPayload({
-        exportId: args.exportId,
-        ttsCacheKey: args.ttsCacheKey,
-      }),
+      payload: buildArticleAudioExportReadAttestationPayload(args),
       secret: process.env.TTS_QUOTA_BYPASS_SECRET?.trim() || undefined,
+    };
+    const currentRead = await verifyServerAttestation({
+      ...read,
+      scope: ARTICLE_AUDIO_EXPORT_READ_ATTESTATION_SCOPE,
     });
-    if (!validAttestation) {
+    // During deployment, older Next.js instances privately proxy only OpenAI
+    // requests. Check both the signed key here and the stored request below.
+    const legacyRead =
+      !currentRead &&
+      args.ttsCacheKey.startsWith("tts:openai:") &&
+      (await verifyServerAttestation({
+        ...read,
+        scope: "article-audio-export:read",
+      }));
+    if (!currentRead && !legacyRead) {
       throw new Error(
         "A valid server attestation is required to read this audio export.",
       );
@@ -520,6 +529,8 @@ export const getArticleAudioExportForServer = mutation({
     );
     if (
       !record ||
+      (legacyRead &&
+        (record.access !== undefined || ttsProvider !== "openai")) ||
       !ttsProvider ||
       record.status !== "ready" ||
       !record.storageId
