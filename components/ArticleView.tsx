@@ -237,6 +237,12 @@ const ArticleViewContent = ({ slug }: { slug: string }) => {
           )}
         </div>
 
+        {audioState?.download.error && (
+          <p className="alert-banner alert-error mt-4 text-sm" role="alert">
+            {audioState.download.error}
+          </p>
+        )}
+
         {!resumeDismissed &&
           savedProgress?.lastSectionKey &&
           savedProgress.lastSectionKey !== "summary" &&

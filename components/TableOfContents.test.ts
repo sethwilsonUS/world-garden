@@ -491,7 +491,7 @@ describe("TableOfContents narration", () => {
     )?.[0];
 
     expect(downloadButton).toBeDefined();
-    expect(downloadButton).toContain('disabled=""');
+    expect(downloadButton).toContain('aria-disabled="true"');
   });
 
   it("keeps visual context out of Play All while retaining its direct anchor", () => {

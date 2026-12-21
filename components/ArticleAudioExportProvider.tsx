@@ -16,6 +16,7 @@ import { useConvexAuth, useMutation, useQuery } from "convex/react";
 import { api } from "@/convex/_generated/api";
 import { type Id } from "@/convex/_generated/dataModel";
 import { ConvexError } from "convex/values";
+import { AUDIO_QUEUE_CAPACITY } from "@/lib/audio-queue";
 import {
   ArticleAudioExportTray,
   type TrayJob,
@@ -57,6 +58,7 @@ type DirectDownloadToast = {
 };
 
 type ArticleAudioExportContextValue = {
+  exportSession: number;
   jobs: ArticleAudioExportJob[];
   queueExport: (args: {
     articleId: string;
@@ -116,7 +118,7 @@ export const ArticleAudioExportProvider = ({
 }: {
   children: ReactNode;
 }) => {
-  const { isLoaded, isSignedIn, userId } = useAuth();
+  const { isLoaded, isSignedIn, userId, sessionId } = useAuth();
   const { isLoading, isAuthenticated } = useConvexAuth();
   const isAuthBridgePending = !isLoaded || isLoading;
   const expectedAccess = useMemo(() => {
@@ -140,21 +142,28 @@ export const ArticleAudioExportProvider = ({
     assertive: "",
   });
   const previousStatusesRef = useRef<Record<string, string>>({});
-  const scope =
-    expectedAccess?.kind === "owner"
-      ? `owner:${expectedAccess.userId}`
-      : expectedAccess?.kind;
-  const [previousScope, setPreviousScope] = useState(scope);
-  // Clear the old reader's state before commit, without remounting playback.
-  if (previousScope !== scope) {
-    setPreviousScope(scope);
+  const access = expectedAccess?.kind;
+  const [session, setSession] = useState({
+    access,
+    userId,
+    sessionId,
+    version: 0,
+  });
+  // Only the tray remounts. The controller uses this local version to discard
+  // late replies, including after the same reader signs back in.
+  if (
+    session.access !== access ||
+    session.userId !== userId ||
+    session.sessionId !== sessionId
+  ) {
+    setSession({ access, userId, sessionId, version: session.version + 1 });
     setStartingJobs([]);
     setDirectDownloads([]);
     setAnnouncements({ polite: "", assertive: "" });
   }
   useEffect(() => {
     previousStatusesRef.current = {};
-  }, [scope]);
+  }, [session]);
 
   useEffect(() => {
     let cancelled = false;
@@ -171,7 +180,7 @@ export const ArticleAudioExportProvider = ({
   const queriedJobs = useQuery(
     api.articleExports.getRecentArticleAudioExports,
     clientId && expectedAccess
-      ? { clientId, limit: 4, expectedAccess }
+      ? { clientId, limit: AUDIO_QUEUE_CAPACITY, expectedAccess }
       : "skip",
   );
   const mergedJobs = useMemo<ArticleAudioExportJob[]>(() => {
@@ -187,8 +196,12 @@ export const ArticleAudioExportProvider = ({
         .filter((job) => job.matchesCurrentRequest && job.status !== "failed")
         .map((job) => job.articleId),
     );
+    const activeCount = jobs.filter(
+      (job) => job.status === "running" || job.status === "queued",
+    ).length;
     const optimisticJobs = startingJobs
       .filter((job) => !activeArticleIds.has(job.articleId))
+      .slice(0, Math.max(0, AUDIO_QUEUE_CAPACITY - activeCount))
       .map(
         (job) =>
           ({
@@ -207,7 +220,7 @@ export const ArticleAudioExportProvider = ({
 
     return [...optimisticJobs, ...jobs]
       .sort((a, b) => b.updatedAt - a.updatedAt)
-      .slice(0, 4);
+      .slice(0, AUDIO_QUEUE_CAPACITY);
   }, [expectedAccess, queriedJobs, startingJobs]);
   const trayJobs = useMemo<TrayJob[]>(() => {
     const exportJobs = mergedJobs.map(
@@ -215,6 +228,12 @@ export const ArticleAudioExportProvider = ({
         ({
           ...job,
           kind: "export",
+          ...(job._id.startsWith("pending-")
+            ? {
+                statusLabelOverride: "Requesting export",
+                progressLabelOverride: "Checking for an existing download.",
+              }
+            : {}),
           downloadHref:
             job.status === "ready"
               ? `/api/article/audio-export/${job._id}?download=1`
@@ -241,7 +260,7 @@ export const ArticleAudioExportProvider = ({
 
     return [...downloadJobs, ...exportJobs]
       .sort((a, b) => b.updatedAt - a.updatedAt)
-      .slice(0, 4);
+      .slice(0, AUDIO_QUEUE_CAPACITY);
   }, [directDownloads, mergedJobs]);
 
   const startExport = useMutation(api.articleExports.startArticleAudioExport);
@@ -267,6 +286,8 @@ export const ArticleAudioExportProvider = ({
         nextPolite = `Download started for ${job.title}.`;
         continue;
       }
+
+      if (job._id.startsWith("pending-")) continue;
 
       if (!previousStatus && job.status === "queued") {
         nextPolite = `Article audio queued for ${job.title}.`;
@@ -391,7 +412,7 @@ export const ArticleAudioExportProvider = ({
           },
           ...current.filter((job) => job.href !== href),
         ];
-        return next.slice(0, 4);
+        return next.slice(0, AUDIO_QUEUE_CAPACITY);
       });
     },
     [],
@@ -399,6 +420,7 @@ export const ArticleAudioExportProvider = ({
 
   const value = useMemo<ArticleAudioExportContextValue>(
     () => ({
+      exportSession: session.version,
       jobs: mergedJobs,
       queueExport,
       dismissExport,
@@ -406,6 +428,7 @@ export const ArticleAudioExportProvider = ({
       registerDirectDownload,
     }),
     [
+      session.version,
       mergedJobs,
       queueExport,
       dismissExport,
@@ -419,7 +442,7 @@ export const ArticleAudioExportProvider = ({
       {children}
       {hasMounted ? (
         <ArticleAudioExportTray
-          key={scope}
+          key={session.version}
           jobs={trayJobs}
           onDismiss={(exportId) => {
             if (exportId.startsWith("download-")) {
@@ -453,6 +476,7 @@ export const ArticleAudioExportFallbackProvider = ({
 }) => {
   const value = useMemo<ArticleAudioExportContextValue>(
     () => ({
+      exportSession: 0,
       jobs: [],
       queueExport: async () => {
         throw new Error("Article audio exports are unavailable in local mode.");

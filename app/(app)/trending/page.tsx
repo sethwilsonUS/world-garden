@@ -149,15 +149,10 @@ export default function TrendingPage() {
                     {brief.headline || "Why these topics are trending"}
                   </h2>
                   <p className="text-sm text-muted mt-2 leading-[1.7]">
-                    <span className="font-semibold text-foreground-2">
-                      AI disclosure:
-                    </span>{" "}
-                    Curio Garden generated this summary
-                    {brief.model
-                      ? ` with OpenAI ${brief.model}`
-                      : " with OpenAI"}{" "}
-                    from Wikimedia pageview data and linked reporting. It was
-                    not written by Wikipedia and may contain errors.
+                    Curio Garden used OpenAI{brief.model ? ` ${brief.model}` : ""}{" "}
+                    to write this briefing from Wikimedia pageviews and linked
+                    reporting. The voice is synthetic. The briefing was not
+                    written by Wikipedia and may contain errors.
                   </p>
                 </div>
 

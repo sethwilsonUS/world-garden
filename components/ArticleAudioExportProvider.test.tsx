@@ -16,6 +16,7 @@ const mocks = vi.hoisted(() => ({
     isLoaded: true,
     isSignedIn: false as boolean | undefined,
     userId: null as string | null,
+    sessionId: null as string | null,
   },
   convexAuth: {
     isLoading: false,
@@ -63,11 +64,25 @@ describe("ArticleAudioExportProvider auth bridge", () => {
   let container: HTMLDivElement;
   let root: Root;
 
+  const signInAs = async (
+    userId: string | null,
+    sessionId: string | null = null,
+  ) => {
+    mocks.auth.userId = userId;
+    mocks.auth.sessionId = sessionId;
+    mocks.auth.isSignedIn = userId !== null;
+    mocks.convexAuth.isAuthenticated = userId !== null;
+    await act(async () => {
+      root.render(<Harness />);
+    });
+  };
+
   beforeEach(async () => {
     vi.resetAllMocks();
     mocks.auth.isLoaded = true;
     mocks.auth.isSignedIn = false;
     mocks.auth.userId = null;
+    mocks.auth.sessionId = null;
     mocks.recent.mockReturnValue([]);
     mocks.convexAuth.isLoading = false;
     mocks.convexAuth.isAuthenticated = false;
@@ -229,16 +244,9 @@ describe("ArticleAudioExportProvider auth bridge", () => {
       createdAt: 1,
       updatedAt: 1,
     };
-    const signInAs = async (userId: string | null) => {
-      mocks.auth.userId = userId;
-      mocks.auth.isSignedIn = userId !== null;
-      mocks.convexAuth.isAuthenticated = userId !== null;
-      await act(async () => {
-        root.render(<Harness />);
-      });
-    };
     mocks.recent.mockReturnValue([ready]);
     await signInAs(null);
+    const guestSession = context().exportSession;
     expect(container.textContent).toContain("Guest history");
 
     const aliceRecording = {
@@ -252,6 +260,8 @@ describe("ArticleAudioExportProvider auth bridge", () => {
     };
     mocks.recent.mockReturnValue([aliceRecording]);
     await signInAs("alice");
+    const aliceSession = context().exportSession;
+    expect(aliceSession).not.toBe(guestSession);
     expect(container.textContent).not.toContain("Guest history");
     expect(container.textContent).toContain("Alice’s Marin recording");
     expect(container.querySelector("a")?.getAttribute("href")).toBe(
@@ -279,6 +289,8 @@ describe("ArticleAudioExportProvider auth bridge", () => {
 
     // Keep returning Alice's cached subscription until the new query resolves.
     await signInAs("bob");
+    const bobSession = context().exportSession;
+    expect(bobSession).not.toBe(aliceSession);
     expect(context().isStartingArticle("article-1")).toBe(false);
     expect(context().jobs).toEqual([]);
     expect(container.textContent).not.toContain("Alice");
@@ -291,9 +303,11 @@ describe("ArticleAudioExportProvider auth bridge", () => {
       },
     ]);
     await signInAs("bob");
+    expect(context().exportSession).toBe(bobSession);
     expect(container.textContent).toContain("Bob’s recording");
 
     await signInAs(null);
+    expect(context().exportSession).not.toBe(guestSession);
     expect(container.textContent).not.toContain("Bob");
     await act(async () => {
       pending.resolve({
@@ -309,6 +323,45 @@ describe("ArticleAudioExportProvider auth bridge", () => {
     mocks.recent.mockReturnValue([ready]);
     await signInAs(null);
     expect(container.textContent).toContain("Guest history");
+  });
+
+  it("keeps five accepted requests visible without announcing a pending sixth as queued", async () => {
+    mocks.recent.mockReturnValue(
+      Array.from({ length: 5 }, (_, i) => ({
+        _id: `job-${i}`,
+        articleId: `article-${i}`,
+        title: `Article ${i}`,
+        status: i ? "queued" : "running",
+        access: "guest",
+        matchesCurrentRequest: true,
+        sectionCount: 1,
+        completedSectionCount: 0,
+        createdAt: i,
+        updatedAt: i,
+      })),
+    );
+    await act(async () => root.render(<Harness />));
+    expect(context().jobs).toHaveLength(5);
+
+    const pending = Promise.withResolvers<never>();
+    mocks.startExport.mockReturnValueOnce(pending.promise);
+    let request!: ReturnType<ExportContext["queueExport"]>;
+    await act(async () => {
+      request = context().queueExport({
+        articleId: "article-5",
+        title: "Bree",
+      });
+    });
+    expect(
+      container.querySelector('[role="status"]')?.textContent,
+    ).not.toContain("queued for Bree");
+    const message =
+      "Your article export queue is full. Try again when one finishes.";
+    await act(async () => {
+      pending.reject(new ConvexError(message));
+      await expect(request).rejects.toThrow(message);
+    });
+    expect(context().jobs).toHaveLength(5);
   });
 
   it("announces a declined retry and leaves resubmission to the reader", async () => {
@@ -344,6 +397,60 @@ describe("ArticleAudioExportProvider auth bridge", () => {
     expect(mocks.startExport).toHaveBeenCalledOnce();
     expect(context().isStartingArticle("article-1")).toBe(false);
   });
+
+  it.each([
+    { state: "visible", transition: "sign-out" },
+    { state: "pending", transition: "sign-out" },
+    { state: "visible", transition: "session replacement" },
+    { state: "pending", transition: "session replacement" },
+  ])(
+    "clears a $state tray retry error on $transition for the same reader",
+    async ({ state, transition }) => {
+      mocks.recent.mockReturnValue([
+        {
+          _id: "failed-job",
+          articleId: "article-1",
+          title: "Bree",
+          status: "failed",
+          access: "owner",
+          ownerUserId: "alice",
+          matchesCurrentRequest: true,
+          sectionCount: 1,
+          completedSectionCount: 0,
+          createdAt: 1,
+          updatedAt: 1,
+        },
+      ]);
+      await signInAs("alice", "session-1");
+      const previousSession = context().exportSession;
+      const retry = Array.from(container.querySelectorAll("button")).find(
+        (button) => button.textContent === "Retry export",
+      );
+      const pending = Promise.withResolvers<never>();
+      mocks.startExport.mockReturnValueOnce(pending.promise);
+      await act(async () => retry?.click());
+      expect(mocks.startExport).toHaveBeenCalledOnce();
+      const reject = () =>
+        act(async () => {
+          pending.reject(new ConvexError("Old session queue full."));
+        });
+      if (state === "visible") {
+        await reject();
+        expect(container.textContent).toContain("Old session queue full.");
+      }
+
+      if (transition === "sign-out") {
+        await signInAs(null);
+        expect(container.textContent).not.toContain("Old session queue full.");
+      }
+      await signInAs("alice", "session-2");
+      expect(context().exportSession).not.toBe(previousSession);
+      if (state === "pending") await reject();
+      expect(container.textContent).toContain("Retry export");
+      expect(container.textContent).not.toContain("Old session queue full.");
+      expect(context().isStartingArticle("article-1")).toBe(false);
+    },
+  );
 
   it("distinguishes two downloads by the recorded voice, including a fallback", async () => {
     const marin =

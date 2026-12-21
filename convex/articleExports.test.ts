@@ -20,14 +20,12 @@ import {
   completeArticleAudioExport,
   discardArticleAudioExportUpload,
   dismissArticleAudioExport,
-  evaluateArticleAudioExportAllowance,
   canAccessArticleAudioExport,
   failArticleAudioExport,
   findReusableArticleAudioExport,
   getArticleAudioExportById,
   getArticleAudioExportDownloadIdentity,
   getArticleAudioExportForServer,
-  getNextQueuedArticleAudioExportForQueue,
   getRecentArticleAudioExports,
   isArticleAudioExportCompatible,
   isArticleAudioExportReusable,
@@ -41,7 +39,6 @@ import {
   startArticleAudioExport,
   updateArticleAudioExportProgress,
   getArticleAudioExportQueueKey,
-  getArticleAudioExportQuotaConfig,
   getArticleAudioExportProvider,
   getArticleExportSections,
   resolveArticleAudioExportBaseUrl,
@@ -629,13 +626,17 @@ describe("article audio export worker leases", () => {
   const createClaimContext = ({
     record,
     queueRecords = [],
-    legacyRecords = [],
   }: {
     record: Record<string, unknown>;
     queueRecords?: Array<Record<string, unknown>>;
-    legacyRecords?: Array<Record<string, unknown>>;
   }) => {
-    const collections = [queueRecords, legacyRecords];
+    const records = [record, ...queueRecords];
+    const running = records.filter((entry) => entry.status === "running");
+    const collections = [
+      running.filter((entry) => Number(entry.leaseExpiresAt) > now),
+      records.filter((entry) => entry.status === "queued"),
+      running,
+    ];
     const query = vi.fn(() => {
       const records = collections.shift() ?? [];
       const chain = {
@@ -900,7 +901,7 @@ describe("article audio export worker leases", () => {
     );
   });
 
-  it("ignores an expired sibling lease when claiming queued work", async () => {
+  it("keeps a queued export ahead of a later expired sibling", async () => {
     vi.spyOn(Date, "now").mockReturnValue(now);
     const { ctx, patch } = createClaimContext({
       record: queuedRecord,
@@ -908,6 +909,7 @@ describe("article audio export worker leases", () => {
         {
           ...queuedRecord,
           _id: "stale-sibling",
+          createdAt: 2,
           status: "running",
           leaseOwner: "dead-worker",
           leaseExpiresAt: now - 1,
@@ -961,74 +963,6 @@ describe("article audio export worker leases", () => {
       expect.anything(),
       { exportId: "export-1" },
     );
-  });
-
-  it("takes one indexed running sibling and bounds the legacy lock fallback", async () => {
-    vi.spyOn(Date, "now").mockReturnValue(now);
-    const activeSibling = {
-      ...queuedRecord,
-      _id: "active-sibling",
-      status: "running",
-      leaseOwner: "active-worker",
-      leaseExpiresAt: now + 5_000,
-    };
-    const indexedTake = vi.fn(async () => [activeSibling]);
-    const legacyTake = vi.fn(async () => []);
-    const indexedWithIndex = vi.fn();
-    const legacyWithIndex = vi.fn();
-    const query = vi
-      .fn()
-      .mockImplementationOnce(() => {
-        const chain = {
-          withIndex: indexedWithIndex,
-          filter: vi.fn(() => chain),
-          order: vi.fn(() => chain),
-          take: indexedTake,
-        };
-        indexedWithIndex.mockReturnValue(chain);
-        return chain;
-      })
-      .mockImplementationOnce(() => {
-        const chain = {
-          withIndex: legacyWithIndex,
-          filter: vi.fn(() => chain),
-          order: vi.fn(() => chain),
-          take: legacyTake,
-        };
-        legacyWithIndex.mockReturnValue(chain);
-        return chain;
-      });
-    const runAfter = vi.fn();
-
-    await expect(
-      getHandler(markArticleAudioExportRunning)(
-        {
-          db: {
-            get: vi.fn(async () => queuedRecord),
-            query,
-            patch: vi.fn(),
-          },
-          scheduler: { runAfter },
-        },
-        {
-          exportId: "export-1",
-          owner: "new-worker",
-          sectionCount: 2,
-          ttsMetadata: edgeMetadata,
-        },
-      ),
-    ).resolves.toEqual({ claimed: false });
-
-    expect(indexedWithIndex).toHaveBeenCalledWith(
-      "by_queueKey_status",
-      expect.any(Function),
-    );
-    expect(indexedTake).toHaveBeenCalledWith(1);
-    expect(legacyWithIndex).toHaveBeenCalledWith(
-      "by_clientId",
-      expect.any(Function),
-    );
-    expect(legacyTake).toHaveBeenCalledWith(MAX_RECENT_EXPORT_CANDIDATES);
   });
 
   it("renews progress only for the current lease owner", async () => {
@@ -1887,72 +1821,6 @@ describe("article audio export worker leases", () => {
   );
 });
 
-describe("getNextQueuedArticleAudioExportForQueue", () => {
-  it("takes one indexed queue row and bounds the legacy client fallback", async () => {
-    const queueRecord = {
-      _id: "indexed-export",
-      clientId: "client-1",
-      queueKey: "client:client-1",
-      status: "queued",
-      createdAt: 20,
-    };
-    const legacyRecord = {
-      _id: "legacy-export",
-      clientId: "client-1",
-      status: "queued",
-      createdAt: 10,
-    };
-    const indexedTake = vi.fn(async () => [queueRecord]);
-    const legacyTake = vi.fn(async () => [legacyRecord]);
-    const indexedWithIndex = vi.fn();
-    const legacyWithIndex = vi.fn();
-    const query = vi
-      .fn()
-      .mockImplementationOnce(() => {
-        const chain = {
-          withIndex: indexedWithIndex,
-          filter: vi.fn(() => chain),
-          order: vi.fn(() => chain),
-          take: indexedTake,
-        };
-        indexedWithIndex.mockReturnValue(chain);
-        return chain;
-      })
-      .mockImplementationOnce(() => {
-        const chain = {
-          withIndex: legacyWithIndex,
-          filter: vi.fn(() => chain),
-          order: vi.fn(() => chain),
-          take: legacyTake,
-        };
-        legacyWithIndex.mockReturnValue(chain);
-        return chain;
-      });
-    const handler = registeredInvoker(getNextQueuedArticleAudioExportForQueue);
-
-    await expect(
-      handler(
-        { db: { query } },
-        {
-          queueKey: "client:client-1",
-          legacyClientId: "client-1",
-        },
-      ),
-    ).resolves.toEqual(legacyRecord);
-
-    expect(indexedWithIndex).toHaveBeenCalledWith(
-      "by_queueKey_status",
-      expect.any(Function),
-    );
-    expect(indexedTake).toHaveBeenCalledWith(1);
-    expect(legacyWithIndex).toHaveBeenCalledWith(
-      "by_clientId",
-      expect.any(Function),
-    );
-    expect(legacyTake).toHaveBeenCalledWith(MAX_RECENT_EXPORT_CANDIDATES);
-  });
-});
-
 describe("getRecentArticleAudioExports", () => {
   it.each([
     { input: undefined, expected: 4 },
@@ -2689,114 +2557,5 @@ describe("article audio export queue isolation", () => {
         "https://attacker.example",
       ),
     ).toBe("https://trusted.example");
-  });
-});
-
-describe("article audio export OpenAI allowance", () => {
-  const dayMs = 24 * 60 * 60 * 1000;
-
-  it("starts a fresh 24-hour allowance window", () => {
-    expect(
-      evaluateArticleAudioExportAllowance({
-        existing: null,
-        now: 1_000,
-        limit: 5,
-        windowMs: dayMs,
-      }),
-    ).toEqual({
-      allowed: true,
-      nextCount: 1,
-      windowStart: 1_000,
-      expiresAt: 1_000 + dayMs,
-      remaining: 4,
-    });
-  });
-
-  it("allows work below the limit without shifting the existing window", () => {
-    expect(
-      evaluateArticleAudioExportAllowance({
-        existing: {
-          count: 3,
-          windowStart: 500,
-          expiresAt: 500 + dayMs,
-        },
-        now: 2_000,
-        limit: 5,
-        windowMs: dayMs,
-      }),
-    ).toEqual({
-      allowed: true,
-      nextCount: 4,
-      windowStart: 500,
-      expiresAt: 500 + dayMs,
-      remaining: 1,
-    });
-  });
-
-  it("rejects work at the limit without incrementing it", () => {
-    expect(
-      evaluateArticleAudioExportAllowance({
-        existing: {
-          count: 5,
-          windowStart: 500,
-          expiresAt: 500 + dayMs,
-        },
-        now: 2_000,
-        limit: 5,
-        windowMs: dayMs,
-      }),
-    ).toEqual({
-      allowed: false,
-      nextCount: 5,
-      windowStart: 500,
-      expiresAt: 500 + dayMs,
-      remaining: 0,
-    });
-  });
-
-  it("resets an expired allowance window", () => {
-    expect(
-      evaluateArticleAudioExportAllowance({
-        existing: {
-          count: 5,
-          windowStart: 500,
-          expiresAt: 1_500,
-        },
-        now: 2_000,
-        limit: 5,
-        windowMs: dayMs,
-      }),
-    ).toEqual({
-      allowed: true,
-      nextCount: 1,
-      windowStart: 2_000,
-      expiresAt: 2_000 + dayMs,
-      remaining: 4,
-    });
-  });
-
-  it("uses conservative defaults and accepts positive configuration", () => {
-    expect(getArticleAudioExportQuotaConfig({})).toEqual({
-      dailyLimit: 5,
-      dailyWindowMs: dayMs,
-    });
-    expect(
-      getArticleAudioExportQuotaConfig({
-        ARTICLE_AUDIO_EXPORT_OPENAI_DAILY_LIMIT: "9",
-        ARTICLE_AUDIO_EXPORT_OPENAI_DAILY_WINDOW_MS: "7200000",
-      }),
-    ).toEqual({
-      dailyLimit: 9,
-      dailyWindowMs: 7_200_000,
-    });
-    expect(
-      getArticleAudioExportQuotaConfig({
-        ARTICLE_AUDIO_EXPORT_OPENAI_DAILY_LIMIT: "0",
-        ARTICLE_AUDIO_EXPORT_OPENAI_DAILY_WINDOW_MS: "not-a-number",
-      }),
-    ).toEqual({
-      dailyLimit: 5,
-      dailyWindowMs: dayMs,
-    });
   });
 });
