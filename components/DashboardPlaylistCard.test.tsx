@@ -99,4 +99,19 @@ describe("Dashboard playlist retry", () => {
     render("queued");
     expect(document.activeElement).toBe(first);
   });
+
+  it.each([false, true])(
+    "does not reclaim focus after a blur to the page (activated=%s)",
+    (activated) => {
+      const button = container.querySelector<HTMLButtonElement>(
+        'button[aria-label="Retry generation for The Shire"]',
+      )!;
+      button.focus();
+      if (activated) act(() => button.click());
+      button.blur();
+      expect(document.activeElement).toBe(document.body);
+      render("queued");
+      expect(document.activeElement).toBe(document.body);
+    },
+  );
 });

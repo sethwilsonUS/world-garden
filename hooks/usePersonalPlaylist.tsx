@@ -86,7 +86,14 @@ type PlaylistActivity = {
   addingSlugs: Set<string>;
   isFeedUpdating: boolean;
   politeMessage: string;
-  alert: string | { message: string; trigger: Element | null } | null;
+  alert:
+    | string
+    | {
+        message: string;
+        trigger: Element | null;
+        fallbackFocus?: HTMLElement | null;
+      }
+    | null;
 };
 
 const initialActivity = (
@@ -296,6 +303,10 @@ export const PersonalPlaylistProvider = ({
     async (action: "rotate" | "revoke") => {
       if (!expectedUserId) return false;
       const trigger = document.activeElement;
+      // A reader can close the confirmation before dismissing its error.
+      const fallbackFocus = trigger?.closest<HTMLElement>(
+        "[data-private-feed-controls]",
+      );
       const replacing = feedState?.status === "active";
       updateActivity({ alert: null, politeMessage: "", isFeedUpdating: true });
       try {
@@ -320,7 +331,11 @@ export const PersonalPlaylistProvider = ({
             action === "rotate" && !replacing ? "create" : action
           ];
         updateActivity({
-          alert: { message: playlistErrorMessage(error, fallback), trigger },
+          alert: {
+            message: playlistErrorMessage(error, fallback),
+            trigger,
+            fallbackFocus,
+          },
         });
         return false;
       } finally {
@@ -408,11 +423,18 @@ export const PersonalPlaylistProvider = ({
             aria-label="Dismiss playlist message"
             onClick={() => {
               updateActivity({ alert: null });
+              const { trigger, fallbackFocus } = visibleAlert;
               if (
-                visibleAlert.trigger instanceof HTMLElement &&
-                visibleAlert.trigger.isConnected
+                trigger instanceof HTMLElement &&
+                trigger !== document.body &&
+                trigger.isConnected &&
+                !trigger.matches(":disabled")
               ) {
-                visibleAlert.trigger.focus();
+                trigger.focus();
+              } else if (fallbackFocus?.isConnected) {
+                fallbackFocus.focus();
+              } else {
+                document.getElementById("main-content")?.focus();
               }
             }}
           >

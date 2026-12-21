@@ -159,6 +159,7 @@ export const PrivateFeedAccessControls = ({
   return (
     <section
       ref={rootRef}
+      data-private-feed-controls
       tabIndex={-1}
       aria-busy={isBusy}
       aria-labelledby={`${disclosureId}-heading`}

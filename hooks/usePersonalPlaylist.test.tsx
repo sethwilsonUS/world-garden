@@ -286,6 +286,27 @@ describe("PersonalPlaylistProvider", () => {
     },
   );
 
+  it("returns to private feed controls when the failed confirmation was closed before dismissal", async () => {
+    mocks.rotateFeed.mockRejectedValueOnce(new Error("Unavailable"));
+    await signInAs("user-1", true);
+    const click = async (label: string) => {
+      const button = [...container.querySelectorAll("button")].find(
+        (item) => item.textContent === label,
+      )!;
+      button.focus();
+      await act(async () => button.click());
+      return button;
+    };
+    const opener = await click("Replace URL");
+    const confirmation = await click("Yes, replace URL");
+    await click("Keep current feed");
+    expect(confirmation.isConnected).toBe(false);
+    expect(document.activeElement).toBe(opener);
+    await click("Dismiss");
+    expect(document.activeElement).toBe(opener.closest("section"));
+    expect(container.querySelector('[role="alert"]')?.textContent).toBe("");
+  });
+
   it("does not re-announce an earlier feed error after dismissing a queue alert", async () => {
     mocks.rotateFeed.mockRejectedValueOnce(new Error("Feed update failed."));
     await act(async () => {

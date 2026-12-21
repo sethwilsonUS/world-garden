@@ -437,13 +437,15 @@ export const DashboardPlaylistCard = ({
                       <button
                         type="button"
                         aria-label={`Retry generation for ${entry.title}`}
-                        onFocus={() => {
-                          focusedRetry.current = entry._id;
+                        onBlur={() => {
+                          focusedRetry.current = null;
                         }}
-                        onBlur={(event) => {
-                          if (event.relatedTarget) focusedRetry.current = null;
+                        onClick={(event) => {
+                          if (document.activeElement === event.currentTarget) {
+                            focusedRetry.current = entry._id;
+                          }
+                          void retry(entry._id, entry.title);
                         }}
-                        onClick={() => void retry(entry._id, entry.title)}
                         className="btn-secondary inline-flex min-h-[44px] max-w-full flex-wrap items-center justify-center px-4 py-2 text-center text-sm"
                       >
                         Retry
