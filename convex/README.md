@@ -45,11 +45,19 @@ match across the two environments where their corresponding features are
 enabled. Anonymous product feedback requires
 `PRODUCT_FEEDBACK_WRITE_SECRET` whenever local mode is off. Generate a random
 value that is distinct from every other secret, then set the exact same value
-in the Next.js/Vercel environment and the matching Convex deployment. Deployed
-audio requires
-`TTS_QUOTA_BYPASS_SECRET`: only short-lived, domain-separated attestations—not
-the root secret—are sent through public quota/cache mutations and trusted TTS
-requests. Convex audio workers use `AUDIO_GENERATION_BASE_URL` as their trusted
+in the Next.js/Vercel environment and the matching Convex deployment. Keep
+`TTS_QUOTA_BYPASS_SECRET` in both deployments despite its historical name.
+Next.js and Convex use it to sign short-lived proofs for each speech chunk,
+cost attribution, cache operations, quota checks, private media reads and
+account deletion. Only the signed proofs travel with requests.
+
+New narration always uses Microsoft Edge TTS with Aria. Historical provider
+and voice fields identify saved files. Export ownership and private feed
+access remain separate from the voice. OpenAI supports text generation in
+Next.js. See [retired speech settings](../docs/ai-cost-ledger-runbook.md#retired-speech-settings)
+when cleaning up old deployment values.
+
+Convex audio workers use `AUDIO_GENERATION_BASE_URL` as their trusted
 HTTPS app origin (production by default). Vercel Preview builds set the exact
 generated origin and sync the required shared secrets into only the matching
 isolated Convex Preview.
