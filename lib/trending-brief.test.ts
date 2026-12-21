@@ -812,8 +812,14 @@ describe("cached trending brief reuse", () => {
     expect(getTrendingOpenAIClient).not.toHaveBeenCalled();
   });
 
-  it.each(["valid", "truncated", "broken frame"])(
-    "checks a %s stored Aria recording before attesting publication",
+  it.each([
+    "valid",
+    "truncated",
+    "broken frame",
+    "storage outage",
+    "interrupted transfer",
+  ])(
+    "verifies unpublished Aria audio and only replaces proven damage (%s)",
     async (condition) => {
       vi.stubEnv("OPENAI_API_KEY", "openai-key");
       vi.stubEnv("TTS_QUOTA_BYPASS_SECRET", "server-secret");
@@ -826,12 +832,49 @@ describe("cached trending brief reuse", () => {
       );
       const bytes = new Uint8Array(await recording.arrayBuffer());
       if (condition === "broken frame") bytes[bytes.length - 144] = 0;
-      vi.stubGlobal("fetch", vi.fn(async (input) => {
-        if (input !== url) throw new Error("Unexpected request");
-        return new Response(condition === "truncated" ? bytes.slice(0, -1) : bytes, {
-          headers: { "Content-Type": "audio/mpeg" },
-        });
-      }));
+      vi.mocked(renderTrendingPodcastArtworkPng).mockResolvedValue({
+        data: Uint8Array.of(1, 2, 3),
+        mimeType: "image/png",
+      });
+      const transient =
+        condition === "storage outage" || condition === "interrupted transfer";
+      const corrupt = condition === "truncated" || condition === "broken frame";
+      let reads = 0;
+      const speech: string[] = [];
+      vi.stubGlobal(
+        "fetch",
+        vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+          if (input === url) {
+            reads += 1;
+            if (condition === "storage outage" && reads === 1) {
+              return new Response(null, { status: 503 });
+            }
+            const interrupted =
+              condition === "interrupted transfer" && reads === 1;
+            const file = condition === "truncated" ? bytes.slice(0, -1) : bytes;
+            return new Response(interrupted ? file.slice(0, -1) : file, {
+              headers: {
+                "Content-Type": "audio/mpeg",
+                "Content-Length": String(file.length),
+              },
+            });
+          }
+          if (input === "https://curiogarden.org/api/tts") {
+            speech.push(JSON.parse(String(init?.body)).text);
+            return edgeSpeechResponse();
+          }
+          if (
+            input === "https://upload.example/" &&
+            init?.body instanceof Blob
+          ) {
+            return Response.json({
+              storageId:
+                init.body.type === "audio/mpeg" ? "fresh-audio" : "fresh-cover",
+            });
+          }
+          throw new Error("Unexpected request");
+        }),
+      );
       let persisted: Record<string, unknown> & {
         status: string;
         audioUrl: string | null;
@@ -852,6 +895,7 @@ describe("cached trending brief reuse", () => {
         byteLength: recording.size,
         ...currentTrendingAudioMetadata,
         audioUrl: url,
+        artworkUrl: "https://cdn.example.com/cover.png",
         updatedAt: Date.now(),
       };
       const { fetchMutation, fetchQuery } = await import("convex/nextjs");
@@ -862,14 +906,14 @@ describe("cached trending brief reuse", () => {
         if (functionName === "trending:claimTrendingBriefJob") {
           return { claimed: true } as never;
         }
+        if (functionName === "trending:generateUploadUrl") {
+          return "https://upload.example/" as never;
+        }
         if (functionName === "trending:saveTrendingBrief") {
+          const saved = args as { status: string; storageId?: string };
           persisted = {
-            ...persisted,
-            ...((args ?? {}) as object),
-            audioUrl:
-              (args as { status?: string }).status === "ready"
-                ? "https://cdn.example.com/edge.mp3"
-                : persisted.audioUrl,
+            ...saved,
+            audioUrl: saved.storageId ? url : null,
             updatedAt: Date.now(),
           };
           return "brief-1" as never;
@@ -880,20 +924,30 @@ describe("cached trending brief reuse", () => {
         throw new Error(`Unexpected mutation: ${functionName}`);
       });
 
-      const run = syncDailyTrendingBrief({ baseUrl: "https://curiogarden.org" });
-      if (condition !== "valid") {
-        await expect(run).rejects.toThrow("incomplete");
+      const run = () =>
+        syncDailyTrendingBrief({ baseUrl: "https://curiogarden.org" });
+      if (transient) {
+        await expect(run()).rejects.toThrow("validating_stored_audio");
         expect(persisted).toMatchObject({
           status: "failed",
           spokenSummary: "Cached spoken summary",
+          storageId: "edge-storage",
         });
-        return;
+        expect(speech).toHaveLength(0);
       }
-      await expect(run).resolves.toMatchObject({
+      await expect(run()).resolves.toMatchObject({
         status: "created",
-        brief: { storageId: "edge-storage", artworkStorageId: "artwork-storage" },
+        brief: {
+          storageId: corrupt ? "fresh-audio" : "edge-storage",
+          artworkStorageId: corrupt ? "fresh-cover" : "artwork-storage",
+        },
       });
-      expect(renderTrendingPodcastArtworkPng).not.toHaveBeenCalled();
+      expect(getTrendingOpenAIClient).not.toHaveBeenCalled();
+      expect(reads).toBe(transient ? 2 : 1);
+      expect(speech).toEqual(
+        corrupt ? [expect.stringContaining("Cached spoken summary")] : [],
+      );
+      if (condition !== "valid") return;
 
       const operationByFunction = {
         "trending:claimTrendingBriefJob": "claim-job",
@@ -901,22 +955,24 @@ describe("cached trending brief reuse", () => {
         "trending:finalizeTrendingBriefJob": "finalize-job",
       } as const;
       const validity = await Promise.all(
-        vi.mocked(fetchMutation).mock.calls.map(async ([reference, callArgs]) => {
-          const functionName = getFunctionName(
-            reference,
-          ) as keyof typeof operationByFunction;
-          const { attestation, ...writeArgs } = (callArgs ?? {}) as Record<
-            string,
-            unknown
-          > & { attestation?: never };
-          return await verifyPublicAudioWriteAttestation({
-            pipeline: "trending",
-            operation: operationByFunction[functionName],
-            args: writeArgs,
-            attestation,
-            secret: "server-secret",
-          });
-        }),
+        vi
+          .mocked(fetchMutation)
+          .mock.calls.map(async ([reference, callArgs]) => {
+            const functionName = getFunctionName(
+              reference,
+            ) as keyof typeof operationByFunction;
+            const { attestation, ...writeArgs } = (callArgs ?? {}) as Record<
+              string,
+              unknown
+            > & { attestation?: never };
+            return await verifyPublicAudioWriteAttestation({
+              pipeline: "trending",
+              operation: operationByFunction[functionName],
+              args: writeArgs,
+              attestation,
+              secret: "server-secret",
+            });
+          }),
       );
       expect(validity).toEqual([true, true, true, true]);
     },
