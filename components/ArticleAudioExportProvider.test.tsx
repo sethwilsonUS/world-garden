@@ -1,13 +1,13 @@
 // @vitest-environment jsdom
 
 import { act, useEffect } from "react";
+import { ConvexError } from "convex/values";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   ArticleAudioExportProvider,
   useArticleAudioExports,
 } from "./ArticleAudioExportProvider";
-import { AuthAwareTtsProfileProvider } from "@/lib/tts-audience";
 
 Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
 
@@ -15,12 +15,14 @@ const mocks = vi.hoisted(() => ({
   auth: {
     isLoaded: true,
     isSignedIn: false as boolean | undefined,
+    userId: null as string | null,
   },
   convexAuth: {
     isLoading: false,
     isAuthenticated: false,
   },
   startExport: vi.fn(),
+  recent: vi.fn(),
 }));
 
 vi.mock("@clerk/nextjs", () => ({
@@ -30,7 +32,7 @@ vi.mock("@clerk/nextjs", () => ({
 vi.mock("convex/react", () => ({
   useConvexAuth: () => mocks.convexAuth,
   useMutation: () => mocks.startExport,
-  useQuery: () => [],
+  useQuery: mocks.recent,
 }));
 
 type ExportContext = ReturnType<typeof useArticleAudioExports>;
@@ -47,11 +49,9 @@ const ContextProbe = () => {
 };
 
 const Harness = () => (
-  <AuthAwareTtsProfileProvider>
-    <ArticleAudioExportProvider>
-      <ContextProbe />
-    </ArticleAudioExportProvider>
-  </AuthAwareTtsProfileProvider>
+  <ArticleAudioExportProvider>
+    <ContextProbe />
+  </ArticleAudioExportProvider>
 );
 
 const context = (): ExportContext => {
@@ -67,12 +67,14 @@ describe("ArticleAudioExportProvider auth bridge", () => {
     vi.resetAllMocks();
     mocks.auth.isLoaded = true;
     mocks.auth.isSignedIn = false;
+    mocks.auth.userId = null;
+    mocks.recent.mockReturnValue([]);
     mocks.convexAuth.isLoading = false;
     mocks.convexAuth.isAuthenticated = false;
     mocks.startExport.mockResolvedValue({
       exportId: "export-1",
       status: "queued",
-      ttsProvider: "edge",
+      access: "guest",
     });
     window.localStorage.setItem(
       "cg-article-audio-export-client-id",
@@ -95,7 +97,7 @@ describe("ArticleAudioExportProvider auth bridge", () => {
     container.remove();
   });
 
-  it("pins a resolved guest export to Edge", async () => {
+  it("only sends a guest expectation after both connections confirm sign-out", async () => {
     await act(async () => {
       await context().queueExport({
         articleId: "article-1",
@@ -106,7 +108,7 @@ describe("ArticleAudioExportProvider auth bridge", () => {
     expect(mocks.startExport).toHaveBeenCalledWith({
       clientId: "client-1",
       articleId: "article-1",
-      expectedTtsProvider: "edge",
+      expectedAccess: { kind: "guest" },
     });
   });
 
@@ -136,35 +138,47 @@ describe("ArticleAudioExportProvider auth bridge", () => {
     expect(mocks.startExport).not.toHaveBeenCalled();
   });
 
-  it("falls back to an Edge export after the Convex auth bridge fails", async () => {
-    mocks.auth.isSignedIn = true;
-    mocks.convexAuth.isLoading = false;
-    mocks.convexAuth.isAuthenticated = false;
-    await act(async () => {
-      root.render(<Harness />);
-    });
-
-    await act(async () => {
-      await context().queueExport({
-        articleId: "article-1",
-        title: "The Prancing Pony",
+  it.each([
+    { signedIn: true, authenticated: false, userId: "alice" },
+    { signedIn: false, authenticated: true, userId: null },
+    { signedIn: true, authenticated: true, userId: null },
+  ])(
+    "requires a manual retry when Clerk and Convex disagree (%j)",
+    async ({ signedIn, authenticated, userId }) => {
+      mocks.auth.isSignedIn = signedIn;
+      mocks.auth.userId = userId;
+      mocks.convexAuth.isAuthenticated = authenticated;
+      await act(async () => {
+        root.render(<Harness />);
       });
-    });
 
-    expect(mocks.startExport).toHaveBeenCalledWith({
-      clientId: "client-1",
-      articleId: "article-1",
-      expectedTtsProvider: "edge",
-    });
-  });
+      await expect(
+        context().queueExport({
+          articleId: "article-1",
+          title: "The Prancing Pony",
+        }),
+      ).rejects.toThrow(/refresh/i);
+      expect(mocks.recent.mock.calls.at(-1)?.[1]).toBe("skip");
 
-  it("pins a fully authenticated export to the active OpenAI provider", async () => {
+      mocks.auth.isSignedIn = true;
+      mocks.auth.userId = "alice";
+      mocks.convexAuth.isAuthenticated = true;
+      await act(async () => {
+        root.render(<Harness />);
+      });
+      expect(mocks.startExport).not.toHaveBeenCalled();
+    },
+  );
+
+  it("sends the expected account, independent of voice", async () => {
     mocks.auth.isSignedIn = true;
+    mocks.auth.userId = "alice";
     mocks.convexAuth.isAuthenticated = true;
     mocks.startExport.mockResolvedValue({
-      exportId: "export-openai",
+      exportId: "export-private",
       status: "queued",
-      ttsProvider: "openai",
+      access: "owner",
+      ttsProvider: "edge",
     });
     await act(async () => {
       root.render(<Harness />);
@@ -180,36 +194,206 @@ describe("ArticleAudioExportProvider auth bridge", () => {
     expect(mocks.startExport).toHaveBeenCalledWith({
       clientId: "client-1",
       articleId: "article-1",
-      expectedTtsProvider: "openai",
+      expectedAccess: { kind: "owner", userId: "alice" },
     });
   });
 
-  it("rejects a job when the server resolves a different voice provider", async () => {
+  it("declines an inconsistent response without resubmitting", async () => {
     mocks.auth.isSignedIn = true;
+    mocks.auth.userId = "alice";
     mocks.convexAuth.isAuthenticated = true;
-    mocks.startExport.mockResolvedValue({
-      exportId: "export-edge",
-      status: "queued",
-      ttsProvider: "edge",
-    });
     await act(async () => {
       root.render(<Harness />);
     });
-
-    let receivedError: unknown;
     await act(async () => {
-      try {
-        await context().queueExport({
+      await expect(
+        context().queueExport({
           articleId: "article-1",
           title: "The Two Trees",
-        });
-      } catch (error) {
-        receivedError = error;
-      }
+        }),
+      ).rejects.toThrow(/refresh/i);
     });
+    expect(mocks.startExport).toHaveBeenCalledOnce();
+  });
 
-    expect(receivedError).toEqual(
-      new Error("Article audio voice changed. Please try the export again."),
+  it("clears history, announcements and pending work through guest → Alice → Bob → signed out", async () => {
+    const ready = {
+      _id: "guest-file",
+      articleId: "article-1",
+      title: "Guest history",
+      access: "guest",
+      status: "ready",
+      matchesCurrentRequest: true,
+      sectionCount: 1,
+      completedSectionCount: 1,
+      createdAt: 1,
+      updatedAt: 1,
+    };
+    const signInAs = async (userId: string | null) => {
+      mocks.auth.userId = userId;
+      mocks.auth.isSignedIn = userId !== null;
+      mocks.convexAuth.isAuthenticated = userId !== null;
+      await act(async () => {
+        root.render(<Harness />);
+      });
+    };
+    mocks.recent.mockReturnValue([ready]);
+    await signInAs(null);
+    expect(container.textContent).toContain("Guest history");
+
+    const aliceRecording = {
+      ...ready,
+      _id: "older-file",
+      title: "Alice’s Marin recording",
+      access: "owner",
+      ownerUserId: "alice",
+      matchesCurrentRequest: false,
+      ttsCacheKey: "older-marin",
+    };
+    mocks.recent.mockReturnValue([aliceRecording]);
+    await signInAs("alice");
+    expect(container.textContent).not.toContain("Guest history");
+    expect(container.textContent).toContain("Alice’s Marin recording");
+    expect(container.querySelector("a")?.getAttribute("href")).toBe(
+      "/api/article/audio-export/older-file?download=1",
     );
+
+    const pending = Promise.withResolvers<unknown>();
+    mocks.startExport.mockReturnValueOnce(pending.promise);
+    let request!: ReturnType<ExportContext["queueExport"]>;
+    await act(async () => {
+      request = context().queueExport({
+        articleId: "article-1",
+        title: "Alice’s pending export",
+      });
+      context().registerDirectDownload({
+        title: "Alice’s download",
+        href: "/episode",
+      });
+    });
+    expect(context().isStartingArticle("article-1")).toBe(true);
+    expect(container.textContent).toContain("Alice’s pending export");
+    expect(container.querySelector('[role="status"]')?.textContent).toContain(
+      "Alice",
+    );
+
+    // Keep returning Alice's cached subscription until the new query resolves.
+    await signInAs("bob");
+    expect(context().isStartingArticle("article-1")).toBe(false);
+    expect(context().jobs).toEqual([]);
+    expect(container.textContent).not.toContain("Alice");
+    mocks.recent.mockReturnValue([
+      {
+        ...aliceRecording,
+        _id: "bob-file",
+        ownerUserId: "bob",
+        title: "Bob’s recording",
+      },
+    ]);
+    await signInAs("bob");
+    expect(container.textContent).toContain("Bob’s recording");
+
+    await signInAs(null);
+    expect(container.textContent).not.toContain("Bob");
+    await act(async () => {
+      pending.resolve({
+        exportId: "alice-job",
+        status: "queued",
+        access: "owner",
+      });
+      await request;
+    });
+    expect(container.textContent).not.toContain("Alice");
+    expect(context().jobs).toEqual([]);
+    expect(mocks.startExport).toHaveBeenCalledOnce();
+    mocks.recent.mockReturnValue([ready]);
+    await signInAs(null);
+    expect(container.textContent).toContain("Guest history");
+  });
+
+  it("announces a declined retry and leaves resubmission to the reader", async () => {
+    const failed = {
+      _id: "failed-job",
+      articleId: "article-1",
+      title: "Bree",
+      status: "failed",
+      access: "guest",
+      matchesCurrentRequest: true,
+      sectionCount: 1,
+      completedSectionCount: 0,
+      createdAt: 1,
+      updatedAt: 1,
+    };
+    mocks.recent.mockReturnValue([failed]);
+    mocks.startExport.mockRejectedValueOnce(
+      new ConvexError("Your account changed. Refresh the page and try again."),
+    );
+    await act(async () => {
+      root.render(<Harness />);
+    });
+    const retry = Array.from(container.querySelectorAll("button")).find(
+      (button) => button.textContent === "Retry export",
+    );
+    expect(retry).toBeDefined();
+    await act(async () => {
+      retry?.click();
+    });
+    expect(
+      container.querySelector('article [role="alert"]')?.textContent,
+    ).toContain("Refresh the page and try again.");
+    expect(mocks.startExport).toHaveBeenCalledOnce();
+    expect(context().isStartingArticle("article-1")).toBe(false);
+  });
+
+  it("distinguishes two downloads by the recorded voice, including a fallback", async () => {
+    const marin =
+      "tts:openai:gpt-4o-mini-tts:marin:curio-warm-narrator-v1:ttsNorm:3";
+    const aria = "tts:edge:edge-tts:en-US-AriaNeural:edge-default:ttsNorm:3";
+    const recording = {
+      _id: "marin",
+      articleId: "article-1",
+      title: "Bree",
+      status: "ready",
+      access: "owner",
+      ownerUserId: "alice",
+      ttsCacheKey: marin,
+      producedTtsCacheKey: marin,
+      matchesCurrentRequest: true,
+      sectionCount: 1,
+      completedSectionCount: 1,
+      createdAt: 1,
+      updatedAt: 1,
+    };
+    mocks.auth.isSignedIn = true;
+    mocks.auth.userId = "alice";
+    mocks.convexAuth.isAuthenticated = true;
+    mocks.recent.mockReturnValue([
+      recording,
+      {
+        ...recording,
+        _id: "fallback",
+        producedTtsCacheKey: aria,
+        matchesCurrentRequest: false,
+      },
+    ]);
+    await act(async () => {
+      root.render(<Harness />);
+    });
+    expect(
+      container
+        .querySelector(
+          'a[aria-label="Download audio for Bree, narrated by Marin"]',
+        )
+        ?.getAttribute("href"),
+    ).toBe("/api/article/audio-export/marin?download=1");
+    expect(
+      container
+        .querySelector(
+          'a[aria-label="Download audio for Bree, narrated by Aria"]',
+        )
+        ?.getAttribute("href"),
+    ).toBe("/api/article/audio-export/fallback?download=1");
+    expect(container.textContent).toContain("Narrated by Aria");
+    expect(container.textContent).toContain("Narrated by Marin");
   });
 });

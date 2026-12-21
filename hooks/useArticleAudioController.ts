@@ -283,12 +283,9 @@ export const useArticleAudioController = ({
       (job) =>
         job.articleId === articleId &&
         job.narrationHash === activeNarrationHash &&
-        job.ttsCacheKey === activeTtsCacheKey &&
-        job.ttsProvider === activeTtsProfile.provider,
+        job.matchesCurrentRequest,
     ) ?? null;
-  const isExportStarting = articleId
-    ? isStartingArticle(articleId, activeTtsProfile.provider)
-    : false;
+  const isExportStarting = articleId ? isStartingArticle(articleId) : false;
   const isExportRunning =
     currentArticleExport?.status === "queued" ||
     currentArticleExport?.status === "running";

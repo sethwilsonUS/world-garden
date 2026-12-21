@@ -15,14 +15,14 @@ import { useAuth } from "@clerk/nextjs";
 import { useConvexAuth, useMutation, useQuery } from "convex/react";
 import { api } from "@/convex/_generated/api";
 import { type Id } from "@/convex/_generated/dataModel";
-import { useTtsProfile } from "@/lib/tts-audience";
-import type { TtsProvider } from "@/lib/tts-profile";
+import { ConvexError } from "convex/values";
 import {
   ArticleAudioExportTray,
   type TrayJob,
 } from "@/components/ArticleAudioExportTray";
-import { getTtsMetadata } from "@/lib/tts-profile";
 
+const ACCESS_CHANGED =
+  "We couldn't verify the account for this export. Refresh the page and try again.";
 const CLIENT_ID_STORAGE_KEY = "cg-article-audio-export-client-id";
 
 type ArticleAudioExportJob = {
@@ -35,9 +35,9 @@ type ArticleAudioExportJob = {
   completedSectionCount: number;
   narrationHash?: string;
   ttsCacheKey?: string;
-  ttsProvider?: TtsProvider;
-  lastError?: string;
-  audioUrl?: string | null;
+  ttsProvider?: string;
+  producedTtsCacheKey?: string;
+  matchesCurrentRequest: boolean;
   createdAt: number;
   updatedAt: number;
 };
@@ -45,7 +45,6 @@ type ArticleAudioExportJob = {
 type StartingJob = {
   articleId: string;
   title: string;
-  ttsProvider: TtsProvider;
   startedAt: number;
 };
 
@@ -64,7 +63,7 @@ type ArticleAudioExportContextValue = {
     title: string;
   }) => Promise<{ exportId: string; status: ArticleAudioExportJob["status"] }>;
   dismissExport: (exportId: string) => Promise<void>;
-  isStartingArticle: (articleId: string, ttsProvider: TtsProvider) => boolean;
+  isStartingArticle: (articleId: string) => boolean;
   registerDirectDownload: (args: { title: string; href: string }) => void;
 };
 
@@ -117,11 +116,15 @@ export const ArticleAudioExportProvider = ({
 }: {
   children: ReactNode;
 }) => {
-  const ttsProfile = useTtsProfile();
-  const { isLoaded: isClerkLoaded, isSignedIn } = useAuth();
-  const { isLoading: isConvexAuthLoading } = useConvexAuth();
-  const isAuthBridgePending =
-    !isClerkLoaded || (isSignedIn === true && isConvexAuthLoading);
+  const { isLoaded, isSignedIn, userId } = useAuth();
+  const { isLoading, isAuthenticated } = useConvexAuth();
+  const isAuthBridgePending = !isLoaded || isLoading;
+  const expectedAccess = useMemo(() => {
+    if (isAuthBridgePending || isSignedIn !== isAuthenticated) return null;
+    if (isSignedIn && userId) return { kind: "owner", userId } as const;
+    if (isSignedIn === false && !userId) return { kind: "guest" } as const;
+    return null;
+  }, [isAuthBridgePending, isSignedIn, isAuthenticated, userId]);
   const hasMounted = useSyncExternalStore(
     emptySubscribe,
     () => true,
@@ -137,11 +140,21 @@ export const ArticleAudioExportProvider = ({
     assertive: "",
   });
   const previousStatusesRef = useRef<Record<string, string>>({});
-  const activeTtsMetadata = useMemo(
-    () => getTtsMetadata(ttsProfile),
-    [ttsProfile],
-  );
-  const activeTtsCacheKey = activeTtsMetadata.ttsCacheKey;
+  const scope =
+    expectedAccess?.kind === "owner"
+      ? `owner:${expectedAccess.userId}`
+      : expectedAccess?.kind;
+  const [previousScope, setPreviousScope] = useState(scope);
+  // Clear the old reader's state before commit, without remounting playback.
+  if (previousScope !== scope) {
+    setPreviousScope(scope);
+    setStartingJobs([]);
+    setDirectDownloads([]);
+    setAnnouncements({ polite: "", assertive: "" });
+  }
+  useEffect(() => {
+    previousStatusesRef.current = {};
+  }, [scope]);
 
   useEffect(() => {
     let cancelled = false;
@@ -157,29 +170,25 @@ export const ArticleAudioExportProvider = ({
 
   const queriedJobs = useQuery(
     api.articleExports.getRecentArticleAudioExports,
-    clientId ? { clientId, limit: 4, ttsCacheKey: activeTtsCacheKey } : "skip",
+    clientId && expectedAccess
+      ? { clientId, limit: 4, expectedAccess }
+      : "skip",
   );
-  const jobs = useMemo(
-    () =>
-      (queriedJobs ?? []).filter(
-        (job) =>
-          job.ttsCacheKey === activeTtsCacheKey &&
-          job.ttsProvider === ttsProfile.provider,
-      ),
-    [activeTtsCacheKey, queriedJobs, ttsProfile.provider],
-  );
-  const mergedJobs = useMemo(() => {
-    const activeJobKeys = new Set<string>(
-      jobs.map(
-        (job) => `${job.articleId as string}::${job.ttsProvider ?? "legacy"}`,
-      ),
+  const mergedJobs = useMemo<ArticleAudioExportJob[]>(() => {
+    if (!expectedAccess) return [];
+    const jobs = (queriedJobs ?? []).filter(
+      (job) =>
+        job.access === expectedAccess.kind &&
+        (expectedAccess.kind === "guest" ||
+          job.ownerUserId === expectedAccess.userId),
+    );
+    const activeArticleIds = new Set<string>(
+      jobs
+        .filter((job) => job.matchesCurrentRequest && job.status !== "failed")
+        .map((job) => job.articleId),
     );
     const optimisticJobs = startingJobs
-      .filter(
-        (job) =>
-          job.ttsProvider === ttsProfile.provider &&
-          !activeJobKeys.has(`${job.articleId}::${job.ttsProvider}`),
-      )
+      .filter((job) => !activeArticleIds.has(job.articleId))
       .map(
         (job) =>
           ({
@@ -190,17 +199,16 @@ export const ArticleAudioExportProvider = ({
             stage: "queued",
             sectionCount: 0,
             completedSectionCount: 0,
-            ttsCacheKey: activeTtsCacheKey,
-            ttsProvider: job.ttsProvider,
+            matchesCurrentRequest: true,
             createdAt: job.startedAt,
             updatedAt: job.startedAt,
           }) satisfies ArticleAudioExportJob,
       );
 
-    return [...optimisticJobs, ...(jobs as ArticleAudioExportJob[])]
-      .sort((a, b) => b.createdAt - a.createdAt)
+    return [...optimisticJobs, ...jobs]
+      .sort((a, b) => b.updatedAt - a.updatedAt)
       .slice(0, 4);
-  }, [activeTtsCacheKey, jobs, startingJobs, ttsProfile.provider]);
+  }, [expectedAccess, queriedJobs, startingJobs]);
   const trayJobs = useMemo<TrayJob[]>(() => {
     const exportJobs = mergedJobs.map(
       (job) =>
@@ -232,7 +240,7 @@ export const ArticleAudioExportProvider = ({
     );
 
     return [...downloadJobs, ...exportJobs]
-      .sort((a, b) => b.createdAt - a.createdAt)
+      .sort((a, b) => b.updatedAt - a.updatedAt)
       .slice(0, 4);
   }, [directDownloads, mergedJobs]);
 
@@ -300,7 +308,7 @@ export const ArticleAudioExportProvider = ({
         );
       }
 
-      const requestedTtsProvider = ttsProfile.provider;
+      if (!expectedAccess) throw new Error(ACCESS_CHANGED);
       const resolvedClientId =
         clientId ?? (typeof window === "undefined" ? "" : ensureClientId());
 
@@ -312,68 +320,61 @@ export const ArticleAudioExportProvider = ({
         setClientId((current) => current ?? resolvedClientId);
       }
 
+      const pending = { articleId, title, startedAt: Date.now() };
       setStartingJobs((current) =>
-        current.some(
-          (job) =>
-            job.articleId === articleId &&
-            job.ttsProvider === requestedTtsProvider,
-        )
+        current.some((job) => job.articleId === articleId)
           ? current
-          : [
-              ...current,
-              {
-                articleId,
-                title,
-                ttsProvider: requestedTtsProvider,
-                startedAt: Date.now(),
-              },
-            ],
+          : [...current, pending],
       );
 
       try {
         const result = await startExport({
           clientId: resolvedClientId,
           articleId: articleId as Id<"articles">,
-          expectedTtsProvider: requestedTtsProvider,
+          expectedAccess,
         });
-        if (result.ttsProvider !== requestedTtsProvider) {
-          throw new Error(
-            "Article audio voice changed. Please try the export again.",
-          );
+        if (result.access !== expectedAccess.kind) {
+          throw new ConvexError(ACCESS_CHANGED);
         }
         return {
           exportId: result.exportId as string,
           status: result.status as ArticleAudioExportJob["status"],
         };
-      } finally {
-        setStartingJobs((current) =>
-          current.filter(
-            (job) =>
-              job.articleId !== articleId ||
-              job.ttsProvider !== requestedTtsProvider,
-          ),
+      } catch (error) {
+        if (error instanceof ConvexError && typeof error.data === "string") {
+          throw new Error(error.data, { cause: error });
+        }
+        throw new Error(
+          "Could not start the export. Refresh the page and try again.",
+          {
+            cause: error,
+          },
         );
+      } finally {
+        setStartingJobs((current) => current.filter((job) => job !== pending));
       }
     },
-    [clientId, isAuthBridgePending, startExport, ttsProfile.provider],
+    [clientId, isAuthBridgePending, expectedAccess, startExport],
   );
 
   const dismissExport = useCallback(
     async (exportId: string) => {
-      if (!clientId) return;
-      await dismissExportMutation({
+      if (!clientId || !expectedAccess) return;
+      const result = await dismissExportMutation({
         exportId: exportId as Id<"articleAudioExports">,
         clientId,
+        expectedAccess,
+      }).catch((error: unknown) => {
+        throw new Error(ACCESS_CHANGED, { cause: error });
       });
+      if (!result.dismissed) throw new Error(ACCESS_CHANGED);
     },
-    [clientId, dismissExportMutation],
+    [clientId, dismissExportMutation, expectedAccess],
   );
 
   const isStartingArticle = useCallback(
-    (articleId: string, ttsProvider: TtsProvider) =>
-      startingJobs.some(
-        (job) => job.articleId === articleId && job.ttsProvider === ttsProvider,
-      ),
+    (articleId: string) =>
+      startingJobs.some((job) => job.articleId === articleId),
     [startingJobs],
   );
 
@@ -418,6 +419,7 @@ export const ArticleAudioExportProvider = ({
       {children}
       {hasMounted ? (
         <ArticleAudioExportTray
+          key={scope}
           jobs={trayJobs}
           onDismiss={(exportId) => {
             if (exportId.startsWith("download-")) {
@@ -429,27 +431,13 @@ export const ArticleAudioExportProvider = ({
             if (exportId.startsWith("pending-")) {
               const articleId = exportId.slice("pending-".length);
               setStartingJobs((current) =>
-                current.filter(
-                  (job) =>
-                    job.articleId !== articleId ||
-                    job.ttsProvider !== ttsProfile.provider,
-                ),
+                current.filter((job) => job.articleId !== articleId),
               );
               return;
             }
-            void dismissExport(exportId);
+            return dismissExport(exportId);
           }}
-          onRetry={(articleId) => {
-            const matchingJob = mergedJobs.find(
-              (job) =>
-                job.articleId === articleId &&
-                job.ttsProvider === ttsProfile.provider,
-            );
-            void queueExport({
-              articleId,
-              title: matchingJob?.title ?? "Wikipedia article",
-            });
-          }}
+          onRetry={(articleId, title) => queueExport({ articleId, title })}
           politeAnnouncement={announcements.polite}
           assertiveAnnouncement={announcements.assertive}
         />
