@@ -386,6 +386,7 @@ export const getArticleAudioExportById = query({
     }
     return {
       ...exportStatus(record, access),
+      byteLength: record.byteLength,
       audioUrl:
         access === "guest" && record.status === "ready" && record.storageId
           ? await ctx.storage.getUrl(record.storageId)
@@ -470,6 +471,7 @@ export const getArticleAudioExportForServer = mutation({
       status: record.status,
       access,
       ttsProvider,
+      byteLength: record.byteLength,
       audioUrl,
     };
   },

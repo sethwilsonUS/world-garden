@@ -848,6 +848,7 @@ describe("personal playlist data helpers", () => {
       articleId: "article-1" as Id<"articles">,
       slug: "mars",
       title: "Mars",
+      byteLength: 123,
       status: "ready",
       storageId: "storage-1" as Id<"_storage">,
     });
@@ -877,6 +878,7 @@ describe("personal playlist data helpers", () => {
 
     expect(resolved).toEqual({
       title: "Mars",
+      byteLength: 123,
       audioUrl: "https://cdn.example.com/storage-1.mp3",
     });
     expect(getStorageUrl).toHaveBeenCalledTimes(1);

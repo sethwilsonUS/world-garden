@@ -359,7 +359,9 @@ export const getEpisodeForPersonalFeedServer = mutation({
       return null;
     }
     const audioUrl = await ctx.storage.getUrl(episode.storageId);
-    return audioUrl ? { title: episode.title, audioUrl } : null;
+    return audioUrl
+      ? { title: episode.title, audioUrl, byteLength: episode.byteLength }
+      : null;
   },
 });
 

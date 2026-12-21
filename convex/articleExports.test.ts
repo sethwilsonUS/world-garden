@@ -2014,6 +2014,7 @@ describe("getArticleAudioExportForServer", () => {
       articleId: article._id,
       clientId: "client-1",
       title: article.title,
+      byteLength: 123,
       status: "ready",
       storageId: "storage-openai",
       narrationHash: buildArticleNarrationHash(article as never),
@@ -2054,6 +2055,7 @@ describe("getArticleAudioExportForServer", () => {
     ).resolves.toEqual({
       _id: "export-1",
       title: "Owner-only article",
+      byteLength: 123,
       status: "ready",
       access: "owner",
       ttsProvider: "openai",
