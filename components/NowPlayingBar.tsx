@@ -257,21 +257,27 @@ export const NowPlayingBar = ({
     const previousBodyPadding = body.style.paddingBottom;
     // Keep the footer and the end of the article reachable above the bar.
     body.style.paddingBottom = `var(${NOW_PLAYING_HEIGHT_VARIABLE}, 0px)`;
+    let focusFrame = 0;
     const publish = () => {
-      const { height, top, bottom } = bar.getBoundingClientRect();
+      const { height } = bar.getBoundingClientRect();
       root.style.setProperty(
         NOW_PLAYING_HEIGHT_VARIABLE,
         `${Math.ceil(height)}px`,
       );
 
-      // Scroll padding protects future focus moves. The reader can already
-      // be on Retry when the bar opens or grows around an error message.
+      // Wait for the new scroll padding to take effect. The reader can
+      // already be on Retry when the bar opens or grows around an error.
+      if (focusFrame) cancelAnimationFrame(focusFrame);
       const focused = document.activeElement;
       if (!focused?.closest("[data-article-listening-controls]")) return;
-      const bounds = focused.getBoundingClientRect();
-      if (bounds.bottom > top && bounds.top < bottom) {
-        focused.scrollIntoView({ block: "nearest", inline: "nearest" });
-      }
+      focusFrame = requestAnimationFrame(() => {
+        if (focused !== document.activeElement) return;
+        const { top, bottom } = bar.getBoundingClientRect();
+        const bounds = focused.getBoundingClientRect();
+        if (bounds.bottom > top && bounds.top < bottom) {
+          focused.scrollIntoView({ block: "nearest", inline: "nearest" });
+        }
+      });
     };
     publish();
     const observer =
@@ -281,6 +287,7 @@ export const NowPlayingBar = ({
     observer?.observe(bar);
 
     return () => {
+      if (focusFrame) cancelAnimationFrame(focusFrame);
       observer?.disconnect();
       root.style.removeProperty(NOW_PLAYING_HEIGHT_VARIABLE);
       body.style.paddingBottom = previousBodyPadding;

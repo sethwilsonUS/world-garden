@@ -1820,6 +1820,10 @@ test("Play all advances away from the article and keeps reading shortcuts out of
   await expect(page.getByRole("main")).toBeFocused();
 });
 
+// Desktop WebKit on macOS uses Option+Tab to include buttons.
+const nextControlKey = (browserName: string) =>
+  browserName === "webkit" && process.platform === "darwin" ? "Alt+Tab" : "Tab";
+
 for (const { width, height, textSize } of [
   { width: 320, height: 568, textSize: 100 },
   { width: 568, height: 320, textSize: 100 },
@@ -1828,8 +1832,10 @@ for (const { width, height, textSize } of [
   { width: 1280, height: 720, textSize: 200 },
 ]) {
   test(`keeps article Retry and Skip above Now playing at ${width}×${height} with ${textSize}% text`, async ({
+    browserName,
     page,
   }) => {
+    const nextControl = nextControlKey(browserName);
     await page.setViewportSize({ width, height });
     await page.emulateMedia({ colorScheme: "dark", reducedMotion: "reduce" });
     await mockArticleData(page);
@@ -1889,12 +1895,12 @@ for (const { width, height, textSize } of [
     await expectClearFocus("Pause playing all sections");
     await page.locator("audio").dispatchEvent("ended");
     await expectClearFocus("Retry Early life");
-    await page.keyboard.press("Tab");
+    await page.keyboard.press(nextControl);
     await expectClearFocus("Skip Early life");
     await page.keyboard.press("Enter");
     await expectClearFocus("Retry Recognition");
-    await page.keyboard.press("Tab");
-    await page.keyboard.press("Tab");
+    await page.keyboard.press(nextControl);
+    await page.keyboard.press(nextControl);
     await expectClearFocus("Stop playing all sections");
     await page.keyboard.press("Space");
     await expect(playAll).toBeFocused();
@@ -1906,9 +1912,7 @@ test("Play all pauses for keyboard Retry or Skip without moving reading progress
   browserName,
   page,
 }) => {
-  // Desktop WebKit on macOS uses Option+Tab to include buttons.
-  const nextControl =
-    browserName === "webkit" && process.platform === "darwin" ? "Alt+Tab" : "Tab";
+  const nextControl = nextControlKey(browserName);
   await mockArticleData(page);
   await mockMediaPlayback(page);
   let summaryReady = false;
