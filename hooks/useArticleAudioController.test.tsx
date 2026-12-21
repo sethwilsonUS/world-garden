@@ -547,13 +547,17 @@ describe("useArticleAudioController", () => {
   });
 
   it.each([
-    { reader: null, action: "continue" },
-    { reader: "A", action: "continue" },
-    { reader: "A", action: "switch" },
-    { reader: "A", action: "stop" },
+    { reader: null, action: "continue", pause: "never" },
+    { reader: "A", action: "continue", pause: "never" },
+    { reader: null, action: "continue", pause: "before" },
+    { reader: "A", action: "continue", pause: "after" },
+    { reader: "A", action: "switch", pause: "never" },
+    { reader: "A", action: "switch", pause: "after" },
+    { reader: "A", action: "stop", pause: "before" },
+    { reader: "A", action: "change section", pause: "after" },
   ])(
-    "only records audio heard by the first confirmed reader ($reader, then $action)",
-    async ({ reader, action }) => {
+    "only records audio heard by the first confirmed reader ($reader, then $action, pause $pause)",
+    async ({ reader, action, pause }) => {
       const key = `curio-garden-history:${reader ? "owner:A" : "guest"}`;
       const otherKey = "curio-garden-history:owner:B";
       const previous = JSON.stringify([
@@ -575,7 +579,9 @@ describe("useArticleAudioController", () => {
         );
       };
       await identify();
-      mocks.generateTts.mockResolvedValue(audioResult("blob:section-1"));
+      mocks.generateTts.mockImplementation(async ({ sectionKey }) =>
+        audioResult("blob:" + sectionKey),
+      );
       await act(async () => controller().actions.listenSection(1));
       expect(controller().state.playback.status).toBe("playing");
       expect(localStorage.getItem(key)).toBeNull();
@@ -585,10 +591,24 @@ describe("useArticleAudioController", () => {
           audio.currentTime += 0.25;
           audio.dispatchEvent(new Event("timeupdate"));
         });
+      if (pause === "before") act(() => controller().actions.togglePlayback());
       await identify(reader);
+      if (pause === "after") act(() => controller().actions.togglePlayback());
       const visit = () => JSON.parse(localStorage.getItem(key)!)[0];
       expect(visit().lastSectionKey).toBeUndefined();
+      if (pause !== "never") {
+        expect(audio.paused).toBe(true);
+        for (const time of [8, 3]) {
+          act(() => {
+            controller().actions.seek(time);
+            audio.dispatchEvent(new Event("timeupdate"));
+          });
+          expect(visit().lastSectionKey).toBeUndefined();
+        }
+      }
       if (action === "continue") {
+        if (audio.paused) act(() => controller().actions.togglePlayback());
+        expect(audio.paused).toBe(false);
         act(() => {
           audio.dispatchEvent(new Event("timeupdate"));
         });
@@ -601,12 +621,23 @@ describe("useArticleAudioController", () => {
       } else if (action === "stop") {
         await act(async () => controller().actions.stopPlayAll());
         listen();
+      } else if (action === "change section") {
+        await act(async () => controller().actions.listenSection(0));
+        listen();
+        expect(visit().lastSectionKey).toBe("section-0");
       }
       await identify();
       await identify("B");
+      if (action === "switch" && audio.paused) {
+        act(() => controller().actions.togglePlayback());
+      }
       listen();
       expect(localStorage.getItem(otherKey)).toBe(previous);
-      if (action !== "continue") expect(visit().lastSectionKey).toBeUndefined();
+      if (action === "stop" || action === "switch") {
+        await identify(reader);
+        listen();
+        expect(visit().lastSectionKey).toBeUndefined();
+      }
       localStorage.removeItem(key);
       localStorage.removeItem(otherKey);
     },
