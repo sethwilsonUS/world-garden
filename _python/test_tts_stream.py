@@ -45,6 +45,7 @@ def post(**body):
             thread.join(timeout=5)
 
 
+@patch.dict("os.environ", {"LOCAL_MODE": "true", "VERCEL": "", "VERCEL_ENV": ""})
 class EdgeSpeechTests(unittest.TestCase):
     def test_discards_every_byte_from_incomplete_attempt(self):
         interrupted = turn(audio(SILENCE))

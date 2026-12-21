@@ -1,0 +1,9 @@
+{
+  "body": "{\"text\":\"Eärendil 🌿.\",\"voiceId\":\"en-US-AriaNeural\"}",
+  "attestation": {
+    "issuedAt": 1600000000000,
+    "expiresAt": 1600000060000,
+    "nonce": "b2ca7000-2481-4fb5-925b-d4802f62c399",
+    "signature": "72ea1bd864c244a03a1ca3525a6e84f6db3f6edfad97ae10194f83928da1ee43"
+  }
+}

@@ -1,18 +1,17 @@
+import { isLocalSpeechMode } from "./runtime-mode";
 import { isTrustedAudioGenerationBaseUrl } from "./audio-generation-url";
 import {
   createServerAttestation,
+  getServerAttestationSecret,
+  parseServerAttestationHeader,
+  verifyServerAttestation,
   requireServerAttestationSecret,
 } from "./server-attestation";
+import type { TtsRequest } from "./tts-contract";
 import { TTS_AI_COST_SOURCE_HEADER } from "./tts-source-attestation";
 
 const REQUEST_HEADER = "X-Curio-TTS-Request";
 const REQUEST_SCOPE = "tts:generate";
-
-// A browser build flag cannot authorize unsigned speech on a deployed server.
-export const isLocalSpeechMode = (): boolean =>
-  process.env.LOCAL_MODE === "true" &&
-  !process.env.VERCEL &&
-  !process.env.VERCEL_ENV;
 
 const requestPayload = (url: string, body: string, headers: Headers) =>
   ["POST", url, body, headers.get(TTS_AI_COST_SOURCE_HEADER)] as const;
@@ -33,4 +32,52 @@ export const signTtsRequest = async (
     secret: requireServerAttestationSecret(),
   });
   headers.set(REQUEST_HEADER, JSON.stringify(attestation));
+};
+
+const requestError = (status: number, error: string) => ({
+  response: Response.json(
+    { error },
+    { status, headers: { "Cache-Control": "no-store" } },
+  ),
+});
+
+/** Verify the serialized request before using the text, source or other claims. */
+export const readTtsRequest = async (
+  req: Request,
+  path: "/api/tts" | "/api/tts/edge",
+): Promise<{ body: TtsRequest } | { response: Response }> => {
+  const local = isLocalSpeechMode();
+  const attestation = parseServerAttestationHeader(
+    req.headers.get(REQUEST_HEADER),
+  );
+  const forbidden = () =>
+    requestError(403, "A verified speech request is required.");
+  if (
+    !local &&
+    (!attestation ||
+      req.method !== "POST" ||
+      new URL(req.url).pathname !== path)
+  ) {
+    return forbidden();
+  }
+  const raw = await req.text();
+  if (
+    !local &&
+    !(await verifyServerAttestation({
+      scope: REQUEST_SCOPE,
+      payload: requestPayload(req.url, raw, req.headers),
+      attestation,
+      secret: getServerAttestationSecret(),
+    }))
+  ) {
+    return forbidden();
+  }
+  try {
+    const body = JSON.parse(raw) as TtsRequest;
+    if (typeof body?.text === "string") return { body };
+  } catch (error) {
+    // Never echo private text or JSON parser diagnostics.
+    if (!(error instanceof SyntaxError)) throw error;
+  }
+  return requestError(400, "Invalid speech request.");
 };

@@ -26,7 +26,11 @@ type TtsClientOptions = (
   | { apiBaseUrl?: undefined; signRequest?: never }
   | {
       apiBaseUrl: string;
-      signRequest: (url: string, body: string, headers: Headers) => Promise<void>;
+      signRequest: (
+        url: string,
+        body: string,
+        headers: Headers,
+      ) => Promise<void>;
     }
 ) & {
   headers?: Record<string, string>;
@@ -250,7 +254,8 @@ const fetchSingleTtsAudioWithMetadata = async (
         ...(fallbackPolicy ? { fallbackPolicy } : {}),
         ...(expectedTtsCacheKey ? { expectedTtsCacheKey } : {}),
       });
-      if (options?.signRequest) await options.signRequest(url, body, requestHeaders);
+      if (options?.signRequest)
+        await options.signRequest(url, body, requestHeaders);
       const resp = await fetch(url, {
         method: "POST",
         redirect: "error",

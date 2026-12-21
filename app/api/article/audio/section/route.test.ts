@@ -23,6 +23,11 @@ const after = vi.hoisted(() =>
 
 vi.mock("@clerk/nextjs/server", () => ({ auth }));
 vi.mock("convex/nextjs", () => ({ fetchQuery, fetchMutation }));
+vi.mock("convex/browser", () => ({
+  ConvexHttpClient: class {
+    mutation = fetchMutation;
+  },
+}));
 vi.mock("@/lib/tts-client", () => ({ generateTtsAudioWithMetadata }));
 vi.mock("@/convex/lib/wikipedia", () => ({
   fetchArticleByTitle,
@@ -80,6 +85,7 @@ describe("POST /api/article/audio/section", () => {
     fetchMutation.mockReset();
     generateTtsAudioWithMetadata.mockReset();
     fetchArticleByTitle.mockReset();
+    vi.stubEnv("NEXT_PUBLIC_CONVEX_URL", "https://test.convex.cloud");
     vi.stubEnv("AUDIO_GENERATION_BASE_URL", "https://trusted.example");
     vi.stubEnv("TTS_QUOTA_BYPASS_SECRET", "server-secret");
     vi.stubEnv("AI_COST_LEDGER_MODE", "observe");
@@ -648,8 +654,7 @@ describe("POST /api/article/audio/section", () => {
     expect(response.status).toBe(200);
     expect(await response.blob()).toHaveProperty("size", 3);
     expect(warn).toHaveBeenCalledWith(
-      "[article-audio-cache] Failed to persist canonical section audio:",
-      expect.any(Error),
+      "[article-audio-cache] Failed to persist canonical section audio.",
     );
   });
 

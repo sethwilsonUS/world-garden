@@ -1,3 +1,5 @@
+import { isLocalSpeechMode } from "./runtime-mode";
+
 const DEFAULT_AUDIO_GENERATION_BASE_URL = "https://curiogarden.org";
 
 const parseTrustedHttpsOrigin = (value: string | undefined): string | null => {
@@ -27,7 +29,8 @@ const parseVercelDeploymentOrigin = (
 };
 
 const parseLocalDevelopmentOrigin = (value: string): string | null => {
-  if (process.env.NODE_ENV === "production") return null;
+  if (process.env.NODE_ENV === "production" && !isLocalSpeechMode())
+    return null;
   try {
     const url = new URL(value);
     const isLoopback =
@@ -92,6 +95,11 @@ export const isTrustedAudioGenerationBaseUrl = (value: string): boolean => {
 export const getRequestAudioGenerationBaseUrl = (
   requestUrl: string,
 ): string => {
+  if (isLocalSpeechMode()) {
+    const local = parseLocalDevelopmentOrigin(requestUrl);
+    if (local) return local;
+  }
+
   const vercelDeploymentOrigin = parseVercelDeploymentOrigin(
     process.env.VERCEL_URL,
   );

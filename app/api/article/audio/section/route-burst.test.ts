@@ -1,19 +1,22 @@
+import { resolve } from "node:path";
 import { getFunctionName } from "convex/server";
 import { NextRequest } from "next/server";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { consumeRouteQuota } from "@/convex/rateLimits";
 import { invokeRegistered } from "@/convex/testing/registeredFunctions";
 import { buildArticleNarrationTracks } from "@/lib/section-narration";
-import {
-  buildTtsMetadataHeaders,
-  getTtsMetadata,
-  getTtsProfile,
-} from "@/lib/tts-profile";
+import { getTtsMetadata, getTtsProfile } from "@/lib/tts-profile";
+import { edgeSpeechResponse } from "@/test-utils/edge-tts-audio";
 import { POST } from "./route";
 
 const fetchMutation = vi.hoisted(() => vi.fn());
 const fetchQuery = vi.hoisted(() => vi.fn());
 vi.mock("convex/nextjs", () => ({ fetchQuery, fetchMutation }));
+vi.mock("convex/browser", () => ({
+  ConvexHttpClient: class {
+    mutation = fetchMutation;
+  },
+}));
 vi.mock("@clerk/nextjs/server", () => ({
   auth: async () => ({ userId: null }),
 }));
@@ -70,6 +73,7 @@ beforeEach(() => {
   vi.useFakeTimers({ toFake: ["Date"] });
   vi.stubEnv("LOCAL_MODE", "false");
   vi.stubEnv("NEXT_PUBLIC_LOCAL_MODE", "false");
+  vi.stubEnv("NEXT_PUBLIC_CONVEX_URL", "https://test.convex.cloud");
   vi.stubEnv("AUDIO_GENERATION_BASE_URL", "https://speech.example");
   vi.stubEnv("TTS_QUOTA_BYPASS_SECRET", "test-only");
   vi.stubEnv("AI_COST_LEDGER_MODE", "off");
@@ -87,15 +91,7 @@ beforeEach(() => {
   });
   vi.stubGlobal(
     "fetch",
-    vi.fn(
-      async () =>
-        new Response(Uint8Array.of(1, 2, 3), {
-          headers: {
-            "Content-Type": "audio/mpeg",
-            ...buildTtsMetadataHeaders(metadata),
-          },
-        }),
-    ),
+    vi.fn(async () => edgeSpeechResponse()),
   );
 });
 
@@ -173,17 +169,37 @@ it("does not serve a different voice at capacity even when a cached URL is prese
 });
 
 it("signs each canonical chunk for the configured destination without forwarding reader credentials", async () => {
+  vi.stubEnv("VERCEL_ENV", "preview");
+  vi.stubEnv("VERCEL_URL", "garden-preview.vercel.app");
   vi.stubEnv("VERCEL_AUTOMATION_BYPASS_SECRET", "preview-pass");
+  vi.stubEnv("EDGE_TTS_PYTHON_PATH", resolve("test-utils/fake-edge-tts.mjs"));
+  vi.spyOn(console, "info").mockImplementation(() => {});
+  const { POST: raw } = await import("@/app/api/tts/route");
+  const { POST: edge } = await import("@/app/api/tts/edge/route");
+  const target = "https://garden-preview.vercel.app/api/tts";
+  vi.mocked(fetch).mockImplementation(async (input, init) => {
+    const url = String(input);
+    const req = new NextRequest(url, {
+      method: init?.method,
+      body: init?.body,
+      headers: init?.headers,
+      signal: init?.signal ?? undefined,
+    });
+    if (url === target) return raw(req);
+    if (url === target + "/edge") return edge(req);
+    throw new Error("Unexpected speech destination");
+  });
   const inbound = request();
   inbound.headers.set("cookie", "session=private");
   inbound.headers.set("authorization", "Bearer private");
   const response = await POST(inbound);
   expect(response.status).toBe(200);
+  expect((await response.blob()).size).toBe(576);
   const calls = vi.mocked(fetch).mock.calls;
-  expect(calls).toHaveLength(2);
+  expect(calls).toHaveLength(4);
   const signatures = new Set();
   for (const [url, init] of calls) {
-    expect(String(url)).toBe("https://speech.example/api/tts");
+    expect([target, target + "/edge"]).toContain(String(url));
     const headers = new Headers(init?.headers);
     const proof = headers.get("X-Curio-TTS-Request");
     expect(proof).toBeTruthy();
@@ -195,7 +211,40 @@ it("signs each canonical chunk for the configured destination without forwarding
     expect(headers.get("x-vercel-protection-bypass")).toBe("preview-pass");
     expect(init?.redirect).toBe("error");
   }
-  expect(signatures.size).toBe(2);
+  expect(signatures.size).toBe(4);
   expect(response.headers.has("X-Curio-TTS-Request")).toBe(false);
   expect(response.headers.has("x-vercel-protection-bypass")).toBe(false);
+});
+
+it.each([null, { allowed: "true" }, { allowed: false, resetAt: null }])(
+  "treats an invalid counter response as an outage",
+  async (invalid) => {
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    fetchMutation
+      .mockResolvedValueOnce({ urls: {}, metadata: {} })
+      .mockResolvedValueOnce(invalid);
+    const unavailable = await POST(request());
+    expect(unavailable.status).toBe(503);
+    expect(unavailable.headers.get("Retry-After")).toBe("60");
+    expect(fetch).not.toHaveBeenCalled();
+  },
+);
+
+it("ends a stalled counter check before the listener's request times out", async () => {
+  vi.useFakeTimers();
+  vi.spyOn(console, "error").mockImplementation(() => {});
+  let entered = false;
+  fetchMutation
+    .mockResolvedValueOnce({ urls: {}, metadata: {} })
+    .mockImplementationOnce(() => {
+      entered = true;
+      return new Promise(() => {});
+    });
+  const pending = POST(request());
+  await vi.waitFor(() => expect(entered).toBe(true));
+  await vi.advanceTimersByTimeAsync(5_000);
+  const response = await Promise.race([pending, Promise.resolve(null)]);
+  expect(response?.status).toBe(503);
+  expect(response?.headers.get("Retry-After")).toBe("60");
+  expect(fetch).not.toHaveBeenCalled();
 });
