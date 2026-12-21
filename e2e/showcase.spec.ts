@@ -1,5 +1,6 @@
 import AxeBuilder from "@axe-core/playwright";
 import { expect, test, type Locator, type Page } from "@playwright/test";
+import { edgeSpeechSample } from "./support/edge-speech-sample";
 
 const tinyPng = Buffer.from(
   "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=",
@@ -1826,18 +1827,19 @@ test("Play all advances away from the article and keeps reading shortcuts out of
 });
 
 test("Play all pauses for keyboard Retry or Skip without moving reading progress past a failure", async ({
+  browserName,
   page,
 }) => {
+  // Desktop WebKit on macOS uses Option+Tab to include buttons.
+  const nextControl =
+    browserName === "webkit" && process.platform === "darwin" ? "Alt+Tab" : "Tab";
   await mockArticleData(page);
   await mockMediaPlayback(page);
   let summaryReady = false;
   await page.route("**/api/tts", (route) => {
     const { text } = route.request().postDataJSON();
     if (summaryReady && text.startsWith("Ada Lovelace")) {
-      return route.fulfill({
-        contentType: "audio/mpeg",
-        path: "public/audio/curio-garden-listening-sample-edge-v1.mp3",
-      });
+      return route.fulfill(edgeSpeechSample);
     }
     return route.fulfill({
       status: 503,
@@ -1913,7 +1915,7 @@ test("Play all pauses for keyboard Retry or Skip without moving reading progress
   await expect(
     controls.getByRole("button", { name: "Retry Early life" }),
   ).toBeFocused();
-  await page.keyboard.press("Tab");
+  await page.keyboard.press(nextControl);
   await expect(
     controls.getByRole("button", { name: "Skip Early life" }),
   ).toBeFocused();
@@ -1926,7 +1928,7 @@ test("Play all pauses for keyboard Retry or Skip without moving reading progress
   expect(await savedSection()).toBe("summary");
 
   await player.getByRole("button", { name: "Retry Recognition" }).focus();
-  await page.keyboard.press("Tab");
+  await page.keyboard.press(nextControl);
   await expect(
     player.getByRole("button", { name: "Skip Recognition" }),
   ).toBeFocused();
@@ -1945,10 +1947,7 @@ test("Play all hands focus to Retry and restores the position after a media erro
 }) => {
   await mockArticleData(page);
   await page.route("**/api/tts", (route) =>
-    route.fulfill({
-      contentType: "audio/mpeg",
-      path: "public/audio/curio-garden-listening-sample-edge-v1.mp3",
-    }),
+    route.fulfill(edgeSpeechSample),
   );
   await page.goto("/article/Ada_Lovelace");
   await page.getByRole("button", { name: /^Play all/ }).press("Enter");
