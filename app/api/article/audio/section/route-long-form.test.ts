@@ -59,7 +59,6 @@ const requestSectionWithBadMiddle = async (
         slug: article.slug,
         sectionKey,
         sourceHash,
-        provider: "edge",
       }),
     });
 

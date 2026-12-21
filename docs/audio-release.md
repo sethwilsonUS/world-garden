@@ -93,10 +93,26 @@ Play a warmed summary and check that the retry reused it.
 
 ## Release and recovery
 
-Rehearse an open tab while Convex updates first. Loaded audio should finish.
-Stale requests should prompt once for refresh and private work must stay
-private. Review active jobs before deploying Next.js, Convex and Python together
-between scheduled runs. Check [retired settings](ai-cost-ledger-runbook.md#retired-speech-settings),
+**Refresh open tabs once before using Play All across this deployment.** Let
+loaded audio finish first. Older guest tabs send `provider: "edge"` even when
+browsing. They may read matching cached Aria clips. A miss returns 409 with
+a refresh instruction before generation or charging. Old Play All scripts can
+swallow that response and advance the local position past unheard sections.
+Check the position after refreshing. On shared devices the app intentionally
+leaves historical anonymous positions unassigned to any signed-in account.
+
+Rehearse the transition on Preview. Verify that stale requests cannot start
+new work, private downloads stay private and a refreshed tab can request a
+cold section. Deploy between scheduled runs. **Require zero live audio work
+from before the Convex update until Next.js and Python both serve the same
+new build.** Check active leases, queued jobs, scheduled retries and in-flight
+requests first. Let work drain and defer the release if the window is busy.
+Keep checking through the cutover. A new worker can otherwise reach the old
+speech route. Never accept a response missing `X-Curio-TTS-Audio-Bytes`.
+Verify a signed response with the correct byte count and Edge pin before
+resuming work.
+
+Check [retired settings](ai-cost-ledger-runbook.md#retired-speech-settings),
 historical reports and the first full UTC cycle including retries. Verify zero
 new OpenAI speech attempts.
 

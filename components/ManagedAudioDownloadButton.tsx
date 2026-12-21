@@ -1,10 +1,11 @@
 "use client";
 
-import type { ReactNode } from "react";
+import type { ReactNode, Ref } from "react";
 import { AudioDownloadButton } from "@/components/AudioDownloadButton";
 import { useArticleAudioExports } from "@/components/ArticleAudioExportProvider";
 
 type ManagedAudioDownloadButtonProps = {
+  controlRef?: Ref<HTMLAnchorElement>;
   href: string;
   title: string;
   label: string;
@@ -15,6 +16,7 @@ type ManagedAudioDownloadButtonProps = {
 };
 
 export const ManagedAudioDownloadButton = ({
+  controlRef,
   href,
   title,
   label,
@@ -27,6 +29,7 @@ export const ManagedAudioDownloadButton = ({
 
   return (
     <AudioDownloadButton
+      controlRef={controlRef}
       href={href}
       label={label}
       ariaLabel={ariaLabel}

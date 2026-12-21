@@ -286,6 +286,27 @@ describe("PersonalPlaylistProvider", () => {
     },
   );
 
+  it("returns to private feed controls when the failed confirmation was closed before dismissal", async () => {
+    mocks.rotateFeed.mockRejectedValueOnce(new Error("Unavailable"));
+    await signInAs("user-1", true);
+    const click = async (label: string) => {
+      const button = [...container.querySelectorAll("button")].find(
+        (item) => item.textContent === label,
+      )!;
+      button.focus();
+      await act(async () => button.click());
+      return button;
+    };
+    const opener = await click("Replace URL");
+    const confirmation = await click("Yes, replace URL");
+    await click("Keep current feed");
+    expect(confirmation.isConnected).toBe(false);
+    expect(document.activeElement).toBe(opener);
+    await click("Dismiss");
+    expect(document.activeElement).toBe(opener.closest("section"));
+    expect(container.querySelector('[role="alert"]')?.textContent).toBe("");
+  });
+
   it("does not re-announce an earlier feed error after dismissing a queue alert", async () => {
     mocks.rotateFeed.mockRejectedValueOnce(new Error("Feed update failed."));
     await act(async () => {
@@ -356,6 +377,15 @@ describe("PersonalPlaylistProvider", () => {
     },
   );
 
+  it("offers a manual retry and the queue limit without guessing why a concurrent add failed", async () => {
+    mocks.addEpisode.mockRejectedValueOnce(new Error("Server conflict details"));
+    await act(async () => playlist.addBySlug({ slug: "mars", title: "Mars" }));
+    expect(container.querySelector('[role="alert"]')?.textContent).toBe(
+      "Could not add Mars to your playlist. Up to 5 episodes can be queued or running. Check your queue and try again.",
+    );
+    expect(mocks.addEpisode).toHaveBeenCalledOnce();
+  });
+
   it("does not display network or storage details even inside a Convex error payload", async () => {
     const error = new ConvexError(
       "[CONVEX] GET https://example.test/storage?token=secret failed.",
@@ -363,7 +393,7 @@ describe("PersonalPlaylistProvider", () => {
     mocks.addEpisode.mockRejectedValueOnce(error);
     await act(async () => playlist.addBySlug({ slug: "mars", title: "Mars" }));
     expect(container.querySelector('[role="alert"]')?.textContent).toBe(
-      "Could not add Mars to your playlist.",
+      "Could not add Mars to your playlist. Up to 5 episodes can be queued or running. Check your queue and try again.",
     );
     mocks.retryEpisode.mockRejectedValueOnce(error);
     await act(async () => playlist.retry("episode-1", "Mars"));

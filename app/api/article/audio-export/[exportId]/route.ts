@@ -7,9 +7,10 @@ import {
   createPodcastAttachmentResponse,
   createPodcastInlineResponse,
   isPodcastDownloadRequest,
-  PODCAST_MEDIA_CACHE_CONTROL,
 } from "@/lib/podcast-media-response";
 
+const GUEST_MEDIA_CACHE_CONTROL =
+  "public, max-age=300, s-maxage=300, stale-while-revalidate=900";
 const PRIVATE_MEDIA_CACHE_CONTROL = "private, no-store";
 
 const notFoundResponse = () =>
@@ -91,7 +92,7 @@ export const GET = async (
 
     const cacheControl =
       articleExport.access === "guest"
-        ? PODCAST_MEDIA_CACHE_CONTROL
+        ? GUEST_MEDIA_CACHE_CONTROL
         : PRIVATE_MEDIA_CACHE_CONTROL;
 
     if (isPodcastDownloadRequest(req)) {

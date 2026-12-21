@@ -148,6 +148,37 @@ const request = (path: string, method = "GET") =>
     headers: { authorization: "Bearer cron-secret" },
   });
 
+it.each(["GET", "HEAD"])(
+  "does not cache %s redirects or attachments for replaceable episodes",
+  async (method) => {
+    for (const suffix of ["", "?download=1"]) {
+      const responses = [
+        await getFeaturedMedia(request(`media/episode-1${suffix}`, method), {
+          params: Promise.resolve({ episodeId: "episode-1" }),
+        }),
+        await getTrendingMedia(
+          request(`media/trending/brief-1${suffix}`, method),
+          { params: Promise.resolve({ briefId: "brief-1" }) },
+        ),
+      ];
+      for (const response of responses) {
+        expect(response.status).toBe(suffix ? 200 : 307);
+        expect(response.headers.get("Cache-Control")).toContain("no-store");
+      }
+    }
+  },
+);
+
+it("serves the current enclosure lengths without caching the feeds", async () => {
+  for (const feed of [
+    await getFeaturedFeed(request("featured.xml")),
+    await getTrendingFeed(request("trending.xml")),
+  ]) {
+    expect(feed.headers.get("Cache-Control")).toContain("no-store");
+    expect(await feed.text()).toContain(`length="${recordedBytes.length}"`);
+  }
+});
+
 it("keeps the 04:45 Marin recording through the 05:15 retry and manual sync", async () => {
   const feed = async () =>
     (await getTrendingFeed(request("trending.xml"))).text();
@@ -194,7 +225,10 @@ it("keeps the 04:45 Marin recording through the 05:15 retry and manual sync", as
     expect(audio.headers.get("Location")).toBe(media);
     expect((await download()).equals(recordedBytes)).toBe(true);
   }
-  expect(fetch).toHaveBeenCalledTimes(3);
+  // Each sync checks storage once. Daily player, feed and archive reads don't.
+  expect(vi.mocked(fetch).mock.calls.map(([url]) => url)).toEqual(
+    Array(5).fill(media),
+  );
   expect(fetchMutation.mock.calls.map(([ref]) => getFunctionName(ref))).toEqual(
     ["rateLimits:consumeRouteQuota", "rateLimits:consumeRouteQuota"],
   );

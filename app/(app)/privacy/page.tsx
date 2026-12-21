@@ -4,6 +4,8 @@ import { LegalPageLayout, LegalSection } from "@/components/LegalPageLayout";
 
 const LAST_UPDATED = "December 21, 2026";
 
+export const dynamic = "force-dynamic";
+
 export const metadata: Metadata = {
   title: "Privacy Policy — Curio Garden",
   description:

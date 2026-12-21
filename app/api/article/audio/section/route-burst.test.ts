@@ -41,7 +41,6 @@ const request = (ip = "203.0.113.4") =>
       slug: article.slug,
       sectionKey,
       sourceHash,
-      provider: "edge",
     }),
   });
 

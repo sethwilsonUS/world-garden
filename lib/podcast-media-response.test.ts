@@ -185,7 +185,6 @@ describe("createPodcastAttachmentResponse", () => {
     "bytes=3-2",
     "bytes=-",
     "bytes=invalid",
-    "bytes=0-1,3-4",
   ])("rejects %s without fetching the authorized file", async (Range) => {
     const upstream = vi.spyOn(globalThis, "fetch");
     const response = await createPodcastInlineResponse({

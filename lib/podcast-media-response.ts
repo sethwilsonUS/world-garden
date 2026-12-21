@@ -1,8 +1,8 @@
 import { NextRequest, NextResponse } from "next/server";
 import { normalizeStoredAudioContentType } from "@/lib/account-owned-audio-storage";
 
-export const PODCAST_MEDIA_CACHE_CONTROL =
-  "public, max-age=300, s-maxage=300, stale-while-revalidate=900";
+// An episode keeps its enclosure URL when repair replaces the underlying file.
+export const PODCAST_MEDIA_CACHE_CONTROL = "no-store";
 
 const sanitizeFilenamePart = (value: string): string =>
   value
@@ -96,7 +96,9 @@ const createPodcastMediaProxyResponse = async ({
   try {
     // Convex storage expects absolute offsets. Only an older file without
     // a recorded length needs a size probe before a suffix request.
-    if (requested && /^bytes=/i.test(requested)) {
+    // We support a single byte range. Ignore a list and serve the complete
+    // authorized file rather than forwarding a multipart request to storage.
+    if (requested && /^bytes=/i.test(requested) && !requested.includes(",")) {
       if (size === undefined && /^bytes=-\d+$/i.test(requested)) {
         const head = await fetch(audioUrl, { ...options, method: "HEAD" });
         size = readSize(head.headers.get("Content-Length"));

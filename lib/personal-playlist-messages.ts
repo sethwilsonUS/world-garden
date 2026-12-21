@@ -5,7 +5,10 @@ export const PLAYLIST_ACCOUNT_CHANGED =
   "Your playlist account has changed. Refresh the page and try again.";
 export const PLAYLIST_VOICE_CHANGED =
   "The Personal Playlist voice has changed. Refresh the page and try again.";
-export const PLAYLIST_QUEUE_FULL = `Your Personal Playlist queue is full. Up to ${AUDIO_QUEUE_CAPACITY} episodes can be queued or running. Try again when one finishes.`;
+const queueLimit = `Up to ${AUDIO_QUEUE_CAPACITY} episodes can be queued or running.`;
+export const PLAYLIST_QUEUE_FULL = `Your Personal Playlist queue is full. ${queueLimit} Try again when one finishes.`;
+export const playlistAddFailure = (title: string) =>
+  `Could not add ${title} to your playlist. ${queueLimit} Check your queue and try again.`;
 
 export const PLAYLIST_FEED_FAILURES = {
   create: "The private feed URL could not be created. Try again.",

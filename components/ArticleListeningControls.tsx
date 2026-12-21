@@ -1,6 +1,12 @@
 "use client";
 
-import { useMemo, type RefObject } from "react";
+import {
+  useCallback,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  type RefObject,
+} from "react";
 import type { Section, WikipediaRevisionIdentity } from "@/lib/data-context";
 import { buildArticleNarrationTracks } from "@/lib/section-narration";
 import type { PlaybackRate } from "@/hooks/usePlaybackRate";
@@ -82,6 +88,23 @@ const SkipNextIcon = () => (
   </svg>
 );
 
+// Read focus just before React removes the button. Wait for its replacement
+// to have the new accessible name before handing off keyboard focus.
+const useFocusAfterRemoval = (target: RefObject<HTMLElement | null>) => {
+  const hadFocus = useRef(false);
+  useLayoutEffect(() => {
+    if (!hadFocus.current) return;
+    hadFocus.current = false;
+    if (document.activeElement === document.body) target.current?.focus();
+  });
+  return useCallback((button: HTMLButtonElement | null) => {
+    if (!button) return;
+    return () => {
+      if (document.activeElement === button) hadFocus.current = true;
+    };
+  }, []);
+};
+
 /**
  * The article's primary listening bar: Play all (with the total playtime),
  * Stop/Skip while a Play all queue runs, Download, and Speed. It sits directly
@@ -110,6 +133,11 @@ export const ArticleListeningControls = ({
   onPlaybackRateChange,
 }: ArticleListeningControlsProps) => {
   const articleTitle = identity.title;
+  const localPlayAllRef = useRef<HTMLButtonElement>(null);
+  const primaryRef = playAllButtonRef ?? localPlayAllRef;
+  const retainActionFocus = useFocusAfterRemoval(primaryRef);
+  const downloadLinkRef = useRef<HTMLAnchorElement>(null);
+  const retainDownloadFocus = useFocusAfterRemoval(downloadLinkRef);
 
   const isGenerating = playback.status === "loading";
   const isPaused = playback.status === "paused";
@@ -235,7 +263,7 @@ export const ArticleListeningControls = ({
       <h2 className="sr-only">Listen to this article</h2>
       <div className="flex min-w-0 flex-wrap items-center gap-[8px]">
         <button
-          ref={playAllButtonRef}
+          ref={primaryRef}
           type="button"
           onMouseEnter={onWarmPlayAll}
           onFocus={onWarmPlayAll}
@@ -280,11 +308,10 @@ export const ArticleListeningControls = ({
 
         {isPlayingAll && (!summaryOnly || failedSection) && onSkipSection && (
           <button
+            key={failedSection ? playback.sectionKey : "skip"}
             type="button"
-            onClick={() => {
-              if (failedSection) playAllButtonRef?.current?.focus();
-              onSkipSection();
-            }}
+            ref={retainActionFocus}
+            onClick={onSkipSection}
             className={`${secondaryButtonClass} cursor-pointer`}
             aria-label={
               failedSection ? `Skip ${failedSection}` : "Skip section"
@@ -298,10 +325,8 @@ export const ArticleListeningControls = ({
         {isPlayingAll && !isPlayAllLoading && (
           <button
             type="button"
-            onClick={() => {
-              playAllButtonRef?.current?.focus();
-              onStopPlayAll();
-            }}
+            ref={retainActionFocus}
+            onClick={onStopPlayAll}
             className={`${secondaryButtonClass} cursor-pointer`}
             aria-label={
               summaryOnly ? "Stop summary" : "Stop playing all sections"
@@ -315,6 +340,7 @@ export const ArticleListeningControls = ({
         {(onDownloadAll || downloadHref) &&
           (downloadHref && !downloading ? (
             <ManagedAudioDownloadButton
+              controlRef={downloadLinkRef}
               href={downloadHref}
               title={articleTitle}
               label={downloadLabel}
@@ -322,6 +348,7 @@ export const ArticleListeningControls = ({
             />
           ) : onDownloadAll ? (
             <AudioDownloadButton
+              controlRef={retainDownloadFocus}
               onClick={onDownloadAll}
               disabled={downloading || isGenerating}
               label={downloadLabel}

@@ -72,7 +72,10 @@ export const awaitAudioRequest = (
   const entry = cache.get(sectionKey);
   if (!entry) return null;
 
-  const request = entry.promise.catch(() => null);
+  // Only a failed speculative request warrants a first foreground attempt.
+  // Rejoining playback must surface its original error and wait for Retry.
+  const request =
+    entry.owner === "warm" ? entry.promise.catch(() => null) : entry.promise;
   const staleAfterMs =
     typeof options.staleAfterMs === "number" && options.staleAfterMs > 0
       ? options.staleAfterMs

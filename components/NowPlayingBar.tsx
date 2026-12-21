@@ -2,7 +2,6 @@
 
 import {
   useCallback,
-  useEffect,
   useId,
   useLayoutEffect,
   useRef,
@@ -222,17 +221,18 @@ export const NowPlayingBar = ({
   const visible = isNowPlayingVisible(playback) || Boolean(error);
 
   useLayoutEffect(() => {
-    // Disabling a focused slider or skip button needn't fire blur. Wait
+    // Disabling or removing a focused control needn't fire blur. Wait
     // until the primary button has its new name before handing off focus.
     const control = focusedControl.current;
     if (
-      control?.matches(":disabled") &&
+      control &&
+      (!control.isConnected || control.matches(":disabled")) &&
       (document.activeElement === control ||
         document.activeElement === document.body)
     ) {
       primaryRef.current?.focus();
     }
-  }, [playback.status, error]);
+  }, [playback.status, playback.sectionKey, error, navigation?.canGoToNext]);
 
   useLayoutEffect(() => {
     // A route unmount never runs this update. An outside control keeps focus.
@@ -248,22 +248,40 @@ export const NowPlayingBar = ({
     hadFocusOnRemoval.current = false;
   }, [visible, returnFocusRef]);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (!visible) return;
     const bar = barRef.current;
     if (!bar) return;
     const root = document.documentElement;
     const body = document.body;
     const previousBodyPadding = body.style.paddingBottom;
-    const publish = () => {
-      root.style.setProperty(
-        NOW_PLAYING_HEIGHT_VARIABLE,
-        `${Math.ceil(bar.getBoundingClientRect().height)}px`,
-      );
-    };
-    publish();
     // Keep the footer and the end of the article reachable above the bar.
     body.style.paddingBottom = `var(${NOW_PLAYING_HEIGHT_VARIABLE}, 0px)`;
+    let focusFrame = 0;
+    const publish = () => {
+      const { height } = bar.getBoundingClientRect();
+      root.style.setProperty(
+        NOW_PLAYING_HEIGHT_VARIABLE,
+        `${Math.ceil(height)}px`,
+      );
+
+      // Wait for the new scroll padding to take effect. Only reveal focus
+      // in the playing article, including Listen buttons in its section list.
+      if (focusFrame) cancelAnimationFrame(focusFrame);
+      const focused = document.activeElement;
+      if (!focused) return;
+      focusFrame = requestAnimationFrame(() => {
+        if (focused !== document.activeElement) return;
+        const article = returnFocusRef?.current?.closest("article");
+        if (!article?.contains(focused)) return;
+        const { top, bottom } = bar.getBoundingClientRect();
+        const bounds = focused.getBoundingClientRect();
+        if (bounds.bottom > top && bounds.top < bottom) {
+          focused.scrollIntoView({ block: "nearest", inline: "nearest" });
+        }
+      });
+    };
+    publish();
     const observer =
       typeof ResizeObserver === "undefined"
         ? null
@@ -271,11 +289,12 @@ export const NowPlayingBar = ({
     observer?.observe(bar);
 
     return () => {
+      if (focusFrame) cancelAnimationFrame(focusFrame);
       observer?.disconnect();
       root.style.removeProperty(NOW_PLAYING_HEIGHT_VARIABLE);
       body.style.paddingBottom = previousBodyPadding;
     };
-  }, [visible]);
+  }, [visible, returnFocusRef]);
 
   // Play all advances on its own, and Previous or Next section changes what
   // plays without moving focus, so announce each new section once. Sections
@@ -444,13 +463,11 @@ export const NowPlayingBar = ({
             </button>
             {playAllFailed && canGoToNext && (
               <button
+                key={playback.sectionKey}
                 type="button"
                 aria-label={`Skip ${displayTitle}`}
                 className={controlClass}
-                onClick={() => {
-                  primaryRef.current?.focus();
-                  goToNextSection();
-                }}
+                onClick={goToNextSection}
               >
                 Skip
               </button>

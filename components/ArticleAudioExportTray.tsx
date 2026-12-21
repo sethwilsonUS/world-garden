@@ -1,6 +1,6 @@
 "use client";
 
-import { useState } from "react";
+import { useCallback, useLayoutEffect, useRef, useState } from "react";
 
 export type TrayJob = {
   _id: string;
@@ -205,6 +205,34 @@ export const ArticleAudioExportTray = ({
     exportId: string;
     message: string;
   } | null>(null);
+  const trayRef = useRef<HTMLElement>(null);
+  const dismissedIndex = useRef<number | null>(null);
+  const retainDismissFocus = useCallback((button: HTMLButtonElement | null) => {
+    if (!button) return;
+    return () => {
+      if (document.activeElement === button) {
+        dismissedIndex.current = Number(button.dataset.dismissExport);
+      }
+    };
+  }, []);
+
+  useLayoutEffect(() => {
+    const index = dismissedIndex.current;
+    dismissedIndex.current = null;
+    if (index === null || document.activeElement !== document.body) return;
+    const buttons = trayRef.current?.querySelectorAll<HTMLButtonElement>(
+      "[data-dismiss-export]",
+    );
+    const adjacent = buttons?.[Math.min(index, buttons.length - 1)];
+    (
+      adjacent ??
+      document.querySelector<HTMLElement>(
+        "[data-article-listening-controls] a[download]",
+      ) ??
+      document.getElementById("main-content")
+    )?.focus();
+  }, [jobs]);
+
   const runAction = async (
     exportId: string,
     action: () => void | Promise<unknown>,
@@ -256,13 +284,16 @@ export const ArticleAudioExportTray = ({
       </div>
 
       <section
+        ref={trayRef}
         aria-label="Audio downloads"
         className="pointer-events-none fixed inset-x-[16px] bottom-[calc(16px+var(--now-playing-height,0px))] z-[70] flex justify-end"
         style={{ paddingBottom: "env(safe-area-inset-bottom)" }}
       >
         <div className="pointer-events-auto flex max-h-[calc(100dvh_-_32px_-_var(--now-playing-height,0px)_-_env(safe-area-inset-bottom))] w-full max-w-[26rem] flex-col gap-[12px] overflow-y-auto overscroll-contain pr-[2px]">
-          {jobs.map((job) => {
+          {jobs.map((job, index) => {
             const recording = describeRecording(job, jobs);
+            const downloadLabel =
+              job.kind === "download" ? "Download again" : "Download MP3";
             const progressPercent =
               job.sectionCount > 0
                 ? Math.max(
@@ -314,7 +345,8 @@ export const ArticleAudioExportTray = ({
                         void runAction(job._id, () => onDismiss(job._id))
                       }
                       className="inline-flex min-h-[44px] min-w-[44px] items-center justify-center rounded-xl border border-border bg-surface-2 text-muted transition-colors duration-200 hover:bg-surface-3 hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent focus-visible:ring-offset-2 focus-visible:ring-offset-background"
-                      data-dismiss-export
+                      ref={retainDismissFocus}
+                      data-dismiss-export={index}
                       aria-label={`Dismiss audio download status for ${recording.title}`}
                     >
                       <svg
@@ -365,12 +397,10 @@ export const ArticleAudioExportTray = ({
                           `/api/article/audio-export/${job._id}?download=1`
                         }
                         className="btn-primary min-h-[44px] max-w-full flex-wrap px-[16px] py-[8px] text-center text-sm no-underline"
-                        aria-label={`Download audio for ${recording.title}`}
+                        aria-label={`${downloadLabel} for ${recording.title}`}
                         download
                       >
-                        {job.kind === "download"
-                          ? "Download again"
-                          : "Download MP3"}
+                        {downloadLabel}
                       </a>
                     ) : job.status === "failed" && job.articleId ? (
                       <button

@@ -2,7 +2,7 @@ import { fetchMutation } from "convex/nextjs";
 import { api } from "@/convex/_generated/api";
 import type { Id } from "@/convex/_generated/dataModel";
 import { uploadBlobToConvexStorage } from "@/convex/lib/storageUpload";
-import { readPublishedAudio } from "./published-audio";
+import { readPublishedAudio, type PublishedAudio } from "./published-audio";
 import { addMp3MetadataToBlob } from "./audio-metadata";
 import { FEATURED_PODCAST_TITLE, TRENDING_PODCAST_TITLE } from "./podcast-feed";
 import { createPublicAudioWriteAttestation } from "./public-audio-write-attestation";
@@ -20,7 +20,7 @@ export const refreshPublishedEpisodeArtwork = async ({
   pipeline: "featured" | "trending";
   date: string;
   owner: string;
-  episode: { storageId?: string; audioUrl: string | null; byteLength?: number };
+  episode: PublishedAudio & { storageId?: string };
   title: string;
   artwork: { data: Uint8Array; mimeType: string };
   artworkVersion: number;
