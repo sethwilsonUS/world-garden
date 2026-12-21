@@ -580,30 +580,45 @@ export const useArticleAudioController = ({
     if (!awaitingFirstReader.current || listenerId === undefined) return;
     awaitingFirstReader.current = false;
     const audio = audioRef.current;
-    if (!audio || !trackingSectionKey || audioPlayback.status !== "playing") {
-      return;
-    }
-    const position = audio.currentTime;
+    if (!audio || !trackingSectionKey || !isSpeaking) return;
+
+    // Keep the same reader and load through a pause. A seek or a resume
+    // establishes a new starting point, not evidence of listening.
+    const events = new AbortController();
+    const { signal } = events;
+    let position: number | null = null;
+    const markPosition = () => {
+      position = audio.paused || audio.seeking ? null : audio.currentTime;
+    };
+    markPosition();
+    audio.addEventListener("pause", markPosition, { signal });
+    audio.addEventListener("playing", markPosition, { signal });
+    audio.addEventListener("seeking", markPosition, { signal });
+    audio.addEventListener("seeked", markPosition, { signal });
     const record = () => {
       if (
         audioLoadId === requestId.current &&
         !audio.paused &&
+        !audio.seeking &&
+        position !== null &&
         audio.currentTime > position
       ) {
-        audio.removeEventListener("timeupdate", record);
+        events.abort();
         updateProgress(slug, trackingSectionKey, audioPlayback.sectionIdx);
       }
     };
-    audio.addEventListener("timeupdate", record);
-    return () => audio.removeEventListener("timeupdate", record);
+    audio.addEventListener("timeupdate", record, { signal });
+    return () => events.abort();
   }, [
     listenerId,
     audioRef,
     audioLoadId,
-    audioPlayback.status,
+    isSpeaking,
     audioPlayback.sectionIdx,
     trackingSectionKey,
     slug,
+    articleId,
+    activeNarrationHash,
     updateProgress,
   ]);
 
