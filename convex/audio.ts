@@ -8,7 +8,10 @@ import {
 } from "./_generated/server";
 import { v } from "convex/values";
 import type { Doc, Id } from "./_generated/dataModel";
-import { isAccountOwnedAudioStorageContentType } from "../lib/account-owned-audio-storage";
+import {
+  GUEST_ARTICLE_EXPORT_CONTENT_TYPE,
+  isAccountOwnedAudioStorageContentType,
+} from "../lib/account-owned-audio-storage";
 import { buildArticleNarrationTracks } from "../lib/section-narration";
 import { TTS_NORM_VERSION } from "../lib/tts-normalize";
 import {
@@ -377,6 +380,10 @@ const shareableAriaRows = (rows: Doc<"sectionAudio">[]) => {
   return rows.filter((row) => !restricted.has(row.storageId));
 };
 
+const isCombinedAudioUpload = (contentType?: string) =>
+  isAccountOwnedAudioStorageContentType(contentType) ||
+  contentType === GUEST_ARTICLE_EXPORT_CONTENT_TYPE;
+
 // Use the same winner for reads and compare-and-replace. A missing object may
 // have a usable duplicate. Keep the repair target only if no URL survives.
 const resolveStoredSection = async (
@@ -389,7 +396,7 @@ const resolveStoredSection = async (
     const file = isAria(record)
       ? await ctx.db.system.get("_storage", record.storageId)
       : undefined;
-    if (isAccountOwnedAudioStorageContentType(file?.contentType)) continue;
+    if (isCombinedAudioUpload(file?.contentType)) continue;
     const url = await ctx.storage.getUrl(record.storageId);
     if (url) return { record, url, missingFile: false };
     if (!unavailable) {
@@ -716,7 +723,7 @@ const saveSectionAudioRecordHandler = async (
   const file = await ctx.db.system.get("_storage", args.storageId);
   if (
     !file ||
-    isAccountOwnedAudioStorageContentType(file.contentType) ||
+    isCombinedAudioUpload(file.contentType) ||
     file.size <= 0 ||
     (args.byteLength !== undefined && args.byteLength !== file.size)
   ) {

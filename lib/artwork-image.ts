@@ -48,7 +48,7 @@ const cancelRejectedResponse = async (
   controller.abort();
 };
 
-const readBoundedImageBytes = async (
+export const readBoundedImageBytes = async (
   response: Response,
   maxBytes: number,
   controller: AbortController,

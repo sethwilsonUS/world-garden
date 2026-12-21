@@ -2,7 +2,7 @@ import type { Id } from "../_generated/dataModel";
 import type { ActionCtx } from "../_generated/server";
 import { internal } from "../_generated/api";
 import {
-  assembleArticleAudio,
+  assembleLegacyPlaylistAudio,
   getArticleAudioSections,
 } from "./articleAudioPipeline";
 import {
@@ -169,7 +169,7 @@ export const processViewerPlaylistEpisodeForCtx = async (
       throw new Error("Personal playlist episode lease was lost.");
     }
 
-    const result = await assembleArticleAudio({
+    const result = await assembleLegacyPlaylistAudio({
       aiCostSource: "personal_playlist",
       article: {
         ...article,

@@ -10,8 +10,7 @@ export const accountOwnedStorageKindValidator = v.union(
 );
 
 export type AccountOwnedStorageKind =
-  | "personal_playlist_episode"
-  | "article_audio_export";
+  "personal_playlist_episode" | "article_audio_export";
 
 type AccountOwnedStorageCtx = Pick<MutationCtx, "db" | "storage">;
 
@@ -30,6 +29,23 @@ const getStorageLedgers = async (
     .query("accountOwnedStorage")
     .withIndex("by_storageId", (query) => query.eq("storageId", storageId))
     .collect();
+
+export const isPublishedArticleAudioForCtx = async (
+  ctx: Pick<MutationCtx, "db">,
+  storageId: Id<"_storage">,
+): Promise<boolean> => {
+  const [clip, download] = await Promise.all([
+    ctx.db
+      .query("sectionAudio")
+      .withIndex("by_storageId", (q) => q.eq("storageId", storageId))
+      .first(),
+    ctx.db
+      .query("articleAudioExports")
+      .withIndex("by_storageId", (q) => q.eq("storageId", storageId))
+      .first(),
+  ]);
+  return Boolean(clip || download);
+};
 
 export const hasAccountOwnedAudioStorageMarkerForCtx = async (
   ctx: AccountOwnedStorageCtx,

@@ -169,6 +169,21 @@ const ExportIcon = ({ status }: { status: TrayJob["status"] }) => {
     </svg>
   );
 };
+
+// The same row survives a retry. Move focus only if the reader is still
+// on its disappearing button when the subscription confirms the change.
+const retainRetryFocus = (retry: HTMLButtonElement | null) => {
+  if (!retry) return;
+  return () => {
+    if (document.activeElement === retry) {
+      retry
+        .closest("article")
+        ?.querySelector<HTMLButtonElement>("[data-dismiss-export]")
+        ?.focus();
+    }
+  };
+};
+
 export const ArticleAudioExportTray = ({
   jobs,
   onDismiss,
@@ -178,7 +193,11 @@ export const ArticleAudioExportTray = ({
 }: {
   jobs: TrayJob[];
   onDismiss: (exportId: string) => void | Promise<void>;
-  onRetry: (articleId: string, title: string) => void | Promise<unknown>;
+  onRetry: (
+    articleId: string,
+    title: string,
+    exportId: string,
+  ) => void | Promise<unknown>;
   politeAnnouncement: string;
   assertiveAnnouncement: string;
 }) => {
@@ -295,6 +314,7 @@ export const ArticleAudioExportTray = ({
                         void runAction(job._id, () => onDismiss(job._id))
                       }
                       className="inline-flex min-h-[44px] min-w-[44px] items-center justify-center rounded-xl border border-border bg-surface-2 text-muted transition-colors duration-200 hover:bg-surface-3 hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent focus-visible:ring-offset-2 focus-visible:ring-offset-background"
+                      data-dismiss-export
                       aria-label={`Dismiss audio download status for ${recording.title}`}
                     >
                       <svg
@@ -354,10 +374,11 @@ export const ArticleAudioExportTray = ({
                       </a>
                     ) : job.status === "failed" && job.articleId ? (
                       <button
+                        ref={retainRetryFocus}
                         type="button"
                         onClick={() =>
                           void runAction(job._id, () =>
-                            onRetry(job.articleId!, job.title),
+                            onRetry(job.articleId!, job.title, job._id),
                           )
                         }
                         className="btn-primary min-h-[44px] max-w-full flex-wrap px-[16px] py-[8px] text-center text-sm"
