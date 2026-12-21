@@ -76,13 +76,6 @@ type ArticleAudioArticle = Article & {
   _id?: string;
 };
 
-type GenerateAudio = (
-  sectionKey: string,
-  label: string,
-  sectionIdx: number | null,
-  source?: AudioStartupSource,
-) => void;
-
 type UpdateProgress = (
   slug: string,
   sectionKey: string,
@@ -196,6 +189,14 @@ export const useArticleAudioController = ({
   // that re-runs autoplay even when a track reloads the URL already there.
   const audioUrlRef = useRef<string | null>(null);
   const [audioLoadId, setAudioLoadId] = useState(0);
+  const [failedMedia, setFailedMedia] = useState<{
+    sectionKey: string;
+    progress?: { currentTime: number; duration: number };
+  } | null>(null);
+  const interruptedProgress =
+    failedMedia?.sectionKey === audioPlayback.sectionKey
+      ? failedMedia.progress
+      : undefined;
   const [pausedForOtherMedia, setPausedForOtherMedia] = useState(false);
   const [finishedPlaying, setFinishedPlaying] = useState(false);
   const [trackingSectionKey, setTrackingSectionKey] = useState<string | null>(
@@ -210,9 +211,7 @@ export const useArticleAudioController = ({
   const isSpeaking =
     audioPlayback.status === "playing" || audioPlayback.status === "paused";
   const isPlayingAll =
-    audioPlayback.mode === "play_all" &&
-    audioPlayback.status !== "idle" &&
-    audioPlayback.status !== "error";
+    audioPlayback.mode === "play_all" && audioPlayback.status !== "idle";
 
   const requestId = useRef(0);
   const playAllQueue = useRef<QueueItem[]>([]);
@@ -257,6 +256,8 @@ export const useArticleAudioController = ({
     clearSlowLoadingTimer();
     audioUrlRef.current = null;
     setAudioUrl(null);
+    setFailedMedia(null);
+    setAudioError(null);
     setAudioPlayback(createIdleAudioPlayback());
   }, [clearSlowLoadingTimer]);
 
@@ -514,7 +515,6 @@ export const useArticleAudioController = ({
   }, [narrationTracks, preloadCachedAudio, warmSummaryForIntent]);
 
   const audioEndedRef = useRef<() => void>(() => {});
-  const generateAudioRef = useRef<GenerateAudio>(() => {});
 
   const {
     audioRef,
@@ -527,9 +527,26 @@ export const useArticleAudioController = ({
     skip: audioElSkip,
   } = useAudioElement({
     url: audioUrl,
-    onEnded: () => audioEndedRef.current(),
+    onEnded: () => {
+      if (audioLoadId === requestId.current) audioEndedRef.current();
+    },
+    // "play" can fire before the browser has decoded a single frame.
+    playingEvent: "playing",
     onPlayingChange: (playing) => {
       if (playing) {
+        if (audioLoadId !== requestId.current) return;
+        const { sectionKey, sectionIdx, status } = audioPlayback;
+        if (status === "idle" || status === "error") return;
+        setFailedMedia(null);
+        if (
+          sectionKey &&
+          sectionKey !== trackingSectionKey &&
+          narrationTracks.find((track) => track.sectionKey === sectionKey)
+            ?.countsTowardProgress
+        ) {
+          setTrackingSectionKey(sectionKey);
+          updateProgress(slug, sectionKey, sectionIdx);
+        }
         setPausedForOtherMedia(false);
         clearSlowLoadingTimer();
         setAudioPlayback((current) =>
@@ -563,7 +580,7 @@ export const useArticleAudioController = ({
       if (audioUrlRef.current === url) audioElSeek(0);
       audioUrlRef.current = url;
       setAudioUrl(url);
-      setAudioLoadId((id) => id + 1);
+      setAudioLoadId(requestId.current);
     },
     [audioElSeek],
   );
@@ -573,8 +590,53 @@ export const useArticleAudioController = ({
     audioElPause();
   }, [audioElPause]);
 
+  const failPlayback = useEffectEvent((currentRequest: number) => {
+    const audio = audioRef.current;
+    const { sectionKey } = audioPlayback;
+    if (!audio || !sectionKey || requestId.current !== currentRequest) return;
+    // Both the play promise and the native error event can report this load.
+    requestId.current += 1;
+    // An undecodable clip needs a fresh URL even if we never played it.
+    // The element may still report the previous section's playhead.
+    const hasMetadata = Number.isFinite(audio.duration) && audio.duration > 0;
+    const duration = hasMetadata ? audio.duration : audioElDuration;
+    const currentTime = hasMetadata ? audio.currentTime : audioElCurrentTime;
+    setFailedMedia({
+      sectionKey,
+      progress:
+        isSpeaking && duration > 0
+          ? { currentTime, duration }
+          : interruptedProgress,
+    });
+    audio.pause();
+    audioUrlRef.current = null;
+    setAudioUrl(null);
+    clearSlowLoadingTimer();
+    setTrackingSectionKey(null);
+    setAudioPlayback((current) => ({
+      ...current,
+      status: "error",
+      slowLoading: false,
+    }));
+    setAudioError("Audio playback failed.");
+  });
+
+  useEffect(() => {
+    const audio = audioRef.current;
+    if (!audio || !audioUrl) return;
+    const onError = () => {
+      if (audio.error?.code === 1) return; // MEDIA_ERR_ABORTED
+      failPlayback(audioLoadId);
+    };
+    audio.addEventListener("error", onError);
+    return () => audio.removeEventListener("error", onError);
+  }, [audioLoadId, audioRef, audioUrl]);
+
   const startReadyAudio = useEffectEvent((audio: HTMLAudioElement) => {
     const currentRequest = requestId.current;
+    if (failedMedia?.sectionKey === audioPlayback.sectionKey) {
+      audioElSeek(interruptedProgress?.currentTime ?? 0);
+    }
     const leavePaused = () => {
       if (requestId.current !== currentRequest) return;
       clearSlowLoadingTimer();
@@ -588,11 +650,26 @@ export const useArticleAudioController = ({
     // A sample or podcast can start while this track is still generating.
     // Keep the resulting source and queue ready for an explicit resume.
     if (pausedForOtherMedia) leavePaused();
-    else audio.play()?.catch(leavePaused);
+    else
+      audio.play()?.catch((error: unknown) => {
+        if (
+          error instanceof DOMException &&
+          error.name === "NotSupportedError"
+        ) {
+          failPlayback(currentRequest);
+        } else {
+          leavePaused();
+        }
+      });
   });
 
   useEffect(() => {
-    if (!audioUrl || !pendingAutoPlay.current) return;
+    if (
+      !audioUrl ||
+      !pendingAutoPlay.current ||
+      audioLoadId !== requestId.current
+    )
+      return;
     pendingAutoPlay.current = false;
     if (audioRef.current) startReadyAudio(audioRef.current);
 
@@ -691,7 +768,11 @@ export const useArticleAudioController = ({
       const scope: AudioStartupScope =
         sectionKey === "summary" ? "summary" : "section";
       const playbackMode: AudioPlaybackMode =
-        source === "play_all" || source === "auto_next" ? "play_all" : "single";
+        source === "play_all" ||
+        source === "auto_next" ||
+        (source === "retry" && isPlayingAll)
+          ? "play_all"
+          : "single";
       const narrationTrack = narrationTracks.find(
         (track) => track.sectionKey === sectionKey,
       );
@@ -699,8 +780,7 @@ export const useArticleAudioController = ({
       if (
         narrationTrack &&
         !narrationTrack.individuallyPlayable &&
-        source !== "play_all" &&
-        source !== "auto_next"
+        playbackMode !== "play_all"
       ) {
         setAudioError("Section is not available for audio.");
         setAudioPlayback({
@@ -723,6 +803,9 @@ export const useArticleAudioController = ({
         clearAudioRequest(ttsRequestCache.current, previousRequestKey);
       }
       activeAudioRequestKey.current = sectionKey;
+      const replaceBrokenAudio =
+        source === "retry" && failedMedia?.sectionKey === sectionKey;
+      if (!replaceBrokenAudio) setFailedMedia(null);
       setAudioError(null);
       setAudioPlayback({
         status: "loading",
@@ -732,15 +815,12 @@ export const useArticleAudioController = ({
         mode: playbackMode,
         slowLoading: false,
       });
-      setTrackingSectionKey(
-        narrationTrack?.countsTowardProgress === false ? null : sectionKey,
-      );
+      // A request, including one for the final section, isn't a listen.
+      setTrackingSectionKey(null);
       setFinishedPlaying(false);
-      if (narrationTrack?.countsTowardProgress !== false) {
-        updateProgress(slug, sectionKey, sectionIdx);
-      }
 
-      const memoryCached = ttsCache.current.get(sectionKey);
+      const memoryCached =
+        !replaceBrokenAudio && ttsCache.current.get(sectionKey);
       if (memoryCached) {
         const startupPath =
           seededStartupPath.current.get(sectionKey) ?? "memory";
@@ -758,7 +838,8 @@ export const useArticleAudioController = ({
         return;
       }
 
-      const convexCached = getCachedAudioResult(sectionKey);
+      const convexCached =
+        !replaceBrokenAudio && getCachedAudioResult(sectionKey);
       if (convexCached) {
         seedAudioResult(sectionKey, convexCached);
         showFallbackNoticeForPlayback(convexCached);
@@ -823,14 +904,20 @@ export const useArticleAudioController = ({
       resolveAudioStartup({
         memory: null,
         convex: null,
-        prefetched: prefetchedAudio,
-        inflight: inflightAudio,
-        generate: () =>
-          generateTtsFromApi(textContent, sectionKey, {
+        prefetched: replaceBrokenAudio ? null : prefetchedAudio,
+        inflight: replaceBrokenAudio ? null : inflightAudio,
+        generate: () => {
+          // Lookahead may fail after the listener has stopped or moved on.
+          if (requestId.current !== currentRequest) {
+            throw new DOMException("Playback cancelled", "AbortError");
+          }
+          return generateTtsFromApi(textContent, sectionKey, {
             force:
-              isPlayingAllRef.current &&
-              (source === "play_all" || source === "auto_next"),
-          }),
+              replaceBrokenAudio ||
+              (isPlayingAllRef.current &&
+                (source === "play_all" || source === "auto_next")),
+          });
+        },
       })
         .then(({ path, result }) => {
           finishWithAudio(path, result);
@@ -841,26 +928,6 @@ export const useArticleAudioController = ({
           seededStartupPath.current.delete(sectionKey);
           clearAudioRequest(ttsRequestCache.current, sectionKey);
           pendingAutoPlay.current = false;
-
-          if (isPlayingAllRef.current) {
-            const next = playAllQueue.current.shift();
-            if (next) {
-              generateAudioRef.current(
-                next.sectionKey,
-                next.label,
-                next.sectionIdx,
-                "auto_next",
-              );
-              return;
-            }
-
-            isPlayingAllRef.current = false;
-            activeAudioRequestKey.current = null;
-            setTrackingSectionKey(null);
-            resetAudioPlayback();
-            setFinishedPlaying(true);
-            return;
-          }
 
           setAudioPlayback({
             status: "error",
@@ -879,27 +946,24 @@ export const useArticleAudioController = ({
       activeTtsProfile,
       claimPlayback,
       clearSlowLoadingTimer,
+      failedMedia,
       generateTtsFromApi,
       getCachedAudioResult,
       getTextForSection,
+      isPlayingAll,
       loadAudioUrl,
       narrationTracks,
-      resetAudioPlayback,
       seedAudioResult,
       showFallbackNoticeForPlayback,
       slug,
       startSlowLoadingTimer,
       summarySourceHash,
       trackAudioStartup,
-      updateProgress,
     ],
   );
 
-  useEffect(() => {
-    generateAudioRef.current = generateAudio;
-  }, [generateAudio]);
-
   const handleAudioEnded = useCallback(() => {
+    if (!isSpeaking) return;
     if (isPlayingAll && playAllQueue.current.length > 0) {
       const next = playAllQueue.current.shift()!;
       generateAudio(next.sectionKey, next.label, next.sectionIdx, "auto_next");
@@ -913,7 +977,7 @@ export const useArticleAudioController = ({
     if (isPlayingAll) {
       setFinishedPlaying(true);
     }
-  }, [generateAudio, isPlayingAll, resetAudioPlayback]);
+  }, [generateAudio, isPlayingAll, isSpeaking, resetAudioPlayback]);
 
   useEffect(() => {
     audioEndedRef.current = handleAudioEnded;
@@ -927,13 +991,14 @@ export const useArticleAudioController = ({
     analytics.playAll(summaryOnly ? "summary" : "full");
     const queue = buildPlayAllQueue(article);
     if (queue.length === 0) return;
+    audioElPause();
 
     const first = queue.shift()!;
     playAllQueue.current = queue;
     isPlayingAllRef.current = true;
     generateAudio(first.sectionKey, first.label, first.sectionIdx, "play_all");
     warmPlayAllQueue(queue);
-  }, [article, generateAudio, narrationTracks, warmPlayAllQueue]);
+  }, [article, audioElPause, generateAudio, narrationTracks, warmPlayAllQueue]);
 
   const handleStopPlayAll = useCallback(() => {
     requestId.current += 1;
@@ -970,7 +1035,6 @@ export const useArticleAudioController = ({
       isPlayingAllRef.current = false;
       setTrackingSectionKey(null);
       resetAudioPlayback();
-      setFinishedPlaying(true);
     }
   }, [
     audioElPause,
@@ -1074,15 +1138,21 @@ export const useArticleAudioController = ({
     };
   };
 
+  // While loading or after an unsuccessful request the element can still
+  // contain the previous section. Only show progress from the current one.
+  const audioProgress =
+    audioUrl && isSpeaking
+      ? {
+          currentTime: audioElCurrentTime,
+          duration: audioElDuration || interruptedProgress?.duration || 0,
+        }
+      : interruptedProgress;
   const playAllSecondsRemaining = isPlayingAll
     ? getPlayAllSecondsRemaining({
         tracks: narrationTracks,
         sectionKey: audioPlayback.sectionKey,
-        // The element still holds the previous track while the next loads.
-        currentTime:
-          audioPlayback.status === "loading" ? 0 : audioElCurrentTime,
-        duration:
-          audioPlayback.status === "loading" ? Number.NaN : audioElDuration,
+        currentTime: audioProgress?.currentTime ?? 0,
+        duration: audioProgress?.duration ?? Number.NaN,
         durations: cachedAudio?.durations,
         playbackRate,
       })
@@ -1370,9 +1440,7 @@ export const useArticleAudioController = ({
         canGoToNext: canGoToNextSection,
         playAllSecondsRemaining,
       },
-      audioProgress: audioUrl
-        ? { currentTime: audioElCurrentTime, duration: audioElDuration }
-        : undefined,
+      audioProgress,
       download: {
         href: readyDownloadHref,
         downloading,
