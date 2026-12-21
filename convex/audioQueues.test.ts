@@ -512,6 +512,66 @@ describe("Article Export queues", () => {
     await expect(claimExport(exportId)).resolves.toEqual({ claimed: false });
   });
 
+  it.each(["queued", "running", "ready"])(
+    "only dismisses the retried failure when its owner can reuse a %s export",
+    async (status) => {
+      const { t, account, articles, start, claimExport, completeExport } =
+        await setup();
+      const request = () => start(0, "browser-a", "owner-a");
+      const fail = async () => {
+        const { exportId } = await request();
+        await claimExport(exportId);
+        await t.mutation(internal.articleExports.failArticleAudioExport, {
+          exportId,
+          owner: "aria:worker",
+          lastError: "Speech failed",
+        });
+        return exportId;
+      };
+      const earlier = await fail();
+      const failed = await fail();
+      const { exportId } = await request();
+      if (status !== "queued") await claimExport(exportId);
+      if (status === "ready") await completeExport(exportId);
+      const scope = {
+        clientId: "browser-b",
+        expectedAccess: { kind: "owner", userId: "owner-a" },
+      } as const;
+      const recent = async () => {
+        const jobs = await account().query(
+          api.articleExports.getRecentArticleAudioExports,
+          scope,
+        );
+        return jobs.map((job) => job._id);
+      };
+      await expect(recent()).resolves.toHaveLength(3);
+      await expect(
+        account().mutation(api.articleExports.startArticleAudioExport, {
+          ...scope,
+          articleId: articles[0].articleId,
+          retryExportId: failed,
+        }),
+      ).resolves.toMatchObject({ exportId, status, reused: true });
+      await expect(recent()).resolves.toEqual([exportId, earlier]);
+      await expect(
+        t.query(internal.articleExports.getArticleAudioExportInternal, {
+          exportId: failed,
+        }),
+      ).resolves.toMatchObject({
+        status: "failed",
+        dismissedAt: expect.any(Number),
+      });
+      if (status === "ready") {
+        await expect(
+          account().query(
+            api.articleExports.getArticleAudioExportDownloadIdentity,
+            { exportId },
+          ),
+        ).resolves.toMatchObject({ exportId, access: "owner" });
+      }
+    },
+  );
+
   it.each(["legacy Marin", "legacy Edge", "current Aria"] as const)(
     "checks a %s rendering restart and keeps packaging final",
     async (kind) => {
@@ -885,6 +945,63 @@ describe("Article Export queues", () => {
     });
     await expect(completeExport(first.exportId)).resolves.toMatchObject({
       completed: false,
+    });
+  });
+
+  it("resurfaces active exports without changing their lease or place in line", async () => {
+    const { t, start, claimExport, completeExport } = await setup();
+    const recent = () =>
+      t.query(api.articleExports.getRecentArticleAudioExports, {
+        clientId: "browser-a",
+        expectedAccess: { kind: "guest" },
+        limit: 5,
+      });
+    const read = (exportId: Id<"articleAudioExports">) =>
+      t.query(internal.articleExports.getArticleAudioExportInternal, {
+        exportId,
+      });
+
+    for (let i = 3; i < 8; i++) {
+      const ready = await start(i);
+      await claimExport(ready.exportId);
+      await completeExport(ready.exportId);
+    }
+    const running = await start(0);
+    await claimExport(running.exportId);
+    const queued = await start(1);
+    const later = await start(2);
+    vi.setSystemTime(Date.now() + 1_000);
+    for (let i = 3; i < 8; i++) await start(i);
+    expect((await recent()).map((job) => job.status)).toEqual(
+      Array(5).fill("ready"),
+    );
+
+    for (const [index, job, status] of [
+      [1, queued, "queued"],
+      [0, running, "running"],
+    ] as const) {
+      const before = await read(job.exportId);
+      vi.setSystemTime(Date.now() + 1_000);
+      await expect(start(index)).resolves.toMatchObject({
+        exportId: job.exportId,
+        status,
+        reused: true,
+      });
+      expect((await recent())[0]).toMatchObject({ _id: job.exportId, status });
+      await expect(read(job.exportId)).resolves.toEqual({
+        ...before,
+        updatedAt: Date.now(),
+      });
+    }
+    await expect(claimExport(queued.exportId)).resolves.toEqual({
+      claimed: false,
+    });
+    await completeExport(running.exportId);
+    await expect(claimExport(later.exportId)).resolves.toEqual({
+      claimed: false,
+    });
+    await expect(claimExport(queued.exportId)).resolves.toMatchObject({
+      claimed: true,
     });
   });
 

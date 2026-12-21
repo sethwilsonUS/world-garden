@@ -60,6 +60,20 @@ const context = (): ExportContext => {
   return latest;
 };
 
+const ownerJob = (title: string, status: string, updatedAt: number) => ({
+  _id: `${title}-${status}`,
+  articleId: title,
+  title,
+  status,
+  access: "owner",
+  ownerUserId: "alice",
+  matchesCurrentRequest: true,
+  sectionCount: 1,
+  completedSectionCount: status === "ready" ? 1 : 0,
+  createdAt: updatedAt,
+  updatedAt,
+});
+
 describe("ArticleAudioExportProvider auth bridge", () => {
   let container: HTMLDivElement;
   let root: Root;
@@ -426,6 +440,281 @@ describe("ArticleAudioExportProvider auth bridge", () => {
       outside.remove();
     },
   );
+
+  it.each([
+    { status: "ready", action: "stay" },
+    { status: "ready", action: "move away" },
+    { status: "ready", action: "sign in" },
+    { status: "queued", action: "stay" },
+    { status: "queued", action: "wait until the job starts" },
+    { status: "running", action: "stay" },
+  ])(
+    "handles Retry reusing another $status export when the reader chooses to $action",
+    async ({ status, action }) => {
+      const failed = {
+        _id: "failed",
+        articleId: "article-1",
+        title: "Bree",
+        status: "failed",
+        access: "guest",
+        matchesCurrentRequest: true,
+        sectionCount: 1,
+        completedSectionCount: 0,
+        createdAt: 1,
+        updatedAt: 1,
+      };
+      const existing = {
+        ...failed,
+        _id: "existing",
+        status,
+        completedSectionCount: status === "ready" ? 1 : 0,
+        createdAt: 2,
+        updatedAt: 2,
+      };
+      mocks.recent.mockReturnValue([existing]);
+      await act(async () => root.render(<Harness />));
+      mocks.recent.mockReturnValue([existing, failed]);
+      await act(async () => root.render(<Harness />));
+      const alert = container.querySelector('[role="alert"]')!;
+      const polite = container.querySelector('[role="status"]')!;
+      expect(alert.textContent).toBe("Article audio export failed for Bree.");
+      expect(polite.textContent).toBe("");
+      const messages: string[] = [];
+      const observer = new MutationObserver(() => {
+        if (polite.textContent) messages.push(polite.textContent);
+      });
+      observer.observe(polite, {
+        childList: true,
+        characterData: true,
+        subtree: true,
+      });
+      const retry = Array.from(container.querySelectorAll("button")).find(
+        (button) => button.textContent === "Retry export",
+      )!;
+      const dismiss = container.querySelector("button")!;
+      const pending = Promise.withResolvers<unknown>();
+      mocks.startExport.mockReturnValueOnce(pending.promise);
+      retry.focus();
+      await act(async () => retry.click());
+      const reply = () =>
+        act(async () => {
+          pending.resolve({
+            exportId: "existing",
+            status,
+            access: "guest",
+            reused: true,
+          });
+        });
+      if (action === "sign in") {
+        await signInAs("alice");
+        await reply();
+        observer.disconnect();
+        expect(messages).toEqual([]);
+        expect(container.textContent).not.toContain("Bree");
+        return;
+      }
+      if (action === "wait until the job starts") {
+        mocks.recent.mockReturnValue([{ ...existing, status: "running" }]);
+        await act(async () => root.render(<Harness />));
+        await reply();
+        observer.disconnect();
+        expect(messages).toEqual([]);
+        expect(container.textContent).toContain("Preparing article audio");
+        return;
+      }
+      const target =
+        action === "move away" ? container.querySelector("a")! : dismiss;
+      if (action === "move away") target.focus();
+      else await reply();
+      mocks.recent.mockReturnValue([existing]);
+      await act(async () => root.render(<Harness />));
+      if (action === "move away") await reply();
+      observer.disconnect();
+      expect(retry.isConnected).toBe(false);
+      expect(document.activeElement).toBe(target);
+      expect(alert.textContent).toBe("");
+      expect(messages).toEqual([
+        status === "ready"
+          ? "The existing download for Bree is ready."
+          : status === "queued"
+            ? "Article audio for Bree is already queued."
+            : "Article audio for Bree is already in progress.",
+      ]);
+    },
+  );
+
+  it.each([
+    ["Retry", "ready"],
+    ["Retry", "queued"],
+    ["Retry", "failed"],
+    ["Dismiss", "ready"],
+    ["Dismiss", "queued"],
+    ["Dismiss", "failed"],
+  ])(
+    "keeps %s feedback when an older %s export fills the tray",
+    async (action, status) => {
+      const ready = ownerJob("Bree", "ready", 6);
+      const failed = ownerJob("Bree", "failed", 5);
+      const retained = [
+        ownerJob("Dale", "ready", 4),
+        ownerJob("Hobbiton", "running", 3),
+        ownerJob("Rivendell", "queued", 2),
+      ];
+      mocks.recent.mockReturnValue([ready, failed, ...retained]);
+      await signInAs("alice");
+      const polite = container.querySelector('[role="status"]')!;
+      const alert = container.querySelector('[role="alert"]')!;
+      const before = polite.textContent;
+      const cards = container.querySelectorAll("article");
+      const [dismiss, retry] = cards[1].querySelectorAll("button");
+      const matching = cards[0].querySelector("button");
+      const adjacent = cards[2].querySelector("button");
+      const control = action === "Retry" ? retry : dismiss;
+      mocks.startExport.mockResolvedValueOnce(
+        action === "Retry"
+          ? {
+              exportId: ready._id,
+              status: "ready",
+              access: "owner",
+              reused: true,
+            }
+          : { dismissed: true },
+      );
+      control.focus();
+      await act(async () => control.click());
+      const older = ownerJob("Old Town", status, 1);
+      mocks.recent.mockReturnValue([ready, ...retained, older]);
+      await act(async () => root.render(<Harness />));
+      expect(document.activeElement).toBe(
+        action === "Retry" ? matching : adjacent,
+      );
+      expect(container.textContent).toContain("Old Town");
+      expect(alert.textContent).toBe("");
+      expect(polite.textContent).toBe(
+        action === "Retry"
+          ? "The existing download for Bree is ready."
+          : before,
+      );
+    },
+  );
+
+  it("announces each Retry when two failures reuse the same download", async () => {
+    const ready = ownerJob("Bree", "ready", 3);
+    const first = ownerJob("Bree", "failed", 2);
+    const second = { ...ownerJob("Bree", "failed", 1), _id: "older-failure" };
+    mocks.recent.mockReturnValue([ready, first, second]);
+    await signInAs("alice");
+    const polite = container.querySelector('[role="status"]')!;
+    const messages: string[] = [];
+    const observer = new MutationObserver(() => {
+      if (polite.textContent) messages.push(polite.textContent);
+    });
+    observer.observe(polite, {
+      childList: true,
+      characterData: true,
+      subtree: true,
+    });
+    mocks.startExport.mockResolvedValue({
+      exportId: ready._id,
+      status: "ready",
+      access: "owner",
+      reused: true,
+    });
+    for (const remaining of [[second], []]) {
+      const retry = Array.from(container.querySelectorAll("button")).find(
+        (button) => button.textContent === "Retry export",
+      )!;
+      await act(async () => retry.click());
+      mocks.recent.mockReturnValue([ready, ...remaining]);
+      await act(async () => root.render(<Harness />));
+    }
+    observer.disconnect();
+    expect(messages).toEqual([
+      "The existing download for Bree is ready.",
+      "The existing download for Bree is ready.",
+    ]);
+  });
+
+  it.each([
+    ["ready", "Article audio for Bree is ready to download."],
+    ["queued", "Article audio queued for Bree."],
+    ["running", "Preparing article audio for Bree."],
+  ])(
+    "announces a %s export brought to the top of a full tray",
+    async (status, message) => {
+      const recent = Array.from({ length: 5 }, (_, i) =>
+        ownerJob(`Town ${i}`, "ready", 6 - i),
+      );
+      mocks.recent.mockReturnValue(recent);
+      await signInAs("alice");
+      const polite = container.querySelector('[role="status"]')!;
+      const selected = { ...ownerJob("Bree", status, 1), updatedAt: 7 };
+      mocks.recent.mockReturnValue([selected, ...recent.slice(0, 4)]);
+      await act(async () => root.render(<Harness />));
+      expect(polite.textContent).toBe(message);
+    },
+  );
+
+  it.each([false, true])(
+    "confirms reuse after an unrelated job finishes only in the original session (switched: %s)",
+    async (switched) => {
+      const ready = ownerJob("Bree", "ready", 2);
+      const failed = ownerJob("Bree", "failed", 1);
+      const other = ownerJob("Dale", "running", 3);
+      mocks.recent.mockReturnValue([other, ready, failed]);
+      await signInAs("alice");
+      const polite = () =>
+        container.querySelector('[role="status"]')!.textContent;
+      const retry = Array.from(container.querySelectorAll("button")).find(
+        (button) => button.textContent === "Retry export",
+      )!;
+      const pending = Promise.withResolvers<unknown>();
+      mocks.startExport.mockReturnValueOnce(pending.promise);
+      await act(async () => retry.click());
+      const complete = { ...other, status: "ready", completedSectionCount: 1 };
+      mocks.recent.mockReturnValue([complete, ready, failed]);
+      await act(async () => root.render(<Harness />));
+      expect(polite()).toBe("Article audio for Dale is ready to download.");
+      mocks.recent.mockReturnValue([complete, ready]);
+      if (switched) await signInAs("alice", "new-session");
+      else await act(async () => root.render(<Harness />));
+      const beforeReply = polite();
+      await act(async () => {
+        pending.resolve({
+          exportId: ready._id,
+          status: "ready",
+          access: "owner",
+          reused: true,
+        });
+      });
+      expect(polite()).toBe(
+        switched ? beforeReply : "The existing download for Bree is ready.",
+      );
+    },
+  );
+
+  it("announces new requests and a retained job finishing as older cards return", async () => {
+    const current = Array.from({ length: 5 }, (_, i) =>
+      ownerJob(`Town ${i}`, "ready", 6 - i),
+    );
+    mocks.recent.mockReturnValue(current);
+    await signInAs("alice");
+    const polite = container.querySelector('[role="status"]')!;
+    const queued = ownerJob("Bree", "queued", 7);
+    const remaining = current.slice(0, 3);
+    mocks.recent.mockReturnValue([queued, ...remaining, current[3]]);
+    await act(async () => root.render(<Harness />));
+    expect(polite.textContent).toBe("Article audio queued for Bree.");
+    mocks.recent.mockReturnValue([
+      { ...queued, status: "ready", updatedAt: 8, completedSectionCount: 1 },
+      ...remaining,
+      current[4],
+    ]);
+    await act(async () => root.render(<Harness />));
+    expect(polite.textContent).toBe(
+      "Article audio for Bree is ready to download.",
+    );
+  });
 
   it("announces a declined retry and leaves resubmission to the reader", async () => {
     const failed = {

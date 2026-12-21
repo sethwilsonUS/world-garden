@@ -139,10 +139,11 @@ export const ArticleAudioExportProvider = ({
     [],
   );
   const [announcements, setAnnouncements] = useState({
+    sessionVersion: 0,
     polite: "",
-    assertive: "",
+    failedId: "",
   });
-  const previousStatusesRef = useRef<Record<string, string>>({});
+  const previousTrayRef = useRef<TrayJob[]>([]);
   const access = expectedAccess?.kind;
   const [session, setSession] = useState({
     access,
@@ -157,13 +158,14 @@ export const ArticleAudioExportProvider = ({
     session.userId !== userId ||
     session.sessionId !== sessionId
   ) {
-    setSession({ access, userId, sessionId, version: session.version + 1 });
+    const version = session.version + 1;
+    setSession({ access, userId, sessionId, version });
     setStartingJobs([]);
     setDirectDownloads([]);
-    setAnnouncements({ polite: "", assertive: "" });
+    setAnnouncements({ sessionVersion: version, polite: "", failedId: "" });
   }
   useEffect(() => {
-    previousStatusesRef.current = {};
+    previousTrayRef.current = [];
   }, [session]);
 
   useEffect(() => {
@@ -200,8 +202,8 @@ export const ArticleAudioExportProvider = ({
     const activeCount = jobs.filter(
       (job) => job.status === "running" || job.status === "queued",
     ).length;
-    // Retrying updates a visible row in place. A second pending card could
-    // push the focused Retry control out of a full tray before the reply.
+    // A second pending card could push the focused Retry control out of a
+    // full tray before the reply.
     const optimisticJobs = startingJobs
       .filter(
         (job) => !job.retryExportId && !activeArticleIds.has(job.articleId),
@@ -272,15 +274,29 @@ export const ArticleAudioExportProvider = ({
   const dismissExportMutation = useMutation(
     api.articleExports.dismissArticleAudioExport,
   );
+  const announcedFailure = trayJobs.find(
+    (job) => job._id === announcements.failedId && job.status === "failed",
+  );
 
   useEffect(() => {
     let nextPolite = "";
-    let nextAssertive = "";
-    const nextStatuses: Record<string, string> = {};
+    let failedId = "";
+    const previous = previousTrayRef.current;
+    const oldest =
+      previous.length === AUDIO_QUEUE_CAPACITY
+        ? previous.at(-1)?.updatedAt
+        : undefined;
+    let retained = false;
 
     for (const job of trayJobs) {
-      nextStatuses[job._id] = job.status;
-      const previousStatus = previousStatusesRef.current[job._id];
+      const previousStatus = previous.find(
+        (item) => item._id === job._id,
+      )?.status;
+      // Removing a card from a full tray reveals older history below the
+      // retained cards. It hasn't just queued, finished or failed.
+      if (previousStatus) retained = true;
+      else if (retained && oldest !== undefined && job.updatedAt <= oldest)
+        continue;
 
       if (!previousStatus && job.kind === "download") {
         nextPolite = `Download started for ${job.title}.`;
@@ -292,27 +308,34 @@ export const ArticleAudioExportProvider = ({
 
       if (job.status === "queued") {
         nextPolite = `Article audio queued for ${job.title}.`;
-      } else if (job.status === "running" && previousStatus === "failed") {
+      } else if (
+        job.status === "running" &&
+        (previousStatus === "failed" ||
+          (!previousStatus && oldest !== undefined))
+      ) {
         nextPolite = `Preparing article audio for ${job.title}.`;
       } else if (job.status === "ready") {
         nextPolite = `Article audio for ${job.title} is ready to download.`;
       } else if (job.status === "failed") {
-        nextAssertive = `Article audio export failed for ${job.title}.`;
+        failedId = job._id;
       }
     }
 
-    const emptied =
-      !trayJobs.length && Object.keys(previousStatusesRef.current).length > 0;
-    previousStatusesRef.current = nextStatuses;
+    const emptied = !trayJobs.length && previous.length > 0;
+    previousTrayRef.current = trayJobs;
 
-    if (!emptied && !nextPolite && !nextAssertive) return;
+    if (!emptied && !nextPolite && !failedId) return;
 
     let cancelled = false;
     queueMicrotask(() => {
       if (cancelled) return;
       // Clear the opposite region so repeated failures and retries always
       // change its text, even when the same job fails twice in a row.
-      setAnnouncements({ polite: nextPolite, assertive: nextAssertive });
+      setAnnouncements((current) => ({
+        ...current,
+        polite: nextPolite,
+        failedId,
+      }));
     });
 
     return () => {
@@ -475,11 +498,41 @@ export const ArticleAudioExportProvider = ({
             }
             return dismissExport(exportId);
           }}
-          onRetry={(articleId, title, retryExportId) =>
-            queueExport({ articleId, title, retryExportId })
-          }
+          onRetry={async (articleId, title, retryExportId) => {
+            // Two failed requests can resolve to exactly the same recording.
+            setAnnouncements((current) => ({ ...current, polite: "" }));
+            const { exportId, status } = await queueExport({
+              articleId,
+              title,
+              retryExportId,
+            });
+            // An unchanged visible job won't trigger a new status announcement.
+            // Ignore a stale job or session, even if the same reader returns.
+            const matches = (job: TrayJob) =>
+              job._id === exportId && job.status === status;
+            if (
+              status !== "failed" &&
+              previousTrayRef.current.some(matches) &&
+              trayJobs.some(matches)
+            ) {
+              const polite = {
+                ready: `The existing download for ${title} is ready.`,
+                queued: `Article audio for ${title} is already queued.`,
+                running: `Article audio for ${title} is already in progress.`,
+              }[status];
+              setAnnouncements((current) =>
+                current.sessionVersion === session.version
+                  ? { ...current, polite }
+                  : current,
+              );
+            }
+          }}
           politeAnnouncement={announcements.polite}
-          assertiveAnnouncement={announcements.assertive}
+          assertiveAnnouncement={
+            announcedFailure
+              ? `Article audio export failed for ${announcedFailure.title}.`
+              : ""
+          }
         />
       ) : null}
     </ArticleAudioExportContext.Provider>
