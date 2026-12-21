@@ -3,6 +3,7 @@ import { anyApi } from "convex/server";
 import { fetchMutation, fetchQuery } from "convex/nextjs";
 import { after, NextRequest, NextResponse } from "next/server";
 import type { Id } from "@/convex/_generated/dataModel";
+import { isCompleteEdgeMp3 } from "@/lib/edge-tts-audio";
 import { estimateAudioDurationSeconds } from "@/lib/article-audio-duration";
 import { resolveCanonicalArticleNarrationTrack } from "@/lib/article-section-audio";
 import { fetchArticleByTitle, slugToTitle } from "@/convex/lib/wikipedia";
@@ -16,6 +17,7 @@ import { getRequestAudioGenerationBaseUrl } from "@/lib/audio-generation-url";
 import { enforceRouteQuota } from "@/lib/route-rate-limit";
 import { isLocalSpeechMode } from "@/lib/runtime-mode";
 import { signTtsRequest } from "@/lib/tts-request-attestation";
+import { TtsTimeoutError } from "@/lib/tts-contract";
 import { generateTtsAudioWithMetadata } from "@/lib/tts-client";
 import { resolveTtsProviderAccess } from "@/lib/tts-access-policy";
 import {
@@ -136,6 +138,7 @@ const audioResponse = (
       ...NO_STORE_HEADERS,
       "Content-Type": blob.type || "audio/mpeg",
       "Content-Length": String(blob.size),
+      "X-Curio-TTS-Audio-Bytes": String(blob.size),
       ...buildTtsMetadataHeaders(metadata, {
         fallback: fallbackReason != null,
         fallbackReason,
@@ -143,14 +146,23 @@ const audioResponse = (
     },
   });
 
-const fetchCachedAudioBlob = async (url: string): Promise<Blob | null> => {
+const fetchCachedAudioBlob = async (
+  url: string,
+  provider: TtsMetadata["provider"],
+): Promise<Blob | null> => {
   try {
     const response = await fetchWithTimeout(
       url,
       { cache: "no-store" },
       CACHE_READ_TIMEOUT_MS,
     );
-    if (!response.ok) return null;
+    if (response.status !== 200) return null;
+    if (provider === "edge") {
+      const audio = new Uint8Array(await response.arrayBuffer());
+      return isCompleteEdgeMp3(response.headers, audio)
+        ? new Blob([audio], { type: "audio/mpeg" })
+        : null;
+    }
     const blob = await response.blob();
     return blob.size > 0 ? blob : null;
   } catch {
@@ -345,7 +357,10 @@ export const POST = async (req: NextRequest) => {
             expectedMetadata,
           )
         ) {
-          const cachedBlob = await fetchCachedAudioBlob(url);
+          const cachedBlob = await fetchCachedAudioBlob(
+            url,
+            expectedMetadata.provider,
+          );
           if (cachedBlob) {
             const cachedDurationSeconds = cached.durations?.[track.sectionKey];
             recordInteractiveCacheReadAfterResponse({
@@ -442,6 +457,12 @@ export const POST = async (req: NextRequest) => {
       (error instanceof DOMException && error.name === "AbortError")
     ) {
       return new NextResponse(null, { status: 499 });
+    }
+    if (error instanceof TtsTimeoutError) {
+      return NextResponse.json(
+        { error: error.message },
+        { status: 504, headers: NO_STORE_HEADERS },
+      );
     }
     console.error("[/api/article/audio/section] request failed");
     return NextResponse.json(

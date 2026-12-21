@@ -1,3 +1,4 @@
+import { edgeMp3 } from "@/test-utils/edge-tts-audio";
 import { NextRequest } from "next/server";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { getFunctionName } from "convex/server";
@@ -111,7 +112,7 @@ describe("POST /api/article/audio/section", () => {
       }
     });
     generateTtsAudioWithMetadata.mockResolvedValue({
-      blob: new Blob([Uint8Array.of(1, 2, 3)], { type: "audio/mpeg" }),
+      blob: new Blob([edgeMp3()], { type: "audio/mpeg" }),
       metadata: edgeMetadata,
     });
     fetchArticleByTitle.mockResolvedValue({
@@ -136,7 +137,7 @@ describe("POST /api/article/audio/section", () => {
     generateTtsAudioWithMetadata.mockImplementationOnce(async () => {
       controller.abort();
       return {
-        blob: new Blob([Uint8Array.of(1, 2, 3)], { type: "audio/mpeg" }),
+        blob: new Blob([edgeMp3()], { type: "audio/mpeg" }),
         metadata: edgeMetadata,
       };
     });
@@ -157,6 +158,7 @@ describe("POST /api/article/audio/section", () => {
 
     expect(response.status).toBe(200);
     expect(response.headers.get("X-Curio-TTS-Provider")).toBe("edge");
+    expect(response.headers.get("X-Curio-TTS-Audio-Bytes")).toBe("288");
     expect(response.headers.get("X-Curio-TTS-Fallback-Reason")).toBe(
       "openai_auth",
     );
@@ -193,7 +195,7 @@ describe("POST /api/article/audio/section", () => {
         sourceHash: summary.sourceHash,
         storageId: "storage-1",
         provider: "edge",
-        byteLength: 3,
+        byteLength: 288,
         ledgerAssetKey: expect.any(String),
         ledgerSource: "interactive_article",
         attestation: expect.any(Object),
@@ -386,7 +388,7 @@ describe("POST /api/article/audio/section", () => {
       vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
         expect(String(input)).toBe("https://storage.example/summary.mp3");
         expect(init?.signal).toBeInstanceOf(AbortSignal);
-        return new Response(Uint8Array.of(9, 8, 7), {
+        return new Response(edgeMp3(), {
           status: 200,
           headers: { "Content-Type": "audio/mpeg" },
         });
@@ -397,9 +399,8 @@ describe("POST /api/article/audio/section", () => {
     const response = await POST(request("edge"));
     await Promise.all(pendingAfterTasks);
 
-    expect(Array.from(new Uint8Array(await response.arrayBuffer()))).toEqual([
-      9, 8, 7,
-    ]);
+    expect(new Uint8Array(await response.arrayBuffer())).toEqual(edgeMp3());
+    expect(response.headers.get("X-Curio-TTS-Audio-Bytes")).toBe("288");
     for (const [name, value] of Object.entries(
       buildTtsMetadataHeaders(edgeMetadata),
     )) {
@@ -418,7 +419,7 @@ describe("POST /api/article/audio/section", () => {
       source: "interactive_article",
       provider: "edge",
       hit: true,
-      byteLength: 3,
+      byteLength: 288,
       durationSeconds: 12,
       attestation: expect.any(Object),
     });
@@ -447,7 +448,7 @@ describe("POST /api/article/audio/section", () => {
     vi.stubGlobal(
       "fetch",
       vi.fn(async () => {
-        return new Response(Uint8Array.of(9, 8, 7), {
+        return new Response(edgeMp3(), {
           status: 200,
           headers: { "Content-Type": "audio/mpeg" },
         });
@@ -468,13 +469,14 @@ describe("POST /api/article/audio/section", () => {
       source: "interactive_article",
       provider: "edge",
       hit: true,
-      byteLength: 3,
+      byteLength: 288,
       durationSeconds: 3,
       attestation: expect.any(Object),
     });
   });
 
-  it("records a miss instead of avoided generation when cached bytes are unusable", async () => {
+  it.each(["unavailable", "invalid MP3", "partial response", "truncated body"])(
+    "regenerates only unusable cached speech (%s)", async (fault) => {
     fetchMutation.mockReset();
     fetchMutation.mockImplementation(async (functionReference) => {
       switch (getFunctionName(functionReference)) {
@@ -503,6 +505,11 @@ describe("POST /api/article/audio/section", () => {
       "fetch",
       vi.fn(async (input: RequestInfo | URL) => {
         if (String(input) === "https://storage.example/broken.mp3") {
+          if (fault === "invalid MP3") return new Response(new Uint8Array(288));
+          if (fault === "partial response") return new Response(edgeMp3(), { status: 206 });
+          if (fault === "truncated body") {
+            return new Response(edgeMp3(), { headers: { "Content-Length": "576" } });
+          }
           return new Response("unavailable", { status: 503 });
         }
         if (String(input) === "https://upload.example/audio") {
@@ -652,7 +659,7 @@ describe("POST /api/article/audio/section", () => {
     await Promise.all(pendingAfterTasks);
 
     expect(response.status).toBe(200);
-    expect(await response.blob()).toHaveProperty("size", 3);
+    expect(await response.blob()).toHaveProperty("size", 288);
     expect(warn).toHaveBeenCalledWith(
       "[article-audio-cache] Failed to persist canonical section audio.",
     );
@@ -688,7 +695,7 @@ describe("POST /api/article/audio/section", () => {
     await Promise.all(pendingAfterTasks);
 
     expect(response.status).toBe(200);
-    expect(await response.blob()).toHaveProperty("size", 3);
+    expect(await response.blob()).toHaveProperty("size", 288);
     const failureCall = fetchMutation.mock.calls.find(
       ([functionReference]) =>
         getFunctionName(functionReference) ===
@@ -712,6 +719,7 @@ describe("POST /api/article/audio/section", () => {
 
     expect(response.status).toBe(200);
     expect(response.headers.get("X-Curio-TTS-Provider")).toBe("edge");
+    expect(response.headers.get("X-Curio-TTS-Audio-Bytes")).toBe("288");
     expect(fetchArticleByTitle).toHaveBeenCalledWith("The Silmarillion");
     expect(fetchQuery).not.toHaveBeenCalled();
     expect(auth).not.toHaveBeenCalled();

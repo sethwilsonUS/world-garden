@@ -7,11 +7,8 @@ import {
   syncPictureOfDayAudio,
 } from "./picture-of-day-audio";
 import type { WikipediaPictureOfDay } from "./featured-article";
-import {
-  buildTtsMetadataHeaders,
-  getTtsMetadata,
-  getTtsProfile,
-} from "./tts-profile";
+import { getTtsMetadata, getTtsProfile } from "./tts-profile";
+import { edgeSpeechResponse } from "../test-utils/edge-tts-audio";
 import {
   verifyPublicAudioWriteAttestation,
   type PublicAudioWriteOperation,
@@ -322,13 +319,7 @@ describe("picture of day audio", () => {
         ttsRequests.push(
           JSON.parse(String(init?.body)) as { provider?: string },
         );
-        return new Response(Uint8Array.of(1, 2, 3), {
-          status: 200,
-          headers: {
-            "Content-Type": "audio/mpeg",
-            ...buildTtsMetadataHeaders(edgeMetadata),
-          },
-        });
+        return edgeSpeechResponse();
       }),
     );
 
@@ -378,7 +369,6 @@ describe("picture of day audio", () => {
     const recordWriteFailure = vi
       .spyOn(audioCacheLedger, "recordAudioCacheWriteFailureBestEffort")
       .mockResolvedValue(undefined);
-    const edgeMetadata = getTtsMetadata(getTtsProfile("edge"));
     const { fetchMutation, fetchQuery } = await import("convex/nextjs");
     vi.mocked(fetchQuery).mockResolvedValue(null as never);
     vi.mocked(fetchMutation).mockImplementation(async (...callArgs) => {
@@ -408,13 +398,7 @@ describe("picture of day audio", () => {
         if (String(input) === "https://uploads.example.com/picture") {
           return Response.json({ storageId: "edge-storage" });
         }
-        return new Response(Uint8Array.of(1, 2, 3), {
-          status: 200,
-          headers: {
-            "Content-Type": "audio/mpeg",
-            ...buildTtsMetadataHeaders(edgeMetadata),
-          },
-        });
+        return edgeSpeechResponse();
       }),
     );
 

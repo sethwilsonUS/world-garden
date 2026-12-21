@@ -5,6 +5,7 @@ import { track } from "@vercel/analytics/server";
 import {
   DEFAULT_TTS_MAX_CHARACTERS_PER_REQUEST,
   TTS_MIN_TEXT_LENGTH,
+  getEdgeTtsUpstreamTimeoutMs,
   getServerTtsMaxWordsPerRequest,
 } from "@/lib/tts-contract";
 import { InvalidEdgeAudioError, readEdgeTtsAudio } from "@/lib/edge-tts-audio";
@@ -503,7 +504,7 @@ const generateEdgeSpeech = async (
   });
   recordTtsAttempt(boundaryAttempt);
 
-  const timeoutMs = getTtsUpstreamTimeoutMs();
+  const timeoutMs = getEdgeTtsUpstreamTimeoutMs();
   const timeoutMessage = `TTS upstream request timed out after ${timeoutMs}ms`;
   const deadline = createRequestDeadline(timeoutMs, timeoutMessage, req.signal);
   let audioBuffer: Buffer;

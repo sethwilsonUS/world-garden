@@ -217,6 +217,32 @@ describe("POST /api/tts", () => {
     },
   );
 
+  it.each([
+    [55_000, 200],
+    [61_000, 504],
+  ])("bounds a slow Edge response after %i ms", async (delay, status) => {
+    vi.useFakeTimers();
+    vi.stubEnv("TTS_UPSTREAM_TIMEOUT_MS", undefined);
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => {
+        await new Promise((resolve) => setTimeout(resolve, delay));
+        return edgeSpeechResponse();
+      }),
+    );
+    const { POST } = await import("./route");
+    const pending = POST(
+      await signedTtsRequest("https://curiogarden.org/api/tts", {
+        method: "POST",
+        body: JSON.stringify({ text: "Roads ".repeat(650), provider: "edge" }),
+      }),
+    );
+    await vi.waitFor(() => expect(fetch).toHaveBeenCalledOnce());
+    await vi.advanceTimersByTimeAsync(61_000);
+    expect((await pending).status).toBe(status);
+    expect(fetch).toHaveBeenCalledOnce();
+  });
+
   it.each(["cancelled", "timed out"])(
     "discards a %s Edge body after the response headers arrive",
     async (reason) => {

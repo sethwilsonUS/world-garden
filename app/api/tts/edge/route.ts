@@ -10,6 +10,7 @@ import { readTtsRequest } from "@/lib/tts-request-attestation";
 import { createRequestDeadline } from "@/lib/request-deadline";
 import {
   DEFAULT_TTS_MAX_CHARACTERS_PER_REQUEST,
+  getLocalEdgeTtsTimeoutMs,
   getServerTtsMaxWordsPerRequest,
 } from "@/lib/tts-contract";
 import {
@@ -23,21 +24,6 @@ const PYTHON_PATH =
     process.env.EDGE_TTS_VENV_DIR ?? path.join(process.cwd(), ".edge-tts-venv"),
     "bin",
     "python3",
-  );
-
-const timeoutMs = (value: string | undefined, defaultMs: number) => {
-  const parsed = Number.parseInt(value ?? "", 10);
-  return Number.isFinite(parsed) && parsed > 0 ? parsed : defaultMs;
-};
-
-const edgeDeadlineMs = () =>
-  Math.floor(
-    0.95 *
-      Math.min(
-        timeoutMs(process.env.EDGE_TTS_TIMEOUT_MS, 40_000),
-        timeoutMs(process.env.TTS_UPSTREAM_TIMEOUT_MS, 45_000),
-        timeoutMs(process.env.NEXT_PUBLIC_TTS_CLIENT_TIMEOUT_MS, 65_000),
-      ),
   );
 
 const generateWithEdgeTts = (
@@ -84,7 +70,7 @@ export const POST = async (req: NextRequest) => {
   }
 
   const deadline = createRequestDeadline(
-    edgeDeadlineMs(),
+    getLocalEdgeTtsTimeoutMs(),
     "Edge TTS generation timed out",
     req.signal,
   );

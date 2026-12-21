@@ -1,12 +1,18 @@
+import { TtsTimeoutError } from "./tts-contract";
+import { createRequestDeadline, runWithAbortSignal } from "./request-deadline";
 import {
-  getTtsMetadata,
-  getTtsProfile,
+  InvalidEdgeAudioError,
+  validateEdgeSectionAudio,
+} from "./edge-tts-audio";
+import {
+  isTtsMetadataValid,
   parseTtsFallbackReason,
   parseTtsMetadataFromHeaders,
   type TtsProvider,
 } from "./tts-profile";
 import {
   generateTtsAudioUrlWithMetadata,
+  readTtsError,
   type TtsAudioUrlResult,
 } from "./tts-client";
 
@@ -42,57 +48,52 @@ export const generateArticleSectionAudioUrlWithMetadata = async (
     });
   }
 
-  const controller =
-    typeof AbortController !== "undefined" ? new AbortController() : null;
-  const timeoutMs = getRequestTimeoutMs();
-  const timeoutId = controller
-    ? setTimeout(() => controller.abort(), timeoutMs)
-    : null;
-  let response: Response;
-  try {
-    response = await fetch(ARTICLE_SECTION_AUDIO_ROUTE, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        slug: request.slug,
-        sectionKey: request.sectionKey,
-        sourceHash: request.sourceHash,
-        provider: request.provider,
-      }),
-      ...(controller ? { signal: controller.signal } : {}),
-    });
-  } catch (error) {
-    if (controller?.signal.aborted) {
-      throw new Error(`Article audio request timed out after ${timeoutMs}ms`);
-    }
-    throw error;
-  } finally {
-    if (timeoutId) clearTimeout(timeoutId);
-  }
-
-  if (!response.ok) {
-    const body = (await response.json().catch(() => null)) as {
-      error?: string;
-    } | null;
-    throw new Error(
-      body?.error?.trim() ||
-        `Article audio request failed with ${response.status}`,
-    );
-  }
-
-  const blob = await response.blob();
-  if (blob.size === 0) throw new Error("Article audio response was empty");
-
-  const metadata =
-    parseTtsMetadataFromHeaders(response.headers) ??
-    getTtsMetadata(getTtsProfile(request.provider));
-  const fallbackReason = parseTtsFallbackReason(
-    response.headers.get("X-Curio-TTS-Fallback-Reason"),
+  const deadline = createRequestDeadline(
+    getRequestTimeoutMs(),
+    new TtsTimeoutError(),
   );
+  try {
+    return await runWithAbortSignal(deadline.signal, async () => {
+      const response = await fetch(ARTICLE_SECTION_AUDIO_ROUTE, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          slug: request.slug,
+          sectionKey: request.sectionKey,
+          sourceHash: request.sourceHash,
+          provider: request.provider,
+        }),
+        signal: deadline.signal,
+      });
 
-  return {
-    url: URL.createObjectURL(blob),
-    metadata,
-    ...(fallbackReason ? { fallbackReason } : {}),
-  };
+      if (!response.ok) throw await readTtsError(response);
+
+      const audio = new Uint8Array(await response.arrayBuffer());
+      deadline.signal.throwIfAborted();
+      const metadata =
+        request.provider === "edge" ||
+        response.headers.get("X-Curio-TTS-Provider") === "edge"
+          ? validateEdgeSectionAudio(response.headers, audio)
+          : parseTtsMetadataFromHeaders(response.headers);
+      if (
+        response.status !== 200 ||
+        !audio.length ||
+        !isTtsMetadataValid(metadata)
+      ) {
+        throw new InvalidEdgeAudioError();
+      }
+
+      const fallbackReason = parseTtsFallbackReason(
+        response.headers.get("X-Curio-TTS-Fallback-Reason"),
+      );
+      const blob = new Blob([audio], { type: "audio/mpeg" });
+      return {
+        url: URL.createObjectURL(blob),
+        metadata,
+        ...(fallbackReason ? { fallbackReason } : {}),
+      };
+    });
+  } finally {
+    deadline.dispose();
+  }
 };

@@ -39,20 +39,33 @@ export const isEdgeMp3 = (audio: Uint8Array): boolean => {
 
 export class InvalidEdgeAudioError extends Error {
   constructor() {
-    super("Edge returned incomplete or invalid speech");
+    super("The recording was incomplete. Please try again.");
   }
 }
 
-export const validateEdgeTtsAudio = (
+// Stored recordings predate the custom byte count. Check transport length
+// when available and verify every frame, including the last one.
+export const isCompleteEdgeMp3 = (
+  headers: Headers,
+  audio: Uint8Array,
+): boolean => {
+  // Fetch decodes compressed responses, but Content-Length may still be
+  // the size on the wire. Compare only uncompressed lengths.
+  const encoding = headers.get("Content-Encoding")?.trim().toLowerCase();
+  const contentLength =
+    !encoding || encoding === "identity" ? headers.get("Content-Length") : null;
+  return (
+    (contentLength === null || contentLength === String(audio.length)) &&
+    isEdgeMp3(audio)
+  );
+};
+
+/** A complete section may contain many independently bounded requests. */
+export const validateEdgeSectionAudio = (
   headers: Headers,
   audio: Uint8Array,
 ): TtsMetadata => {
   const metadata = parseTtsMetadataFromHeaders(headers);
-  // Fetch decodes compressed responses, but Content-Length may still be
-  // the size on the wire. The required audio count is always decoded bytes.
-  const encoding = headers.get("Content-Encoding")?.trim().toLowerCase();
-  const contentLength =
-    !encoding || encoding === "identity" ? headers.get("Content-Length") : null;
   if (
     !metadata ||
     !doesTtsMetadataMatch(
@@ -62,13 +75,20 @@ export const validateEdgeTtsAudio = (
     headers.get("Content-Type")?.split(";")[0].trim().toLowerCase() !==
       "audio/mpeg" ||
     headers.get("X-Curio-TTS-Audio-Bytes") !== String(audio.length) ||
-    (contentLength !== null && contentLength !== String(audio.length)) ||
-    audio.length > MAX_EDGE_TTS_RESPONSE_BYTES ||
-    !isEdgeMp3(audio)
+    !isCompleteEdgeMp3(headers, audio)
   ) {
     throw new InvalidEdgeAudioError();
   }
   return metadata;
+};
+
+export const validateEdgeTtsAudio = (
+  headers: Headers,
+  audio: Uint8Array,
+): TtsMetadata => {
+  if (audio.length > MAX_EDGE_TTS_RESPONSE_BYTES)
+    throw new InvalidEdgeAudioError();
+  return validateEdgeSectionAudio(headers, audio);
 };
 
 /** Read all the way to EOF, including errors after the advertised byte count. */
