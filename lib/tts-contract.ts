@@ -15,11 +15,20 @@ export class ArticleNarrationChangedError extends Error {
 
 // These fields assert the version expected by the caller. They never select
 // a different voice, even when an old tab supplies its former preferences.
-export const narrationClaims = {
+export const narrationClaims = Object.freeze({
   provider: aria.provider,
   voiceId: aria.voiceId,
   expectedTtsCacheKey: aria.ttsCacheKey,
-} as const;
+} as const);
+
+export const matchesNarrationClaims = (
+  body: Record<string, unknown>,
+  requireAll = false,
+): boolean =>
+  Object.entries(narrationClaims).every(
+    ([field, expected]) =>
+      (!requireAll && !Object.hasOwn(body, field)) || body[field] === expected,
+  );
 
 export class TtsTimeoutError extends Error {
   constructor() {

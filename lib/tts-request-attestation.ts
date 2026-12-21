@@ -9,7 +9,7 @@ import {
 } from "./server-attestation";
 import {
   ArticleNarrationChangedError,
-  narrationClaims,
+  matchesNarrationClaims,
   type TtsRequest,
 } from "./tts-contract";
 import { TTS_AI_COST_SOURCE_HEADER } from "./tts-source-attestation";
@@ -83,14 +83,7 @@ export const readTtsRequest = async (
       // independent cost attribution proof is missing or invalid.
       const strict =
         req.headers.get(TTS_AI_COST_SOURCE_HEADER) === "trending_podcast";
-      if (
-        ((strict || "provider" in body) &&
-          body.provider !== narrationClaims.provider) ||
-        ((strict || "voiceId" in body) &&
-          body.voiceId !== narrationClaims.voiceId) ||
-        ((strict || "expectedTtsCacheKey" in body) &&
-          body.expectedTtsCacheKey !== narrationClaims.expectedTtsCacheKey)
-      ) {
+      if (!matchesNarrationClaims(body, strict)) {
         return requestError(409, new ArticleNarrationChangedError().message);
       }
       return { body };

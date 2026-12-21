@@ -21,6 +21,7 @@ import { enforceRouteQuota } from "@/lib/route-rate-limit";
 import { isLocalSpeechMode } from "@/lib/runtime-mode";
 import {
   ArticleNarrationChangedError,
+  matchesNarrationClaims,
   TtsTimeoutError,
 } from "@/lib/tts-contract";
 import { generateTtsAudioWithMetadata } from "@/lib/tts-client";
@@ -239,16 +240,9 @@ export const POST = async (req: NextRequest) => {
     const expectedMetadata = ARIA_TTS_METADATA;
     // Older tabs sent a voice preference. Let compatible ones keep playing,
     // and decline incompatible requests before doing any work or charging.
-    if (
-      (body.provider !== undefined &&
-        body.provider !== expectedMetadata.provider) ||
-      (body.voiceId !== undefined &&
-        body.voiceId !== expectedMetadata.voiceId) ||
-      (body.expectedTtsCacheKey !== undefined &&
-        body.expectedTtsCacheKey !== expectedMetadata.ttsCacheKey)
-    ) {
+    if (!matchesNarrationClaims(body)) {
       return NextResponse.json(
-        { error: "The narrator changed. Refresh the page to listen." },
+        { error: new ArticleNarrationChangedError().message },
         { status: 409, headers: NO_STORE_HEADERS },
       );
     }
