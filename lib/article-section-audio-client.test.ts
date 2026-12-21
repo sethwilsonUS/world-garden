@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { edgeMp3, edgeSpeechResponse } from "../test-utils/edge-tts-audio";
 import { generateArticleSectionAudioUrlWithMetadata } from "./article-section-audio-client";
 import { getTtsMetadata, getTtsProfile } from "./tts-profile";
 
@@ -12,21 +13,7 @@ afterEach(() => {
 describe("generateArticleSectionAudioUrlWithMetadata", () => {
   it("requests canonical cached audio without sending browser-supplied text", async () => {
     const metadata = getTtsMetadata(getTtsProfile("edge"));
-    const fetchMock = vi.fn().mockResolvedValue(
-      new Response(new Uint8Array([1, 2, 3]), {
-        status: 200,
-        headers: {
-          "Content-Type": "audio/mpeg",
-          "X-Curio-TTS-Provider": metadata.provider,
-          "X-Curio-TTS-Model": metadata.model,
-          "X-Curio-TTS-Voice": metadata.voiceId,
-          "X-Curio-TTS-Prompt-Version": metadata.promptVersion,
-          "X-Curio-TTS-Norm-Version": metadata.ttsNormVersion,
-          "X-Curio-TTS-Cache-Key": metadata.ttsCacheKey,
-          "X-Curio-TTS-Fallback": "false",
-        },
-      }),
-    );
+    const fetchMock = vi.fn().mockResolvedValue(edgeSpeechResponse());
     vi.stubGlobal("fetch", fetchMock);
     vi.spyOn(URL, "createObjectURL").mockReturnValue("blob:section-audio");
 
@@ -51,24 +38,10 @@ describe("generateArticleSectionAudioUrlWithMetadata", () => {
 
   it("preserves fallback metadata from the server", async () => {
     const metadata = getTtsMetadata(getTtsProfile("edge"));
-    vi.stubGlobal(
-      "fetch",
-      vi.fn().mockResolvedValue(
-        new Response(new Uint8Array([1]), {
-          status: 200,
-          headers: {
-            "X-Curio-TTS-Provider": metadata.provider,
-            "X-Curio-TTS-Model": metadata.model,
-            "X-Curio-TTS-Voice": metadata.voiceId,
-            "X-Curio-TTS-Prompt-Version": metadata.promptVersion,
-            "X-Curio-TTS-Norm-Version": metadata.ttsNormVersion,
-            "X-Curio-TTS-Cache-Key": metadata.ttsCacheKey,
-            "X-Curio-TTS-Fallback": "true",
-            "X-Curio-TTS-Fallback-Reason": "openai_quota",
-          },
-        }),
-      ),
-    );
+    const response = edgeSpeechResponse();
+    response.headers.set("X-Curio-TTS-Fallback", "true");
+    response.headers.set("X-Curio-TTS-Fallback-Reason", "openai_quota");
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(response));
     vi.spyOn(URL, "createObjectURL").mockReturnValue("blob:fallback");
 
     await expect(
@@ -83,6 +56,59 @@ describe("generateArticleSectionAudioUrlWithMetadata", () => {
       metadata,
       fallbackReason: "openai_quota",
     });
+  });
+
+  it.each(["missing metadata", "wrong voice", "short body", "bad frame"])(
+    "never turns a section with %s into a reusable playback URL",
+    async (fault) => {
+      const bytes = edgeMp3();
+      if (fault === "bad frame") bytes[144] = 0;
+      const response = edgeSpeechResponse(bytes);
+      if (fault === "missing metadata")
+        response.headers.delete("X-Curio-TTS-Provider");
+      if (fault === "wrong voice")
+        response.headers.set("X-Curio-TTS-Voice", "en-US-GuyNeural");
+      if (fault === "short body")
+        response.headers.set("X-Curio-TTS-Audio-Bytes", "576");
+      vi.stubGlobal("fetch", vi.fn().mockResolvedValue(response));
+      const createUrl = vi
+        .spyOn(URL, "createObjectURL")
+        .mockReturnValue("blob:unusable");
+
+      await expect(
+        generateArticleSectionAudioUrlWithMetadata({
+          slug: "The_Silmarillion",
+          sectionKey: "summary",
+          sourceHash: "source-hash",
+          provider: "edge",
+        }),
+      ).rejects.toThrow();
+      expect(createUrl).not.toHaveBeenCalled();
+    },
+  );
+
+  it("accepts a complete section larger than the 4 MiB per-request limit", async () => {
+    const part = edgeMp3();
+    const audio = new Uint8Array(15_000 * part.length);
+    for (let offset = 0; offset < audio.length; offset += part.length) {
+      audio.set(part, offset);
+    }
+    const response = edgeSpeechResponse(audio);
+    response.headers.set("X-Curio-TTS-Audio-Bytes", String(audio.length));
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(response));
+    const createUrl = vi
+      .spyOn(URL, "createObjectURL")
+      .mockReturnValue("blob:long-section");
+
+    await generateArticleSectionAudioUrlWithMetadata({
+      slug: "The_Silmarillion",
+      sectionKey: "summary",
+      sourceHash: "source-hash",
+      provider: "edge",
+    });
+    expect(createUrl).toHaveBeenCalledWith(
+      expect.objectContaining({ size: audio.length }),
+    );
   });
 
   it.each([
@@ -115,45 +141,77 @@ describe("generateArticleSectionAudioUrlWithMetadata", () => {
     },
   );
 
-  it("aborts a stalled canonical audio request", async () => {
-    vi.useFakeTimers();
-    vi.stubEnv("NEXT_PUBLIC_ARTICLE_SECTION_AUDIO_TIMEOUT_MS", "25");
-    let signal: AbortSignal | undefined;
+  it("offers a retry for a gateway timeout without exposing its body", async () => {
     vi.stubGlobal(
       "fetch",
-      vi.fn((_input: RequestInfo | URL, init?: RequestInit) => {
-        signal = init?.signal ?? undefined;
-        return new Promise<Response>((_resolve, reject) => {
-          signal?.addEventListener("abort", () => {
-            reject(new DOMException("Aborted", "AbortError"));
-          });
-        });
+      vi
+        .fn()
+        .mockResolvedValue(
+          new Response("Provider diagnostic", { status: 504 }),
+        ),
+    );
+    await expect(
+      generateArticleSectionAudioUrlWithMetadata({
+        slug: "The_Silmarillion",
+        sectionKey: "summary",
+        sourceHash: "source-hash",
+        provider: "edge",
       }),
-    );
-
-    const result = generateArticleSectionAudioUrlWithMetadata({
-      slug: "The_Silmarillion",
-      sectionKey: "summary",
-      sourceHash: "source-hash",
-      provider: "edge",
-    });
-    const rejection = expect(result).rejects.toThrow(
-      "Article audio request timed out after 25ms",
-    );
-    await vi.advanceTimersByTimeAsync(25);
-
-    await rejection;
-    expect(signal?.aborted).toBe(true);
+    ).rejects.toThrow("Audio took too long to load. Please try again.");
+    expect(fetch).toHaveBeenCalledOnce();
   });
+
+  it.each(["headers", "body"])(
+    "aborts a stalled canonical audio request while reading %s",
+    async (stage) => {
+      vi.useFakeTimers();
+      vi.stubEnv("NEXT_PUBLIC_ARTICLE_SECTION_AUDIO_TIMEOUT_MS", "25");
+      let signal: AbortSignal | undefined;
+      vi.stubGlobal(
+        "fetch",
+        vi.fn((_input: RequestInfo | URL, init?: RequestInit) => {
+          signal = init?.signal ?? undefined;
+          if (stage === "body") {
+            return Promise.resolve(
+              edgeSpeechResponse(
+                new ReadableStream({
+                  start(controller) {
+                    controller.enqueue(edgeMp3());
+                    signal?.addEventListener("abort", () =>
+                      controller.error(signal?.reason),
+                    );
+                  },
+                }),
+              ),
+            );
+          }
+          return new Promise<Response>((_resolve, reject) => {
+            signal?.addEventListener("abort", () => {
+              reject(new DOMException("Aborted", "AbortError"));
+            });
+          });
+        }),
+      );
+
+      const result = generateArticleSectionAudioUrlWithMetadata({
+        slug: "The_Silmarillion",
+        sectionKey: "summary",
+        sourceHash: "source-hash",
+        provider: "edge",
+      });
+      const rejection = expect(result).rejects.toThrow(
+        "Audio took too long to load. Please try again.",
+      );
+      await vi.advanceTimersByTimeAsync(25);
+
+      expect(signal?.aborted).toBe(true);
+      await rejection;
+    },
+  );
 
   it("uses direct Edge speech in local mode without a second article fetch", async () => {
     vi.stubEnv("NEXT_PUBLIC_LOCAL_MODE", "true");
-    const fetchMock = vi.fn().mockResolvedValue(
-      new Response(new Uint8Array([1]), {
-        status: 200,
-        headers: { "Content-Type": "audio/mpeg" },
-      }),
-    );
+    const fetchMock = vi.fn().mockResolvedValue(edgeSpeechResponse());
     vi.stubGlobal("fetch", fetchMock);
     vi.spyOn(URL, "createObjectURL").mockReturnValue("blob:local-edge");
 

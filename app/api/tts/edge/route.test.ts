@@ -16,6 +16,7 @@ describe("POST /api/tts/edge", () => {
     vi.stubEnv("EDGE_TTS_PYTHON_PATH", resolve("test-utils/fake-edge-tts.mjs"));
   });
   afterEach(() => {
+    vi.useRealTimers();
     vi.unstubAllEnvs();
   });
 
@@ -49,6 +50,26 @@ describe("POST /api/tts/edge", () => {
       expect(await response.json()).toEqual({
         error: "Edge TTS generation failed",
       });
+    },
+  );
+
+  it.each([
+    [50_000, 499],
+    [53_000, 504],
+  ])(
+    "keeps the local deadline between Python and its caller at %i ms",
+    async (elapsed, status) => {
+      vi.stubEnv("EDGE_TTS_TIMEOUT_MS", undefined);
+      vi.stubEnv("TTS_UPSTREAM_TIMEOUT_MS", undefined);
+      vi.stubEnv("NEXT_PUBLIC_TTS_CLIENT_TIMEOUT_MS", undefined);
+      const { POST } = await import("./route");
+      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+      const caller = new AbortController();
+      const pending = POST(request("hang", caller.signal));
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      await vi.advanceTimersByTimeAsync(elapsed);
+      caller.abort();
+      expect((await pending).status).toBe(status);
     },
   );
 

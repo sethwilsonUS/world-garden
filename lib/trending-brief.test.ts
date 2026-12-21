@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { readFile } from "node:fs/promises";
+import { buildTtsMetadataHeaders } from "./tts-profile";
 import { stripAllId3Tags } from "./audio-metadata";
 import { getFunctionName } from "convex/server";
 import {
@@ -968,8 +969,10 @@ describe("cached trending brief reuse", () => {
           ttsSources.push(headers.get(TTS_AI_COST_SOURCE_HEADER));
           quotaBypassHeaders.push(headers.get(TTS_QUOTA_BYPASS_HEADER));
           return new Response(Uint8Array.of(0xff, 0xfb, 0x90, 0x64), {
-            status: 200,
-            headers: { "Content-Type": "audio/mpeg" },
+            headers: {
+              "Content-Type": "audio/mpeg",
+              ...buildTtsMetadataHeaders(trendingTtsProfile),
+            },
           });
         }
         if (url.startsWith("https://upload.example/")) {
@@ -1255,8 +1258,10 @@ describe("cached trending brief reuse", () => {
             );
           }
           return new Response(Uint8Array.of(0xff, 0xfb, 0x90, 0x64), {
-            status: 200,
-            headers: { "Content-Type": "audio/mpeg" },
+            headers: {
+              "Content-Type": "audio/mpeg",
+              ...buildTtsMetadataHeaders(trendingTtsProfile),
+            },
           });
         }
         if (url.startsWith("https://upload.example/")) {
@@ -1439,8 +1444,10 @@ describe("cached trending brief reuse", () => {
             );
           }
           return new Response(Uint8Array.of(0xff, 0xfb, 0x90, 0x64), {
-            status: 200,
-            headers: { "Content-Type": "audio/mpeg" },
+            headers: {
+              "Content-Type": "audio/mpeg",
+              ...buildTtsMetadataHeaders(trendingTtsProfile),
+            },
           });
         }
         if (url.startsWith("https://upload.example/")) {

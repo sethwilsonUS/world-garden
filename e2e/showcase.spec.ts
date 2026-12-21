@@ -1,5 +1,6 @@
 import AxeBuilder from "@axe-core/playwright";
 import { expect, test, type Locator, type Page } from "@playwright/test";
+import { edgeSpeechSample } from "./support/edge-speech-sample";
 
 const tinyPng = Buffer.from(
   "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=",
@@ -1481,10 +1482,7 @@ test("Now playing can be minimized at double text size with the keyboard", async
   await mockArticleData(page);
   await mockMediaPlayback(page);
   await page.route("**/api/tts", (route) =>
-    route.fulfill({
-      contentType: "audio/mpeg",
-      path: "public/audio/curio-garden-listening-sample-edge-v1.mp3",
-    }),
+    route.fulfill(edgeSpeechSample),
   );
   const speechRequests: string[] = [];
   page.on("request", (request) => {
@@ -1578,10 +1576,7 @@ test("returning to a revised article keeps the playing revision and queue until 
   await mockArticleData(page);
   await mockMediaPlayback(page);
   await page.route("**/api/tts", (route) =>
-    route.fulfill({
-      contentType: "audio/mpeg",
-      path: "public/audio/curio-garden-listening-sample-edge-v1.mp3",
-    }),
+    route.fulfill(edgeSpeechSample),
   );
   await page.goto("/article/Ada_Lovelace");
   await page.getByRole("button", { name: /^Play all/ }).click();
@@ -1651,10 +1646,7 @@ test("article playback survives search, browsing another article, and returning 
   await mockArticleData(page);
   await mockMediaPlayback(page);
   await page.route("**/api/tts", (route) =>
-    route.fulfill({
-      contentType: "audio/mpeg",
-      path: "public/audio/curio-garden-listening-sample-edge-v1.mp3",
-    }),
+    route.fulfill(edgeSpeechSample),
   );
   const otherTitle = "Analytical engine";
   await page.route("**/api/local-wikipedia", (route) => {
@@ -1777,10 +1769,7 @@ test("Play all advances away from the article and keeps reading shortcuts out of
   await mockArticleData(page);
   await mockMediaPlayback(page);
   await page.route("**/api/tts", (route) =>
-    route.fulfill({
-      contentType: "audio/mpeg",
-      path: "public/audio/curio-garden-listening-sample-edge-v1.mp3",
-    }),
+    route.fulfill(edgeSpeechSample),
   );
   await page.goto("/article/Ada_Lovelace");
   await page.getByRole("button", { name: /^Play all/ }).click();
@@ -1831,10 +1820,7 @@ test("Now playing steps between single sections and says where the listener is",
   await mockArticleData(page);
   await mockMediaPlayback(page);
   await page.route("**/api/tts", (route) =>
-    route.fulfill({
-      contentType: "audio/mpeg",
-      path: "public/audio/curio-garden-listening-sample-edge-v1.mp3",
-    }),
+    route.fulfill(edgeSpeechSample),
   );
   await page.goto("/article/Ada_Lovelace");
   await page.getByRole("button", { name: "Listen to Early life" }).click();
@@ -1881,10 +1867,7 @@ test("speed stays in step with what plays as sections change, and turtle and rab
   await mockArticleData(page);
   await mockMediaPlayback(page);
   await page.route("**/api/tts", (route) =>
-    route.fulfill({
-      contentType: "audio/mpeg",
-      path: "public/audio/curio-garden-listening-sample-edge-v1.mp3",
-    }),
+    route.fulfill(edgeSpeechSample),
   );
   await page.goto("/article/Ada_Lovelace");
   await page.getByRole("button", { name: "Listen to Early life" }).click();
@@ -2208,10 +2191,7 @@ test("the home sample pauses Play all and resuming preserves the section, time, 
   await mockHomeData(page);
   await mockMediaPlayback(page);
   await page.route("**/api/tts", (route) =>
-    route.fulfill({
-      contentType: "audio/mpeg",
-      path: "public/audio/curio-garden-listening-sample-edge-v1.mp3",
-    }),
+    route.fulfill(edgeSpeechSample),
   );
   await page.goto("/article/Ada_Lovelace");
   await page.getByRole("button", { name: /^Play all/ }).click();

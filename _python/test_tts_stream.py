@@ -6,7 +6,7 @@ import unittest
 from http.client import HTTPConnection
 from http.server import HTTPServer
 from threading import Thread
-from unittest.mock import AsyncMock, patch
+from unittest.mock import ANY, AsyncMock, patch
 
 from aiohttp import ClientSession, WSMessage, WSMsgType
 
@@ -90,6 +90,21 @@ class EdgeSpeechTests(unittest.TestCase):
                 status, _, body = post(text="Silver lanterns.")
                 self.assertEqual(status, 502)
                 self.assertNotIn(data, body)
+
+    def test_long_readings_get_one_wall_deadline_without_longer_socket_waits(self):
+        def ws_connect(session, _url, *, timeout, **_kwargs):
+            self.assertEqual(session.timeout.sock_connect, 10)
+            self.assertEqual(timeout.ws_receive, 12)
+            return turn(audio(SILENCE * 2), TURN_END)
+
+        with (
+            patch.dict("os.environ", {"LOCAL_MODE": "true"}, clear=True),
+            patch.object(ClientSession, "ws_connect", ws_connect),
+            patch.object(asyncio, "wait_for", wraps=asyncio.wait_for) as wait,
+        ):
+            status, _, _ = post(text="Roads " * 650)
+        self.assertEqual(status, 200)
+        wait.assert_awaited_once_with(ANY, timeout=49.5)
 
     def test_stalled_socket_leaves_time_for_one_fresh_attempt(self):
         for phase in ("connect", "receive"):
