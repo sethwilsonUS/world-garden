@@ -1,6 +1,4 @@
 import { isPublishedAudioIntact } from "@/lib/published-audio";
-import { DEFAULT_EDGE_TTS_VOICE } from "@/lib/tts-profile";
-import { signTtsRequest } from "@/lib/tts-request-attestation";
 import { randomUUID } from "node:crypto";
 import { anyApi } from "convex/server";
 import { fetchMutation, fetchQuery } from "convex/nextjs";
@@ -12,7 +10,7 @@ import {
 } from "@/lib/featured-article";
 import { getTodayWikipediaData } from "@/lib/today-snapshot";
 import { generateTtsAudioWithMetadata } from "@/lib/tts-client";
-import { getTrustedTtsGenerationHeaders } from "@/lib/tts-quota-bypass";
+import { getTrustedTtsGenerationOptions } from "@/lib/audio-server-headers";
 import { uploadBlobToConvexStorage } from "@/convex/lib/storageUpload";
 import {
   createPublicAudioWriteAttestation,
@@ -294,15 +292,8 @@ const generatePictureOfDayAudioRecord = async ({
     stage = "generating_tts_audio";
     ledgerAssetKey = createAudioCacheLedgerAssetKey();
     const generatedAudio = await generateTtsAudioWithMetadata(
-      { text: spokenText, provider: "edge", voiceId: DEFAULT_EDGE_TTS_VOICE },
-      {
-        apiBaseUrl: baseUrl,
-        signRequest: signTtsRequest,
-        headers: await getTrustedTtsGenerationHeaders(
-          baseUrl,
-          "picture_of_day",
-        ),
-      },
+      { text: spokenText },
+      getTrustedTtsGenerationOptions(baseUrl, "picture_of_day"),
     );
     const sourceAudioBlob = generatedAudio.blob;
     const ttsMetadata = generatedAudio.metadata;

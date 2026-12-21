@@ -2,7 +2,7 @@ import { getFunctionName } from "convex/server";
 import { NextRequest } from "next/server";
 import { afterEach, expect, it, vi } from "vitest";
 import { buildArticleNarrationTracks } from "@/lib/section-narration";
-import { getEdgeTtsProfile } from "@/lib/tts-profile";
+import { ariaMetadata } from "@/test-utils/tts-metadata";
 import { edgeMp3, edgeSpeechResponse } from "@/test-utils/edge-tts-audio";
 import { POST } from "./route";
 
@@ -76,7 +76,7 @@ const requestSectionWithBadMiddle = async (
         },
         metadata: {
           summary: { provider: "edge" },
-          [history.sectionKey]: getEdgeTtsProfile(),
+          [history.sectionKey]: ariaMetadata,
         },
       };
     }
@@ -137,5 +137,15 @@ it("returns the same retry message when the raw audio client times out", async (
   expect(failed.status).toBe(504);
   expect(await failed.json()).toEqual({
     error: "Audio took too long to load. Please try again.",
+  });
+});
+
+it("preserves a refresh instruction across deployments without caching a partial section", async () => {
+  const failed = await requestSectionWithBadMiddle(() =>
+    Response.json({ error: "Private provider details" }, { status: 409 }),
+  );
+  expect(failed.status).toBe(409);
+  expect(await failed.json()).toEqual({
+    error: "The narrator changed. Refresh the page to listen.",
   });
 });

@@ -1,42 +1,22 @@
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { describe, expect, it } from "vitest";
 import {
   assertExactCurrentTrendingAudioMetadata,
   getTrendingAudioCacheKey,
-  getTrendingTtsMetadata,
-  getTrendingTtsProfile,
   isExactCurrentTrendingAudioMetadata,
 } from "./trending-audio-profile";
 
-afterEach(() => {
-  vi.unstubAllEnvs();
-});
+import { ariaMetadata } from "../test-utils/tts-metadata";
 
 describe("Trending podcast audio profile", () => {
   it("pins Aria for synthesis and qualifies only the episode key with the new script", () => {
-    vi.stubEnv("EDGE_TTS_VOICE_ID", "en-US-GuyNeural");
-    vi.stubEnv("NEXT_PUBLIC_EDGE_TTS_VOICE_ID", "en-US-JennyNeural");
-
-    expect(getTrendingTtsProfile()).toMatchObject({
-      provider: "edge",
-      model: "edge-tts",
-      voiceId: "en-US-AriaNeural",
-      promptVersion: "edge-default",
-      ttsNormVersion: "ttsNorm:3",
-      ttsCacheKey: "tts:edge:edge-tts:en-US-AriaNeural:edge-default:ttsNorm:3",
-    });
     expect(getTrendingAudioCacheKey()).toBe(
       "tts:edge:edge-tts:en-US-AriaNeural:edge-default:ttsNorm:3:trending-script:ai-disclosure-v2",
     );
-    expect(getTrendingTtsMetadata()).toMatchObject({
-      provider: "edge",
-      model: "edge-tts",
-      voiceId: "en-US-AriaNeural",
-      ttsCacheKey: getTrendingTtsProfile().ttsCacheKey,
-    });
+    expect(isExactCurrentTrendingAudioMetadata(ariaMetadata)).toBe(true);
   });
 
   it("accepts only the complete current Trending Aria metadata", () => {
-    const current = getTrendingTtsMetadata();
+    const current = ariaMetadata;
     const persisted = {
       ...current,
       ttsCacheKey: getTrendingAudioCacheKey(),

@@ -1,11 +1,8 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { edgeMp3, edgeSpeechResponse } from "../test-utils/edge-tts-audio";
-import { buildTtsMetadataHeaders, getTtsProfile } from "./tts-profile";
 import {
-  generateTtsAudio,
   generateTtsAudioWithMetadata,
-  generateTtsAudioUrl,
   generateTtsAudioUrlWithMetadata,
   splitTtsTextIntoChunks,
 } from "./tts-client";
@@ -20,14 +17,6 @@ const makeWords = (prefix: string, count: number): string =>
 
 const countWords = (text: string): number =>
   text.split(/\s+/).filter(Boolean).length;
-const legacyResponse = (voiceId = "marin") =>
-  new Response(edgeMp3(), {
-    headers: {
-      "Content-Type": "audio/mpeg",
-      ...buildTtsMetadataHeaders(getTtsProfile("openai", voiceId)),
-    },
-  });
-
 describe("tts-client", () => {
   afterEach(() => {
     vi.unstubAllEnvs();
@@ -49,6 +38,7 @@ describe("tts-client", () => {
   });
 
   it.each([
+    ["other provider", "X-Curio-TTS-Provider", "openai"],
     ["missing voice", "X-Curio-TTS-Voice", null],
     ["wrong narrator", "X-Curio-TTS-Voice", "en-US-GuyNeural"],
     ["wrong model", "X-Curio-TTS-Model", "unknown"],
@@ -73,7 +63,6 @@ describe("tts-client", () => {
       await expect(
         generateTtsAudioUrlWithMetadata({
           text: "first middle last",
-          provider: "edge",
         }),
       ).rejects.toThrow(/^The recording was incomplete. Please try again[.]$/);
       expect(URL.createObjectURL).not.toHaveBeenCalled();
@@ -85,7 +74,7 @@ describe("tts-client", () => {
     bytes[144] = 0;
     vi.mocked(fetch).mockResolvedValueOnce(edgeSpeechResponse(bytes));
     await expect(
-      generateTtsAudio({ text: "Bad audio.", provider: "edge" }),
+      generateTtsAudioWithMetadata({ text: "Bad audio." }),
     ).rejects.toThrow();
     expect(fetch).toHaveBeenCalledOnce();
   });
@@ -109,7 +98,6 @@ describe("tts-client", () => {
     await expect(
       generateTtsAudioUrlWithMetadata({
         text: "first middle last",
-        provider: "edge",
       }),
     ).rejects.toThrow();
     expect(fetch).toHaveBeenCalledTimes(3);
@@ -120,77 +108,24 @@ describe("tts-client", () => {
     const text =
       "This article summary is comfortably under the configured request limit.";
 
-    const blob = await generateTtsAudio({ text, provider: "edge" });
+    const { blob } = await generateTtsAudioWithMetadata({ text });
 
     expect(fetch).toHaveBeenCalledTimes(1);
     expect(fetch).toHaveBeenCalledWith(
       TTS_API_ROUTE,
       expect.objectContaining({
         method: "POST",
-        body: JSON.stringify({
-          text,
-          provider: "edge",
-          expectedTtsCacheKey:
-            "tts:edge:edge-tts:en-US-AriaNeural:edge-default:ttsNorm:3",
-        }),
       }),
     );
     const [, init] = vi.mocked(fetch).mock.calls[0];
     expect(JSON.parse(String(init?.body))).toEqual({
       text,
       provider: "edge",
+      voiceId: "en-US-AriaNeural",
       expectedTtsCacheKey:
         "tts:edge:edge-tts:en-US-AriaNeural:edge-default:ttsNorm:3",
     });
     expect(new Uint8Array(await blob.arrayBuffer())).toEqual(edgeMp3());
-  });
-
-  it("forwards the requested voice and optimistic profile key", async () => {
-    vi.mocked(fetch).mockResolvedValueOnce(legacyResponse("cedar"));
-    const text = "A profile-pinned narration request.";
-    const expectedTtsCacheKey =
-      "tts:openai:gpt-4o-mini-tts:cedar:curio-warm-narrator-v1:ttsNorm:3";
-
-    await generateTtsAudio({
-      text,
-      provider: "openai",
-      voiceId: "cedar",
-      expectedTtsCacheKey,
-    });
-
-    const [, init] = vi.mocked(fetch).mock.calls[0];
-    expect(JSON.parse(String(init?.body))).toEqual({
-      text,
-      voiceId: "cedar",
-      provider: "openai",
-      expectedTtsCacheKey,
-    });
-  });
-
-  it("forwards a strict fallback policy to every TTS chunk", async () => {
-    process.env.NEXT_PUBLIC_TTS_MAX_WORDS_PER_REQUEST = "2";
-    vi.mocked(fetch).mockImplementation(async () => legacyResponse());
-    await generateTtsAudio({
-      text: "A trusted background narration request continues.",
-      provider: "openai",
-      fallbackPolicy: "forbid",
-    });
-
-    const requestBodies = vi
-      .mocked(fetch)
-      .mock.calls.map(([, init]) => JSON.parse(String(init?.body)));
-    expect(requestBodies).toHaveLength(3);
-    expect(requestBodies).toEqual(
-      expect.arrayContaining([
-        expect.objectContaining({
-          provider: "openai",
-          fallbackPolicy: "forbid",
-        }),
-      ]),
-    );
-    expect(
-      requestBodies.every((body) => body.fallbackPolicy === "forbid"),
-    ).toBe(true);
   });
 
   it("chunks oversized text into bounded requests and combines the audio", async () => {
@@ -200,7 +135,7 @@ describe("tts-client", () => {
       makeWords("gamma", 300),
     ].join("\n\n");
 
-    const blob = await generateTtsAudio({ text, provider: "edge" });
+    const { blob } = await generateTtsAudioWithMetadata({ text });
     const calls = vi.mocked(fetch).mock.calls;
 
     expect(calls.length).toBeGreaterThan(3);
@@ -252,9 +187,8 @@ describe("tts-client", () => {
       }),
     );
 
-    const pending = generateTtsAudio({
+    const pending = generateTtsAudioWithMetadata({
       text: "one two three four five six seven eight",
-      provider: "edge",
     });
 
     const waitForReleases = async (count: number) => {
@@ -269,7 +203,7 @@ describe("tts-client", () => {
     releases[3]?.resolve();
     releases[0]?.resolve();
 
-    const blob = await pending;
+    const { blob } = await pending;
 
     expect(maxActive).toBe(2);
     expect(calls).toEqual(["one two", "three four", "five six", "seven eight"]);
@@ -411,59 +345,6 @@ describe("tts-client", () => {
     expect(chunks.map(countWords)).toEqual([400, 400, 201]);
   });
 
-  it("creates an object URL from the generated audio blob", async () => {
-    const url = await generateTtsAudioUrl({
-      text: "This article summary is comfortably under the configured request limit.",
-      provider: "edge",
-    });
-
-    expect(url).toBe("blob:tts-audio");
-    expect(URL.createObjectURL).toHaveBeenCalledOnce();
-  });
-
-  it("preserves an authentication fallback reason from the TTS route", async () => {
-    const response = edgeSpeechResponse();
-    response.headers.set("X-Curio-TTS-Fallback", "true");
-    response.headers.set("X-Curio-TTS-Fallback-Reason", "openai_auth");
-    vi.mocked(fetch).mockResolvedValueOnce(response);
-
-    const result = await generateTtsAudioWithMetadata({
-      text: "This article summary is comfortably under the configured request limit.",
-      provider: "openai",
-    });
-
-    expect(result.metadata.provider).toBe("edge");
-    expect(result.fallbackReason).toBe("openai_auth");
-  });
-
-  it("forwards extra request headers when provided", async () => {
-    const headersSeen: Headers[] = [];
-    vi.stubGlobal(
-      "fetch",
-      vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
-        headersSeen.push(new Headers(init?.headers));
-        return edgeSpeechResponse();
-      }),
-    );
-
-    await generateTtsAudioWithMetadata(
-      {
-        text: "This article summary is comfortably under the configured request limit.",
-        provider: "edge",
-      },
-      {
-        headers: {
-          "X-Curio-TTS-Quota-Bypass": "internal-secret",
-        },
-      },
-    );
-
-    expect(headersSeen[0]?.get("Content-Type")).toBe("application/json");
-    expect(headersSeen[0]?.get("X-Curio-TTS-Quota-Bypass")).toBe(
-      "internal-secret",
-    );
-  });
-
   it("aborts slow client-side TTS requests after the configured timeout", async () => {
     vi.useFakeTimers();
     process.env.NEXT_PUBLIC_TTS_CLIENT_TIMEOUT_MS = "25";
@@ -492,7 +373,6 @@ describe("tts-client", () => {
 
     const pending = generateTtsAudioWithMetadata({
       text: "This article summary is comfortably under the configured request limit.",
-      provider: "edge",
     });
     const rejection = expect(pending).rejects.toThrow(
       "Audio took too long to load. Please try again.",
@@ -529,7 +409,6 @@ describe("tts-client", () => {
       );
       const pending = generateTtsAudioWithMetadata({
         text: "An article summary.",
-        provider: "edge",
       });
       const rejection = expect(pending).rejects.toThrow(
         "Audio took too long to load. Please try again.",
@@ -558,7 +437,7 @@ describe("tts-client", () => {
     try {
       await expect(
         generateTtsAudioUrlWithMetadata(
-          { text: "first middle last", provider: "edge" },
+          { text: "first middle last" },
           { signal: parent.signal },
         ),
       ).rejects.toThrow();
@@ -594,7 +473,7 @@ describe("tts-client", () => {
       }),
     );
     const pending = generateTtsAudioWithMetadata(
-      { text: "One two three four five six.", provider: "edge" },
+      { text: "One two three four five six." },
       { signal: parent.signal },
     );
     const rejection = expect(pending).rejects.toThrow("Warm deadline reached");
@@ -607,57 +486,9 @@ describe("tts-client", () => {
     vi.useRealTimers();
   });
 
-  it("keeps the JSON content type authoritative when forwarding headers", async () => {
-    const headersSeen: Headers[] = [];
-    vi.stubGlobal(
-      "fetch",
-      vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
-        headersSeen.push(new Headers(init?.headers));
-        return edgeSpeechResponse();
-      }),
-    );
-
-    await generateTtsAudioWithMetadata(
-      {
-        text: "This article summary is comfortably under the configured request limit.",
-        provider: "edge",
-      },
-      {
-        headers: {
-          "Content-Type": "text/plain",
-          "X-Curio-TTS-Quota-Bypass": "internal-secret",
-        },
-      },
-    );
-
-    expect(headersSeen[0]?.get("Content-Type")).toBe("application/json");
-    expect(headersSeen[0]?.get("X-Curio-TTS-Quota-Bypass")).toBe(
-      "internal-secret",
-    );
-  });
-
-  it("rejects a voice switch without replaying any chunk", async () => {
-    vi.stubEnv("NEXT_PUBLIC_TTS_MAX_WORDS_PER_REQUEST", "1");
-    const fallback = edgeSpeechResponse();
-    fallback.headers.set("X-Curio-TTS-Fallback", "true");
-    fallback.headers.set("X-Curio-TTS-Fallback-Reason", "openai_auth");
-    vi.mocked(fetch)
-      .mockResolvedValueOnce(legacyResponse())
-      .mockResolvedValueOnce(fallback);
-
-    await expect(
-      generateTtsAudioWithMetadata({
-        text: "one two",
-        provider: "openai",
-      }),
-    ).rejects.toThrow();
-    expect(fetch).toHaveBeenCalledTimes(2);
-  });
-
   it("creates an object URL with verified metadata", async () => {
     const result = await generateTtsAudioUrlWithMetadata({
       text: "An article summary.",
-      provider: "edge",
     });
 
     expect(result.url).toBe("blob:tts-audio");
@@ -676,7 +507,7 @@ describe("tts-client", () => {
       Response.json({ error: "Try again in 42 seconds." }, { status: 429 }),
     );
     await expect(
-      generateTtsAudio({ text: "Please read.", provider: "edge" }),
+      generateTtsAudioWithMetadata({ text: "Please read." }),
     ).rejects.toThrow(/^Try again in 42 seconds[.]$/);
     expect(fetch).toHaveBeenCalledOnce();
   });
@@ -692,7 +523,7 @@ describe("tts-client", () => {
     async (_, response) => {
       vi.mocked(fetch).mockResolvedValueOnce(response);
       await expect(
-        generateTtsAudio({ text: "Please read.", provider: "edge" }),
+        generateTtsAudioWithMetadata({ text: "Please read." }),
       ).rejects.toThrow(/^Audio is unavailable. Please try again[.]$/);
     },
   );

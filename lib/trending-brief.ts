@@ -1,4 +1,3 @@
-import { signTtsRequest } from "@/lib/tts-request-attestation";
 import { randomUUID } from "node:crypto";
 import { anyApi } from "convex/server";
 import { fetchMutation, fetchQuery } from "convex/nextjs";
@@ -29,7 +28,7 @@ import {
   type TrendingOpenAIClient,
 } from "@/lib/trending-brief-openai";
 import { generateTtsAudioWithMetadata } from "@/lib/tts-client";
-import { getTrustedTtsGenerationHeaders } from "@/lib/tts-quota-bypass";
+import { getTrustedTtsGenerationOptions } from "@/lib/audio-server-headers";
 import type { TtsMetadata } from "@/lib/tts-profile";
 import {
   TRENDING_EPISODE_ARTWORK_VERSION,
@@ -43,7 +42,6 @@ import {
 import {
   assertExactCurrentTrendingAudioMetadata,
   getTrendingAudioCacheKey,
-  getTrendingTtsProfile,
   isExactCurrentTrendingAudioMetadata,
 } from "@/lib/trending-audio-profile";
 import {
@@ -96,7 +94,9 @@ const withTrendingWriteAttestation = async <
 });
 
 export const getTrendingAudioScript = (spokenSummary: string): string => {
-  const prose = spokenSummary.replaceAll(TRENDING_AI_AUDIO_DISCLOSURE, "").trim();
+  const prose = spokenSummary
+    .replaceAll(TRENDING_AI_AUDIO_DISCLOSURE, "")
+    .trim();
   return `${TRENDING_AI_AUDIO_DISCLOSURE} ${prose}`;
 };
 
@@ -1110,7 +1110,9 @@ const getReusableTrendingAssets = async (
   if (response.status !== 200) {
     void response.body?.cancel().catch(() => {});
     if (response.status === 404 || response.status === 410) return null;
-    throw new Error(`Fetching stored Trending audio failed: ${response.status}`);
+    throw new Error(
+      `Fetching stored Trending audio failed: ${response.status}`,
+    );
   }
   const bytes = new Uint8Array(await response.arrayBuffer());
   if (!hasExpectedTransportLength(response.headers, bytes.length)) {
@@ -1426,22 +1428,9 @@ const generateTrendingBriefRecord = async ({
         stage = "generating_tts_audio";
         const audioScript = getTrendingAudioScript(brief.spokenSummary);
         generatedLedgerAssetKey = createAudioCacheLedgerAssetKey();
-        const trendingTtsProfile = getTrendingTtsProfile();
         const generatedAudio = await generateTtsAudioWithMetadata(
-          {
-            text: audioScript,
-            provider: trendingTtsProfile.provider,
-            voiceId: trendingTtsProfile.voiceId,
-            expectedTtsCacheKey: trendingTtsProfile.ttsCacheKey,
-          },
-          {
-            apiBaseUrl: baseUrl,
-            signRequest: signTtsRequest,
-            headers: await getTrustedTtsGenerationHeaders(
-              baseUrl,
-              "trending_podcast",
-            ),
-          },
+          { text: audioScript },
+          getTrustedTtsGenerationOptions(baseUrl, "trending_podcast"),
         );
         assertExactCurrentTrendingAudioMetadata(generatedAudio.metadata);
         generatedAudioProvider = generatedAudio.metadata.provider;

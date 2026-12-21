@@ -4,7 +4,7 @@ import {
   buildArticleNarrationTracks,
 } from "./section-narration";
 import { edgeMp3 } from "../test-utils/edge-tts-audio";
-import { getTtsMetadata, getTtsProfile } from "./tts-profile";
+import { ariaMetadata, marinMetadata } from "../test-utils/tts-metadata";
 
 let warmSummaryAudio: typeof import("./audio-prefetch").warmSummaryAudio;
 let getCachedSummaryUrl: typeof import("./audio-prefetch").getCachedSummaryUrl;
@@ -46,10 +46,6 @@ const summarySourceHash = (
     (track) => track.sectionKey === "summary",
   )!.sourceHash;
 
-const edgeProfile = getTtsProfile("edge");
-const openAiProfile = getTtsProfile("openai");
-const openAiMetadata = getTtsMetadata(openAiProfile);
-
 beforeEach(async () => {
   vi.resetModules();
   vi.stubGlobal(
@@ -68,7 +64,7 @@ beforeEach(async () => {
   );
   convex.query.mockResolvedValue({
     urls: { summary: cachedAudioUrl },
-    metadata: { summary: getTtsMetadata(edgeProfile) },
+    metadata: { summary: ariaMetadata },
     durations: {},
     byteLengths: {},
   });
@@ -102,8 +98,8 @@ describe("warmSummaryAudio", () => {
     expect(mockFetchArticle).toHaveBeenCalledWith({ slug: "Test_Article" });
     expect(convex.query).toHaveBeenCalledWith(expect.anything(), {
       articleId: "article-42",
-      ttsNormVersion: edgeProfile.ttsNormVersion,
-      ttsCacheKey: edgeProfile.ttsCacheKey,
+      ttsNormVersion: ariaMetadata.ttsNormVersion,
+      ttsCacheKey: ariaMetadata.ttsCacheKey,
       sourceHashes: [
         {
           sectionKey: "summary",
@@ -121,8 +117,8 @@ describe("warmSummaryAudio", () => {
 
   it("leaves restricted, contradictory and incomplete clips out of the browser cache", async () => {
     for (const metadata of [
-      openAiMetadata,
-      { ...edgeProfile, voiceId: "marin" },
+      marinMetadata,
+      { ...ariaMetadata, voiceId: "marin" },
       { provider: "edge" },
     ]) {
       convex.query.mockResolvedValueOnce({
@@ -136,7 +132,7 @@ describe("warmSummaryAudio", () => {
     expect(fetch).not.toHaveBeenCalled();
     convex.query.mockResolvedValueOnce({
       urls: { summary: cachedAudioUrl },
-      metadata: { summary: getTtsMetadata(edgeProfile) },
+      metadata: { summary: ariaMetadata },
       byteLengths: { summary: 576 },
     });
     expect(
@@ -197,7 +193,7 @@ describe("warmSummaryAudio", () => {
   it("reuses only a verified Aria blob primed for the same source", async () => {
     const result = {
       url: primedAudioUrl,
-      metadata: getTtsMetadata(edgeProfile),
+      metadata: ariaMetadata,
     };
     primeSummaryAudio("Primed", result, "source-v1");
     expect(await awaitSummaryAudio("Primed", "source-v1")).toBe(primedAudioUrl);
@@ -208,9 +204,9 @@ describe("warmSummaryAudio", () => {
 
   it("does not prime unverified URLs, restricted recordings or contradictory metadata", () => {
     for (const result of [
-      { url: primedAudioUrl, metadata: openAiMetadata },
-      { url: primedAudioUrl, metadata: { ...edgeProfile, voiceId: "marin" } },
-      { url: cachedAudioUrl, metadata: getTtsMetadata(edgeProfile) },
+      { url: primedAudioUrl, metadata: marinMetadata },
+      { url: primedAudioUrl, metadata: { ...ariaMetadata, voiceId: "marin" } },
+      { url: cachedAudioUrl, metadata: ariaMetadata },
     ]) {
       primeSummaryAudio("Unverified", result, "source");
       expect(getCachedSummaryAudio("Unverified", "source")).toBeNull();

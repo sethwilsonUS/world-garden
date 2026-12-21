@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { edgeMp3, edgeSpeechResponse } from "../test-utils/edge-tts-audio";
 import { generateArticleSectionAudioUrlWithMetadata } from "./article-section-audio-client";
-import { getTtsMetadata, getTtsProfile } from "./tts-profile";
+import { ariaMetadata } from "../test-utils/tts-metadata";
 
 afterEach(() => {
   vi.restoreAllMocks();
@@ -12,7 +12,7 @@ afterEach(() => {
 
 describe("generateArticleSectionAudioUrlWithMetadata", () => {
   it("requests canonical cached audio without sending browser-supplied text", async () => {
-    const metadata = getTtsMetadata(getTtsProfile("edge"));
+    const metadata = ariaMetadata;
     const fetchMock = vi.fn().mockResolvedValue(edgeSpeechResponse());
     vi.stubGlobal("fetch", fetchMock);
     vi.spyOn(URL, "createObjectURL").mockReturnValue("blob:section-audio");

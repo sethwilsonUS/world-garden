@@ -5,9 +5,8 @@ import { getFunctionName } from "convex/server";
 import { buildArticleNarrationTracks } from "@/lib/section-narration";
 import {
   buildTtsMetadataHeaders,
-  getTtsMetadata,
-  getTtsProfile,
 } from "@/lib/tts-profile";
+import { ariaMetadata } from "@/test-utils/tts-metadata";
 import { createAudioCacheLedgerAssetKey } from "@/lib/audio-cache-ledger";
 
 const auth = vi.hoisted(() => vi.fn());
@@ -48,7 +47,7 @@ const article = {
   sections: [],
 };
 const summary = buildArticleNarrationTracks(article)[0];
-const edgeMetadata = getTtsMetadata(getTtsProfile("edge"));
+const edgeMetadata = ariaMetadata;
 const brokenLedgerAssetKey = "00000000-0000-4000-8000-000000000001";
 
 const request = (
@@ -164,19 +163,13 @@ describe("POST /api/article/audio/section", () => {
     expect(response.headers.has("X-Curio-TTS-Fallback-Reason")).toBe(false);
     expect(auth).not.toHaveBeenCalled();
     expect(generateTtsAudioWithMetadata).toHaveBeenCalledWith(
-      { text: summary.text, provider: "edge", voiceId: "en-US-AriaNeural" },
+      { text: summary.text },
       {
         apiBaseUrl: "https://trusted.example",
         signal: expect.any(AbortSignal),
-        headers: expect.objectContaining({
-          "X-Curio-AI-Cost-Source": "interactive_article",
-        }),
         signRequest: expect.any(Function),
       },
     );
-    const generatedHeaders = generateTtsAudioWithMetadata.mock.calls[0][1]
-      .headers as Record<string, string>;
-    expect(generatedHeaders).not.toHaveProperty("x-curio-tts-quota-bypass");
     expect(fetchMutation).toHaveBeenCalledTimes(5);
     expect(fetchMutation.mock.calls[0][1]).toEqual(
       expect.objectContaining({

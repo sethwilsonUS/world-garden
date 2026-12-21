@@ -1,6 +1,5 @@
 import { isPublishedAudioIntact } from "@/lib/published-audio";
 import { readStoredEdgeSectionAudio } from "@/lib/edge-tts-audio";
-import { signTtsRequest } from "@/lib/tts-request-attestation";
 import { randomUUID } from "node:crypto";
 import { anyApi } from "convex/server";
 import { fetchAction, fetchMutation, fetchQuery } from "convex/nextjs";
@@ -27,17 +26,15 @@ import {
   createAudioCacheReadAttestation,
   createAudioCacheSaveAttestation,
   createAudioCacheUploadAttestation,
-  getTrustedTtsGenerationHeaders,
-} from "@/lib/tts-quota-bypass";
+  getTrustedTtsGenerationOptions,
+} from "@/lib/audio-server-headers";
 import {
   buildArticleNarrationHash,
   buildArticleNarrationTracks,
 } from "@/lib/section-narration";
 import {
   doesTtsMetadataMatch,
-  DEFAULT_EDGE_TTS_VOICE,
-  getEdgeTtsProfile,
-  getTtsMetadata,
+  ARIA_TTS_METADATA,
   type TtsMetadata,
 } from "@/lib/tts-profile";
 import {
@@ -326,7 +323,7 @@ export const syncFeaturedPodcastEpisode = async ({
     throw new Error(`Featured podcast sync already running for ${feedDateIso}`);
   }
 
-  const aria = getTtsMetadata(getEdgeTtsProfile(DEFAULT_EDGE_TTS_VOICE));
+  const aria = ARIA_TTS_METADATA;
   const episodeDetails = {
     featuredDate: feedDateIso,
     articleId,
@@ -516,19 +513,8 @@ export const syncFeaturedPodcastEpisode = async ({
           stage = `generating_section_audio:${section.sectionKey}`;
           try {
             const generatedAudio = await generateTtsAudioWithMetadata(
-              {
-                text: section.text,
-                provider: aria.provider,
-                voiceId: aria.voiceId,
-              },
-              {
-                apiBaseUrl: baseUrl,
-                signRequest: signTtsRequest,
-                headers: await getTrustedTtsGenerationHeaders(
-                  baseUrl,
-                  "featured_podcast",
-                ),
-              },
+              { text: section.text },
+              getTrustedTtsGenerationOptions(baseUrl, "featured_podcast"),
             );
             blob = generatedAudio.blob;
             metadata = generatedAudio.metadata;

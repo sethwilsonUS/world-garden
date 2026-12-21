@@ -6,8 +6,10 @@ import {
   type AiCostSource,
 } from "./ai-cost-ledger-contract";
 export { createAudioCacheLedgerAssetKey } from "./audio-cache-ledger-key";
-import { createAudioCacheWriteFailureAttestation } from "./tts-quota-bypass";
-import { createAudioCacheReadResultAttestation } from "./tts-quota-bypass";
+import {
+  createAudioCacheReadResultAttestation,
+  createAudioCacheWriteFailureAttestation,
+} from "./audio-server-headers";
 import { fetchConvexMutationWithTimeout } from "./convex-request-timeout";
 
 export type AudioCacheReadResultInput = {

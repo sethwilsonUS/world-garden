@@ -12,7 +12,7 @@ import {
   hasCurrentFeaturedArtworkVersion,
   shouldReuseExistingFeaturedEpisode,
 } from "./podcast-episode";
-import { getTtsMetadata, getTtsProfile } from "./tts-profile";
+import { ariaMetadata, marinMetadata } from "../test-utils/tts-metadata";
 
 describe("getPodcastSectionSources", () => {
   it("uses every narrated section for the featured podcast", () => {
@@ -65,7 +65,7 @@ describe("getPodcastSectionSources", () => {
 });
 
 describe("shouldReuseExistingFeaturedEpisode", () => {
-  const edge = getTtsMetadata(getTtsProfile("edge"));
+  const edge = ariaMetadata;
   afterEach(() => vi.unstubAllEnvs());
   const article = {
     _id: "article-1" as never,
@@ -285,7 +285,7 @@ describe("shouldReuseExistingFeaturedEpisode", () => {
 
 describe("doesTtsMetadataMatch", () => {
   it("requires the full TTS profile to match", () => {
-    const expected = getTtsMetadata(getTtsProfile("openai"));
+    const expected = marinMetadata;
 
     expect(doesTtsMetadataMatch({ ...expected }, expected)).toBe(true);
     expect(

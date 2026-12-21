@@ -5,7 +5,7 @@ import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { consumeRouteQuota } from "@/convex/rateLimits";
 import { invokeRegistered } from "@/convex/testing/registeredFunctions";
 import { buildArticleNarrationTracks } from "@/lib/section-narration";
-import { getTtsMetadata, getTtsProfile } from "@/lib/tts-profile";
+import { ariaMetadata } from "@/test-utils/tts-metadata";
 import { edgeSpeechResponse } from "@/test-utils/edge-tts-audio";
 import { POST } from "./route";
 
@@ -32,7 +32,7 @@ const article = {
   summary: "The road goes ever on and on. ".repeat(160),
 };
 const { sectionKey, sourceHash } = buildArticleNarrationTracks(article)[0];
-const metadata = getTtsMetadata(getTtsProfile("edge"));
+const metadata = ariaMetadata;
 const request = (ip = "203.0.113.4") =>
   new NextRequest("https://public.example/api/article/audio/section", {
     method: "POST",
@@ -206,6 +206,7 @@ it("signs each canonical chunk for the configured destination without forwarding
     expect(proof).not.toContain("test-only");
     expect(proof).not.toContain("road goes");
     signatures.add(proof);
+    expect(headers.get("X-Curio-AI-Cost-Source")).toBe("interactive_article");
     expect(headers.has("cookie")).toBe(false);
     expect(headers.has("authorization")).toBe(false);
     expect(headers.get("x-vercel-protection-bypass")).toBe("preview-pass");

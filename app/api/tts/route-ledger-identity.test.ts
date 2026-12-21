@@ -2,7 +2,6 @@ import { signedTtsRequest } from "@/test-utils/signed-tts-request";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { edgeSpeechResponse } from "@/test-utils/edge-tts-audio";
 
-const auth = vi.hoisted(() => vi.fn());
 const track = vi.hoisted(() => vi.fn(async () => undefined));
 const after = vi.hoisted(() => vi.fn((task: () => void) => task()));
 const recordProviderAttempt = vi.hoisted(() => vi.fn());
@@ -20,7 +19,6 @@ vi.mock("node:crypto", async (importOriginal) => {
   };
 });
 
-vi.mock("@clerk/nextjs/server", () => ({ auth }));
 vi.mock("@vercel/analytics/server", () => ({ track }));
 vi.mock("@/lib/ai-cost-provider-recorder", () => ({
   recordProviderAttemptFailOpen: recordProviderAttempt,
@@ -39,7 +37,6 @@ describe("POST /api/tts ledger identity failure", () => {
     vi.unstubAllGlobals();
     vi.stubEnv("TTS_QUOTA_BYPASS_SECRET", "test-signing-secret");
     vi.stubEnv("AI_COST_LEDGER_MODE", "observe");
-    auth.mockResolvedValue({ userId: null });
   });
 
   it("still returns Edge audio when UUID instrumentation is unavailable", async () => {

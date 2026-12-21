@@ -56,14 +56,14 @@ local caches, and branch changes stay isolated from your primary checkout:
 
 ```bash
 git fetch origin
-git worktree add ../world-garden-openai-tts -b codex/openai-tts origin/main
-cd ../world-garden-openai-tts
+git worktree add ../world-garden-audio -b codex/article-audio origin/main
+cd ../world-garden-audio
 ```
 
 3. Commit with a clear message describing _what_ and _why_:
 
 ```bash
-git commit -m "Add voice selection dropdown to TTS player"
+git commit -m "Keep the last heard section when Play All pauses for a retry"
 ```
 
 4. Push your branch and open a pull request against `main`.

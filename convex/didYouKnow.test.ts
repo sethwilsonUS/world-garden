@@ -7,7 +7,7 @@ import {
   saveDidYouKnowAudio,
 } from "./didYouKnow";
 import { createPublicAudioWriteAttestation } from "../lib/public-audio-write-attestation";
-import { getTtsMetadata, getTtsProfile } from "../lib/tts-profile";
+import { ariaMetadata } from "../test-utils/tts-metadata";
 import { registeredInvoker } from "./testing/registeredFunctions";
 
 afterEach(() => {
@@ -66,7 +66,7 @@ describe("Did You Know audio publication writes", () => {
     vi.useFakeTimers();
     vi.setSystemTime(new Date("2026-07-26T12:00:00Z"));
     process.env.TTS_QUOTA_BYPASS_SECRET = "publication-secret";
-    const metadata = getTtsMetadata(getTtsProfile("edge"));
+    const metadata = ariaMetadata;
     const writeArgs = {
       feedDate: "2026-07-26",
       owner: "stale-worker",

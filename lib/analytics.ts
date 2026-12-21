@@ -8,8 +8,7 @@ import type { TtsProvider } from "@/lib/tts-profile";
 
 export const analytics = {
   playAll: (scope: "summary" | "full") => track("Play All", { scope }),
-  downloadAll: (scope: "summary" | "full") =>
-    track("Download All", { scope }),
+  downloadAll: (scope: "summary" | "full") => track("Download All", { scope }),
   playbackSpeed: (rate: string) => track("Playback Speed", { rate }),
   listenSection: () => track("Section Listened"),
   searchResultsLoaded: () => track("Search Results Loaded"),
@@ -28,14 +27,12 @@ export const analytics = {
     source,
     path,
     provider,
-    fallback,
     timing,
   }: {
     scope: AudioStartupScope;
     source: AudioStartupSource;
     path: AudioStartupPath;
     provider: TtsProvider;
-    fallback: boolean;
     timing: string;
   }) =>
     track("Audio Startup", {
@@ -43,7 +40,6 @@ export const analytics = {
       source,
       path,
       provider,
-      fallback,
       timing,
     }),
 };

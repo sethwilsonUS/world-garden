@@ -1,3 +1,4 @@
+import type { TtsMetadata } from "./tts-profile";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { edgeMp3 } from "@/test-utils/edge-tts-audio";
 import type { TodayWikipediaData } from "./today-snapshot";
@@ -10,7 +11,7 @@ import {
   ARTICLE_SECTION_NARRATION_VERSION,
   buildArticleNarrationTracks,
 } from "./section-narration";
-import { getTtsMetadata, getTtsProfile } from "./tts-profile";
+import { ariaMetadata, jennyMetadata } from "../test-utils/tts-metadata";
 
 const snapshot = (titles: string[]): TodayWikipediaData => ({
   tfa: titles[0]
@@ -45,7 +46,7 @@ const warmArticleFixture = (
 const makeDependencies = (
   overrides: Partial<HomepageAudioWarmDependencies> = {},
 ): HomepageAudioWarmDependencies => {
-  const expected = getTtsMetadata(getTtsProfile("edge"));
+  const expected = ariaMetadata;
   return {
     fetchArticle: vi.fn(async (article) => warmArticleFixture(article)),
     getCachedSummary: vi.fn(async () => ({})),
@@ -76,7 +77,7 @@ describe("homepage summary audio warmer", () => {
   });
 
   it("reuses an exact readable cache entry and regenerates an inaccessible one", async () => {
-    const expected = getTtsMetadata(getTtsProfile("edge"));
+    const expected = ariaMetadata;
     const getCachedSummary = vi
       .fn<HomepageAudioWarmDependencies["getCachedSummary"]>()
       .mockResolvedValueOnce({
@@ -141,7 +142,7 @@ describe("homepage summary audio warmer", () => {
       getCachedSummary: async () => ({
         storageId: "unrelated",
         url: "https://audio.test/other.mp3",
-        metadata: getTtsProfile("edge", "en-US-JennyNeural"),
+        metadata: jennyMetadata,
       }),
     });
     const result = await warmHomepageArticleSummaries({
@@ -157,7 +158,7 @@ describe("homepage summary audio warmer", () => {
   });
 
   it("records a legacy cache hit when its byte length is unknown", async () => {
-    const expected = getTtsMetadata(getTtsProfile("edge"));
+    const expected = ariaMetadata;
     const dependencies = makeDependencies({
       getCachedSummary: vi.fn(async () => ({
         url: "https://audio.test/legacy.mp3",
@@ -193,7 +194,7 @@ describe("homepage summary audio warmer", () => {
       { slug: "Canonical", title: "Canonical" },
       "  A summary\nwith   uneven spacing.  ",
     );
-    const edge = getTtsMetadata(getTtsProfile("edge"));
+    const edge = ariaMetadata;
     const dependencies = makeDependencies({
       fetchArticle: vi.fn(async () => article),
     });
@@ -213,7 +214,7 @@ describe("homepage summary audio warmer", () => {
       sourceHash,
       edge,
     );
-    expect(dependencies.generateAudio).toHaveBeenCalledWith(text, edge);
+    expect(dependencies.generateAudio).toHaveBeenCalledWith(text);
   });
 
   it("uses the revision-bound summary track identity shared by article playback", async () => {
@@ -272,9 +273,9 @@ describe("homepage summary audio warmer", () => {
         generateAudio: vi.fn(async () => ({
           blob: new Blob([bytes], { type: "audio/mpeg" }),
           metadata: {
-            ...getTtsMetadata(getTtsProfile("edge")),
+            ...ariaMetadata,
             ...override,
-          } as ReturnType<typeof getTtsMetadata>,
+          } as TtsMetadata,
         })),
       });
 
@@ -418,7 +419,7 @@ describe("homepage summary audio warmer", () => {
     vi.useFakeTimers();
     let finishGeneration!: (result: {
       blob: Blob;
-      metadata: ReturnType<typeof getTtsMetadata>;
+      metadata: TtsMetadata;
     }) => void;
     const dependencies = makeDependencies({
       generateAudio: vi.fn<HomepageAudioWarmDependencies["generateAudio"]>(
@@ -439,7 +440,7 @@ describe("homepage summary audio warmer", () => {
     const result = await pending;
     finishGeneration({
       blob: new Blob(["late"]),
-      metadata: getTtsMetadata(getTtsProfile("edge")),
+      metadata: ariaMetadata,
     });
     await vi.advanceTimersByTimeAsync(0);
     expect(result).toMatchObject({

@@ -339,8 +339,9 @@ const SignedInAccountData = () => {
               included.
             </li>
             <li>
-              Article-audio export records and generation quota windows. These
-              records contain metadata, not the generated audio files.
+              Article-audio export records and any remaining records from former
+              daily audio limits. These records contain metadata, not the
+              generated audio files.
             </li>
           </ul>
 

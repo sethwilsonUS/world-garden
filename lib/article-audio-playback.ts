@@ -6,14 +6,9 @@ import {
 import { readStoredEdgeSectionAudio } from "./edge-tts-audio";
 import { createRequestDeadline, runWithAbortSignal } from "./request-deadline";
 import type { TtsAudioUrlResult } from "@/lib/tts-client";
-import {
-  DEFAULT_EDGE_TTS_VOICE,
-  getEdgeTtsProfile,
-  doesTtsMetadataMatch,
-  isTtsMetadataValid,
-} from "@/lib/tts-profile";
+import { ARIA_TTS_METADATA, doesTtsMetadataMatch } from "@/lib/tts-profile";
 
-export const ARTICLE_AUDIO_PROFILE = getEdgeTtsProfile(DEFAULT_EDGE_TTS_VOICE);
+export const ARTICLE_AUDIO_PROFILE = ARIA_TTS_METADATA;
 
 export type AudioPlaybackStatus =
   "idle" | "loading" | "playing" | "paused" | "error";
@@ -115,7 +110,6 @@ export const buildCachedTtsResult = (
   if (
     !url ||
     !sourceHash ||
-    !isTtsMetadataValid(metadata) ||
     !doesTtsMetadataMatch(metadata, ARTICLE_AUDIO_PROFILE)
   )
     return null;
@@ -134,7 +128,10 @@ export const buildCachedTtsResult = (
     .then((blob) => {
       if (!blob) failedStorage.add(origin);
       if (!blob || failedStorage.has(origin)) return null;
-      const result = { url: URL.createObjectURL(blob), metadata };
+      const result = {
+        url: URL.createObjectURL(blob),
+        metadata: ARTICLE_AUDIO_PROFILE,
+      };
       storedOrigins.set(result, origin);
       return result;
     })

@@ -11,7 +11,7 @@ import {
   saveTrendingBriefResearchDraft,
 } from "./trending";
 import { createPublicAudioWriteAttestation } from "../lib/public-audio-write-attestation";
-import { getTtsMetadata, getTtsProfile } from "../lib/tts-profile";
+import { ariaMetadata } from "../test-utils/tts-metadata";
 
 const getHandler = (registeredFunction: unknown) =>
   (
@@ -46,7 +46,7 @@ afterEach(() => {
 
 describe("Trending publication write attestations", () => {
   it("keeps historical Edge episodes readable", async () => {
-    const edge = getTtsMetadata(getTtsProfile("edge"));
+    const edge = ariaMetadata;
     const record = {
       _id: "brief-edge",
       trendingDate: "2026-07-25",

@@ -1,4 +1,3 @@
-import { signTtsRequest } from "../../lib/tts-request-attestation";
 import { type Id } from "../_generated/dataModel";
 import { titleToSlug } from "./wikipedia";
 import { readStoredEdgeSectionAudio } from "../../lib/edge-tts-audio";
@@ -14,8 +13,8 @@ import {
 } from "../../lib/request-deadline";
 import {
   getEdgeTtsGenerationHeaders,
-  getTrustedTtsGenerationHeaders,
-} from "../../lib/tts-quota-bypass";
+  getTrustedTtsGenerationOptions,
+} from "../../lib/audio-server-headers";
 import type { TtsAiCostSource } from "../../lib/tts-source-attestation";
 import {
   buildArticleNarrationHash,
@@ -23,17 +22,13 @@ import {
   type SectionNarration,
 } from "../../lib/section-narration";
 import {
-  DEFAULT_EDGE_TTS_VOICE,
+  ARIA_TTS_METADATA,
   doesTtsMetadataMatch,
-  getEdgeTtsProfile,
-  getTtsMetadata,
   type TtsMetadata,
 } from "../../lib/tts-profile";
 
 const TTS_WORDS_PER_SECOND = 2.5;
-export const ARTICLE_AUDIO_TTS_METADATA = getTtsMetadata(
-  getEdgeTtsProfile(DEFAULT_EDGE_TTS_VOICE),
-);
+export const ARTICLE_AUDIO_TTS_METADATA = ARIA_TTS_METADATA;
 
 export type ArticleAudioSource = {
   _id: Id<"articles">;
@@ -260,18 +255,8 @@ export const assembleArticleAudio = async <TStorageId = string>({
     )
       return;
     const generated = await generateTtsAudioWithMetadata(
-      {
-        text,
-        provider: metadata.provider,
-        voiceId: metadata.voiceId,
-        expectedTtsCacheKey: metadata.ttsCacheKey,
-      },
-      {
-        apiBaseUrl: baseUrl,
-        signRequest: signTtsRequest,
-        headers: await getTrustedTtsGenerationHeaders(baseUrl, aiCostSource),
-        signal,
-      },
+      { text },
+      getTrustedTtsGenerationOptions(baseUrl, aiCostSource, signal),
     );
     if (!doesTtsMetadataMatch(generated.metadata, metadata)) {
       throw new Error("The narrator changed during article assembly.");

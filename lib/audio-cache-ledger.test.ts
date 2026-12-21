@@ -10,7 +10,7 @@ vi.mock("convex/nextjs", () => ({
   fetchMutation: mocks.fetchMutation,
 }));
 
-vi.mock("./tts-quota-bypass", () => ({
+vi.mock("./audio-server-headers", () => ({
   createAudioCacheReadResultAttestation:
     mocks.createAudioCacheReadResultAttestation,
   createAudioCacheWriteFailureAttestation:

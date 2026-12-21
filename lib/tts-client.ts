@@ -1,24 +1,17 @@
 import { normalizeTtsText } from "./tts-normalize";
 import { createRequestDeadline, runWithAbortSignal } from "./request-deadline";
 import { readEdgeTtsAudio } from "./edge-tts-audio";
-import { concatenateMp3Blobs } from "./audio-metadata";
 import {
+  ArticleNarrationChangedError,
   DEFAULT_TTS_MAX_CHARACTERS_PER_REQUEST,
   TTS_API_ROUTE,
   TtsTimeoutError,
   getClientTtsMaxWordsPerRequest,
   getClientTtsTimeoutMs,
   getServerTtsMaxWordsPerRequest,
-  type TtsGenerationRequest,
+  narrationClaims,
 } from "./tts-contract";
-import {
-  getTtsProfile,
-  isTtsMetadataValid,
-  parseTtsFallbackReason,
-  parseTtsMetadataFromHeaders,
-  type TtsMetadata,
-  type TtsFallbackReason,
-} from "./tts-profile";
+import type { TtsMetadata } from "./tts-profile";
 
 export const readTtsError = async (response: Response): Promise<Error> => {
   if (response.status === 504) {
@@ -46,22 +39,17 @@ type TtsClientOptions = (
       ) => Promise<void>;
     }
 ) & {
-  headers?: Record<string, string>;
   signal?: AbortSignal;
 };
-
-type SingleTtsAudioResult = TtsAudioResult & { usedFallback: boolean };
 
 export type TtsAudioResult = {
   blob: Blob;
   metadata: TtsMetadata;
-  fallbackReason?: TtsFallbackReason;
 };
 
 export type TtsAudioUrlResult = {
   url: string;
   metadata: TtsMetadata;
-  fallbackReason?: TtsFallbackReason;
 };
 
 const DEFAULT_TTS_CHUNK_CONCURRENCY = 2;
@@ -145,36 +133,22 @@ export const splitTtsTextIntoChunks = (
   return chunks;
 };
 
-const fetchSingleTtsAudioWithMetadata = async (
-  {
-    text,
-    voiceId,
-    provider,
-    fallbackPolicy,
-    expectedTtsCacheKey,
-  }: TtsGenerationRequest,
-  options?: TtsClientOptions,
-): Promise<SingleTtsAudioResult> => {
-  const requestHeaders = new Headers(options?.headers);
-  requestHeaders.set("Content-Type", "application/json");
-  const timeoutMs = getClientTtsTimeoutMs();
+const fetchTtsChunk = async (
+  text: string,
+  options: TtsClientOptions,
+): Promise<TtsAudioResult> => {
+  const requestHeaders = new Headers({ "Content-Type": "application/json" });
   const deadline = createRequestDeadline(
-    timeoutMs,
+    getClientTtsTimeoutMs(),
     new TtsTimeoutError(),
-    options?.signal,
+    options.signal,
   );
   try {
     return await runWithAbortSignal(deadline.signal, async () => {
-      const url = resolveTtsApiRoute(options?.apiBaseUrl);
-      const body = JSON.stringify({
-        text,
-        ...(voiceId ? { voiceId } : {}),
-        ...(provider ? { provider } : {}),
-        ...(fallbackPolicy ? { fallbackPolicy } : {}),
-        ...(expectedTtsCacheKey ? { expectedTtsCacheKey } : {}),
-      });
-      if (options?.signRequest)
-        await options.signRequest(url, body, requestHeaders);
+      const url = resolveTtsApiRoute(options.apiBaseUrl);
+      const body = JSON.stringify({ text, ...narrationClaims });
+      await options.signRequest?.(url, body, requestHeaders);
+      deadline.signal.throwIfAborted();
       const resp = await fetch(url, {
         method: "POST",
         redirect: "error",
@@ -183,32 +157,14 @@ const fetchSingleTtsAudioWithMetadata = async (
         signal: deadline.signal,
       });
 
+      if (resp.status === 409) {
+        void resp.body?.cancel().catch(() => {});
+        throw new ArticleNarrationChangedError();
+      }
       if (!resp.ok) throw await readTtsError(resp);
 
-      const headers = resp.headers;
-      const usedFallback = headers.get("X-Curio-TTS-Fallback") === "true";
-      const fallbackReason = parseTtsFallbackReason(
-        headers.get("X-Curio-TTS-Fallback-Reason"),
-      );
-      if (
-        provider === "edge" ||
-        headers.get("X-Curio-TTS-Provider") === "edge"
-      ) {
-        const { audio, metadata } = await readEdgeTtsAudio(resp);
-        return {
-          blob: new Blob([audio], { type: "audio/mpeg" }),
-          metadata,
-          usedFallback,
-          fallbackReason,
-        };
-      }
-
-      const metadata = parseTtsMetadataFromHeaders(headers);
-      const blob = await resp.blob();
-      if (!metadata || blob.size === 0) {
-        throw new Error("The recording was incomplete. Please try again.");
-      }
-      return { blob, metadata, usedFallback, fallbackReason };
+      const { audio, metadata } = await readEdgeTtsAudio(resp);
+      return { blob: new Blob([audio], { type: "audio/mpeg" }), metadata };
     });
   } finally {
     deadline.dispose();
@@ -216,16 +172,13 @@ const fetchSingleTtsAudioWithMetadata = async (
 };
 
 export const generateTtsAudioWithMetadata = async (
-  { text, ...request }: TtsGenerationRequest,
+  { text }: { text: string },
   options?: TtsClientOptions,
 ): Promise<TtsAudioResult> => {
   const chunks = splitTtsTextIntoChunks(text);
   if (!chunks.length) throw new Error("Text is too short to generate audio");
 
-  const expectedTtsCacheKey =
-    request.expectedTtsCacheKey ??
-    getTtsProfile(request.provider, request.voiceId).ttsCacheKey;
-  const results: SingleTtsAudioResult[] = [];
+  const results: TtsAudioResult[] = [];
   const workerCount = Math.min(getClientTtsChunkConcurrency(), chunks.length);
   const controller = new AbortController();
   const parent = options?.signal;
@@ -239,26 +192,10 @@ export const generateTtsAudioWithMetadata = async (
       controller.signal.throwIfAborted();
       const index = nextIndex++;
       try {
-        const result = await fetchSingleTtsAudioWithMetadata(
-          { ...request, text: chunks[index], expectedTtsCacheKey },
-          { ...options, signal: controller.signal },
-        );
-        const singleFallback =
-          chunks.length === 1 &&
-          request.provider === "openai" &&
-          request.fallbackPolicy !== "forbid" &&
-          result.usedFallback &&
-          result.metadata.provider === "edge";
-        if (
-          !singleFallback &&
-          (result.usedFallback ||
-            result.metadata.provider !== request.provider ||
-            result.metadata.ttsCacheKey !== expectedTtsCacheKey ||
-            !isTtsMetadataValid(result.metadata))
-        ) {
-          throw new Error("The narrator changed. Refresh the page to listen.");
-        }
-        results[index] = result;
+        results[index] = await fetchTtsChunk(chunks[index], {
+          ...options,
+          signal: controller.signal,
+        });
       } catch (error) {
         // Stop all in-flight and queued chunks. Python owns the retry budget.
         controller.abort(error);
@@ -282,37 +219,20 @@ export const generateTtsAudioWithMetadata = async (
       throw new Error("The recording was incomplete. Please try again.");
     return result.blob;
   });
-  const { metadata, fallbackReason } = results[0];
-  let blob = parts[0];
-  if (parts.length > 1) {
-    blob =
-      request.provider === "edge"
-        ? new Blob(parts, { type: "audio/mpeg" })
-        : await concatenateMp3Blobs(parts, { stripId3Tags: "leading" });
-    parent?.throwIfAborted();
-  }
-  return { blob, metadata, ...(fallbackReason ? { fallbackReason } : {}) };
+  return {
+    blob:
+      parts.length === 1 ? parts[0] : new Blob(parts, { type: "audio/mpeg" }),
+    metadata: results[0].metadata,
+  };
 };
 
-export const generateTtsAudio = async (
-  request: TtsGenerationRequest,
-  options?: TtsClientOptions,
-): Promise<Blob> => (await generateTtsAudioWithMetadata(request, options)).blob;
-
-export const generateTtsAudioUrl = async (
-  request: TtsGenerationRequest,
-  options?: TtsClientOptions,
-): Promise<string> =>
-  URL.createObjectURL(await generateTtsAudio(request, options));
-
 export const generateTtsAudioUrlWithMetadata = async (
-  request: TtsGenerationRequest,
+  request: { text: string },
   options?: TtsClientOptions,
 ): Promise<TtsAudioUrlResult> => {
   const result = await generateTtsAudioWithMetadata(request, options);
   return {
     url: URL.createObjectURL(result.blob),
     metadata: result.metadata,
-    ...(result.fallbackReason ? { fallbackReason: result.fallbackReason } : {}),
   };
 };

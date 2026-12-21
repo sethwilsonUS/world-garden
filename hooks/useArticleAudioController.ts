@@ -66,10 +66,8 @@ import {
 } from "@/lib/section-narration";
 import { TTS_NORM_VERSION } from "@/lib/tts-normalize";
 import type { TtsAudioUrlResult } from "@/lib/tts-client";
-import {
-  ArticleNarrationChangedError,
-  generateArticleSectionAudioUrlWithMetadata,
-} from "@/lib/article-section-audio-client";
+import { ArticleNarrationChangedError } from "@/lib/tts-contract";
+import { generateArticleSectionAudioUrlWithMetadata } from "@/lib/article-section-audio-client";
 
 const PLAY_ALL_WARM_WINDOW = 2;
 const SLOW_TTS_LOADING_NUDGE_MS = 8_000;
@@ -102,12 +100,6 @@ const shouldBypassAudioCacheForStress = (): boolean =>
   process.env.NODE_ENV !== "production" &&
   typeof window !== "undefined" &&
   new URLSearchParams(window.location.search).get("ttsStress") === "1";
-
-const shouldDisableViewportWarmForStress = (): boolean =>
-  process.env.NODE_ENV !== "production" &&
-  typeof window !== "undefined" &&
-  new URLSearchParams(window.location.search).get("ttsStress") === "1" &&
-  new URLSearchParams(window.location.search).get("ttsViewportWarm") !== "1";
 
 type NavigatorConnectionLike = {
   saveData?: boolean;
@@ -440,7 +432,6 @@ export const useArticleAudioController = ({
         source,
         path,
         provider: result.metadata.provider,
-        fallback: false,
         timing: bucketAudioStartupMs(getStartupNow() - startedAt),
       });
     },
@@ -737,7 +728,6 @@ export const useArticleAudioController = ({
 
   useEffect(() => {
     if (!article) return;
-    if (shouldDisableViewportWarmForStress()) return;
     if (!canUseViewportAudioWarm()) return;
     const viewportWarmKey = `${activeTtsCacheKey}::${slug}`;
     if (!warmRegion || typeof IntersectionObserver === "undefined") return;

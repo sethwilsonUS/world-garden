@@ -15,9 +15,8 @@ import {
 import { buildArticleNarrationTracks } from "../lib/section-narration";
 import { TTS_NORM_VERSION } from "../lib/tts-normalize";
 import {
-  DEFAULT_EDGE_TTS_VOICE,
+  ARIA_TTS_METADATA,
   doesTtsMetadataMatch,
-  getEdgeTtsProfile,
   normalizeTtsProvider,
   type TtsProvider,
 } from "../lib/tts-profile";
@@ -69,12 +68,9 @@ const QUARANTINED_CONTEXT_AUDIO_PREFIXES = [
 ] as const;
 
 export const CURRENT_SECTION_AUDIO_CACHE_CONTRACT_VERSION = 1;
-const aria = getEdgeTtsProfile(DEFAULT_EDGE_TTS_VOICE);
+const aria = ARIA_TTS_METADATA;
 const isAria = (record: SectionAudioVariantRecord) =>
-  doesTtsMetadataMatch(
-    { ...record, provider: normalizeTtsProvider(record.provider) ?? undefined },
-    aria,
-  );
+  doesTtsMetadataMatch(record, aria);
 
 export type SectionAudioWriteDisposition =
   "inserted" | "idempotent_retry" | "competing_generation";

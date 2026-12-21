@@ -14,8 +14,8 @@ const engineeringHighlights = [
     text: "Articles retain their source revision, contributor-history link, citations, related topics, and media provenance while being reshaped for listening.",
   },
   {
-    title: "Resilient audio delivery",
-    text: "Section-level synthesis, provider-aware caching and fallback, resumable playback, and downloadable articles keep listening useful when one service is under pressure.",
+    title: "Listening by section",
+    text: "Start at any section, resume where you left off, or download the whole article. Curio Garden reuses completed sections and lets you retry or skip a section if it fails.",
   },
   {
     title: "Web and podcast, one pipeline",
@@ -175,9 +175,14 @@ export default function AboutPage() {
             <p>
               Article text remains tied to an exact Wikipedia revision. Curio
               Garden&apos;s Trending summaries and podcast scripts are generated
-              with OpenAI from Wikimedia pageview data and linked reporting;
-              they are labeled as AI-generated on the page, in podcast metadata,
-              and at the beginning of the audio.
+              with OpenAI from Wikimedia pageview data and linked reporting. We
+              label them as AI-generated on the page, in podcast metadata, and
+              at the beginning of the audio.
+            </p>
+            <p>
+              Microsoft Edge TTS narrates new articles, downloads, and podcasts
+              with its synthetic Aria voice. You may hear a different voice on
+              older recordings.
             </p>
             <p>
               Rich context notes start from deterministic source extraction.

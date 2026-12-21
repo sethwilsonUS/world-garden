@@ -1,10 +1,9 @@
-import { TtsTimeoutError } from "./tts-contract";
+import { ArticleNarrationChangedError, TtsTimeoutError } from "./tts-contract";
 import { createRequestDeadline, runWithAbortSignal } from "./request-deadline";
 import {
   InvalidEdgeAudioError,
   validateEdgeSectionAudio,
 } from "./edge-tts-audio";
-import { DEFAULT_EDGE_TTS_VOICE } from "./tts-profile";
 import {
   generateTtsAudioUrlWithMetadata,
   readTtsError,
@@ -13,8 +12,6 @@ import {
 
 export const ARTICLE_SECTION_AUDIO_ROUTE = "/api/article/audio/section";
 const DEFAULT_ARTICLE_SECTION_AUDIO_TIMEOUT_MS = 180_000;
-
-export class ArticleNarrationChangedError extends Error {}
 
 type ArticleSectionAudioRequest = {
   slug: string;
@@ -40,8 +37,6 @@ export const generateArticleSectionAudioUrlWithMetadata = async (
   if (process.env.NEXT_PUBLIC_LOCAL_MODE === "true") {
     return await generateTtsAudioUrlWithMetadata({
       text: request.localText ?? "",
-      provider: "edge",
-      voiceId: DEFAULT_EDGE_TTS_VOICE,
     });
   }
 

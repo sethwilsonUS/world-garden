@@ -1,11 +1,11 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { edgeMp3 } from "@/test-utils/edge-tts-audio";
+import { edgeMp3, edgeSpeechResponse } from "@/test-utils/edge-tts-audio";
 import type { FetchAndCacheResult } from "@/convex/articles";
 import {
   ARTICLE_SECTION_NARRATION_VERSION,
   buildArticleNarrationHash,
 } from "./section-narration";
-import { getTtsMetadata, getTtsProfile } from "./tts-profile";
+import { ariaMetadata, jennyMetadata } from "../test-utils/tts-metadata";
 import { verifyPublicAudioWriteAttestation } from "./public-audio-write-attestation";
 
 const mocks = vi.hoisted(() => ({
@@ -18,7 +18,6 @@ const mocks = vi.hoisted(() => ({
   fetchMutation: vi.fn(),
   fetchQuery: vi.fn(),
   generateTtsAudioWithMetadata: vi.fn(),
-  getTrustedTtsGenerationHeaders: vi.fn(),
   getTodayWikipediaData: vi.fn(),
   recordAudioCacheReadResultBestEffort: vi.fn(),
   recordAudioCacheWriteFailureBestEffort: vi.fn(),
@@ -62,11 +61,11 @@ vi.mock("@/lib/audio-cache-ledger", () => ({
     mocks.recordAudioCacheWriteFailureBestEffort,
 }));
 
-vi.mock("@/lib/tts-quota-bypass", () => ({
+vi.mock("@/lib/audio-server-headers", async (original) => ({
+  ...(await original<typeof import("@/lib/audio-server-headers")>()),
   createAudioCacheReadAttestation: mocks.createAudioCacheReadAttestation,
   createAudioCacheSaveAttestation: mocks.createAudioCacheSaveAttestation,
   createAudioCacheUploadAttestation: mocks.createAudioCacheUploadAttestation,
-  getTrustedTtsGenerationHeaders: mocks.getTrustedTtsGenerationHeaders,
 }));
 
 import { syncFeaturedPodcastEpisode } from "./podcast-episode";
@@ -85,7 +84,7 @@ const article = {
   sections: [],
 } satisfies FetchAndCacheResult;
 
-const edgeMetadata = getTtsMetadata(getTtsProfile("edge"));
+const edgeMetadata = ariaMetadata;
 const owner = "11111111-1111-4111-8111-111111111111";
 
 const getAttestedWriteArgs = async (
@@ -174,9 +173,6 @@ beforeEach(() => {
   mocks.createAudioCacheUploadAttestation.mockResolvedValue({
     signature: "upload-attestation",
   });
-  mocks.getTrustedTtsGenerationHeaders.mockResolvedValue({
-    "x-vercel-protection-bypass": "preview-secret",
-  });
   vi.spyOn(console, "info").mockImplementation(() => undefined);
   vi.spyOn(console, "error").mockImplementation(() => undefined);
 });
@@ -259,9 +255,8 @@ describe("syncFeaturedPodcastEpisode publication attestations", () => {
 
   it("signs a new Aria section without replacing an unrelated voice recording", async () => {
     const baseUrl = "https://curio.example.test";
-    const generationHeaders = {
-      "x-vercel-protection-bypass": "preview-secret",
-    };
+    vi.stubEnv("AUDIO_GENERATION_BASE_URL", baseUrl);
+    vi.stubEnv("VERCEL_AUTOMATION_BYPASS_SECRET", "preview-secret");
     mocks.fetchQuery
       .mockResolvedValueOnce(null)
       .mockResolvedValueOnce(null)
@@ -271,7 +266,7 @@ describe("syncFeaturedPodcastEpisode publication attestations", () => {
       .mockResolvedValueOnce("pending-episode")
       .mockResolvedValueOnce({
         urls: { summary: "https://cache.example.test/other.mp3" },
-        metadata: { summary: getTtsProfile("edge", "en-US-JennyNeural") },
+        metadata: { summary: jennyMetadata },
         storageIds: { summary: "unrelated" },
       })
       .mockResolvedValueOnce("https://upload.example.test/section")
@@ -280,14 +275,16 @@ describe("syncFeaturedPodcastEpisode publication attestations", () => {
       .mockResolvedValueOnce("https://upload.example.test/assets")
       .mockResolvedValueOnce("episode-1")
       .mockResolvedValueOnce({ updated: true });
-    mocks.generateTtsAudioWithMetadata.mockResolvedValue({
-      blob: new Blob([edgeMp3()], { type: "audio/mpeg" }),
-      metadata: edgeMetadata,
-    });
+    const client =
+      await vi.importActual<typeof import("./tts-client")>("./tts-client");
+    mocks.generateTtsAudioWithMetadata.mockImplementation(
+      client.generateTtsAudioWithMetadata,
+    );
     vi.stubGlobal(
       "fetch",
       vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
         const url = String(input);
+        if (url === baseUrl + "/api/tts") return edgeSpeechResponse();
         if (url === "https://upload.example.test/section") {
           return Response.json({ storageId: "section-storage-1" });
         }
@@ -301,18 +298,17 @@ describe("syncFeaturedPodcastEpisode publication attestations", () => {
     await expect(
       syncFeaturedPodcastEpisode({ baseUrl }),
     ).resolves.toMatchObject({ status: "created", generatedSectionCount: 1 });
-    expect(mocks.getTrustedTtsGenerationHeaders).toHaveBeenCalledWith(
-      baseUrl,
-      "featured_podcast",
-    );
-    expect(mocks.generateTtsAudioWithMetadata).toHaveBeenCalledWith(
-      expect.objectContaining({ provider: "edge" }),
-      {
-        apiBaseUrl: baseUrl,
-        headers: generationHeaders,
-        signRequest: expect.any(Function),
-      },
-    );
+    const speech = vi
+      .mocked(fetch)
+      .mock.calls.find(([url]) => url === baseUrl + "/api/tts")?.[1];
+    const headers = new Headers(speech?.headers);
+    expect(headers.get("X-Curio-TTS-Request")).toBeTruthy();
+    expect(headers.get("X-Curio-AI-Cost-Source")).toBe("featured_podcast");
+    expect(headers.get("x-vercel-protection-bypass")).toBe("preview-secret");
+    expect(JSON.parse(String(speech?.body))).toMatchObject({
+      provider: "edge",
+      voiceId: "en-US-AriaNeural",
+    });
     expect(mocks.createAudioCacheSaveAttestation).toHaveBeenCalledWith(
       expect.objectContaining({
         voiceId: "en-US-AriaNeural",

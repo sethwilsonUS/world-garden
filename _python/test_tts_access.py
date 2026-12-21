@@ -76,6 +76,21 @@ class SpeechAccessTests(unittest.TestCase):
                 self.assertNotIn("X-Curio-TTS-Request", headers)
                 self.assertNotIn("X-Vercel-Protection-Bypass", headers)
 
+    def test_rejects_outdated_narration_claims_before_synthesis(self):
+        with patch.dict(os.environ, {"LOCAL_MODE": "true"}, clear=True):
+            for claims in (
+                {"provider": "openai"},
+                {"voiceId": "en-US-JennyNeural"},
+                {"expectedTtsCacheKey": "tts:edge:previous"},
+                {"expectedTtsCacheKey": None},
+            ):
+                with self.subTest(claims=claims):
+                    body = json.dumps({"text": "Eärendil.", **claims}).encode()
+                    status, _, data = post(body=body, proof=None)
+                    self.assertEqual(status, 409)
+                    self.assertIn(b"Refresh the page", data)
+                    self.speech.assert_not_awaited()
+
     def test_denies_invalid_or_misdirected_signatures(self):
         for options in (
             {"body": b'{"text":"Different."}'},

@@ -12,15 +12,18 @@ import { resolveCanonicalArticleNarrationTrack } from "@/lib/article-section-aud
 import { fetchArticleByTitle, slugToTitle } from "@/convex/lib/wikipedia";
 import {
   createAudioCacheReadAttestation,
-  getTrustedTtsGenerationHeaders,
+  getTrustedTtsGenerationOptions,
   createAudioCacheSaveAttestation,
   createAudioCacheUploadAttestation,
-} from "@/lib/tts-quota-bypass";
+} from "@/lib/audio-server-headers";
 import { getRequestAudioGenerationBaseUrl } from "@/lib/audio-generation-url";
 import { enforceRouteQuota } from "@/lib/route-rate-limit";
 import { isLocalSpeechMode } from "@/lib/runtime-mode";
-import { signTtsRequest } from "@/lib/tts-request-attestation";
-import { TtsTimeoutError } from "@/lib/tts-contract";
+import {
+  ArticleNarrationChangedError,
+  matchesNarrationClaims,
+  TtsTimeoutError,
+} from "@/lib/tts-contract";
 import { generateTtsAudioWithMetadata } from "@/lib/tts-client";
 import {
   createAudioCacheLedgerAssetKey,
@@ -31,8 +34,7 @@ import {
 import {
   buildTtsMetadataHeaders,
   doesTtsMetadataMatch,
-  DEFAULT_EDGE_TTS_VOICE,
-  getEdgeTtsProfile,
+  ARIA_TTS_METADATA,
   type TtsMetadata,
 } from "@/lib/tts-profile";
 
@@ -235,19 +237,12 @@ export const POST = async (req: NextRequest) => {
       );
     }
 
-    const expectedMetadata = getEdgeTtsProfile(DEFAULT_EDGE_TTS_VOICE);
+    const expectedMetadata = ARIA_TTS_METADATA;
     // Older tabs sent a voice preference. Let compatible ones keep playing,
     // and decline incompatible requests before doing any work or charging.
-    if (
-      (body.provider !== undefined &&
-        body.provider !== expectedMetadata.provider) ||
-      (body.voiceId !== undefined &&
-        body.voiceId !== expectedMetadata.voiceId) ||
-      (body.expectedTtsCacheKey !== undefined &&
-        body.expectedTtsCacheKey !== expectedMetadata.ttsCacheKey)
-    ) {
+    if (!matchesNarrationClaims(body)) {
       return NextResponse.json(
-        { error: "The narrator changed. Refresh the page to listen." },
+        { error: new ArticleNarrationChangedError().message },
         { status: 409, headers: NO_STORE_HEADERS },
       );
     }
@@ -378,18 +373,12 @@ export const POST = async (req: NextRequest) => {
 
     const apiBaseUrl = getRequestAudioGenerationBaseUrl(req.url);
     const generated = await generateTtsAudioWithMetadata(
-      { text: track.text, provider: "edge", voiceId: DEFAULT_EDGE_TTS_VOICE },
-      {
+      { text: track.text },
+      getTrustedTtsGenerationOptions(
         apiBaseUrl,
-        signRequest: signTtsRequest,
-        signal: req.signal,
-        headers: isLocalSpeechMode()
-          ? undefined
-          : await getTrustedTtsGenerationHeaders(
-              apiBaseUrl,
-              "interactive_article",
-            ),
-      },
+        "interactive_article",
+        req.signal,
+      ),
     );
     req.signal.throwIfAborted();
 
@@ -423,6 +412,12 @@ export const POST = async (req: NextRequest) => {
       (error instanceof DOMException && error.name === "AbortError")
     ) {
       return new NextResponse(null, { status: 499 });
+    }
+    if (error instanceof ArticleNarrationChangedError) {
+      return NextResponse.json(
+        { error: error.message },
+        { status: 409, headers: NO_STORE_HEADERS },
+      );
     }
     if (error instanceof TtsTimeoutError) {
       return NextResponse.json(
