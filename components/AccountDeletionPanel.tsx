@@ -312,8 +312,8 @@ export const AccountDeletionPanel = ({
                 files, and private RSS feed access.
               </li>
               <li>
-                Account-linked article-audio exports, generated files, and
-                generation quota records.
+                Account-linked article-audio exports, generated files, and any
+                remaining records from former daily audio limits.
               </li>
             </ul>
 

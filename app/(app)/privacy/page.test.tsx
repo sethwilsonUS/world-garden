@@ -52,7 +52,9 @@ describe("PrivacyPage", () => {
     expect(markup).toContain(
       "article-audio export records and generated files",
     );
-    expect(markup).toContain("account-linked generation quota windows");
+    expect(markup).toContain("records from former daily audio limits");
+    expect(markup).toContain("a hash of your network address");
+    expect(markup).toContain("Guest downloads are shared");
     expect(markup).toContain("revocable bearer credential");
     expect(markup).toContain(
       "Previously downloaded, cached, or directly accessed copies cannot be recalled",
@@ -110,6 +112,15 @@ describe("PrivacyPage", () => {
     expect(markup).toContain(
       "Anonymous feedback, shared article and audio caches, and aggregated analytics remain",
     );
+  });
+
+  it("distinguishes the text sent for narration from OpenAI text work", () => {
+    const markup = renderToStaticMarkup(createElement(PrivacyPage));
+
+    expect(markup).toContain("sends the text to Microsoft Edge TTS");
+    expect(markup).toContain("OpenAI helps research and write Trending briefs");
+    expect(markup).toContain("article context descriptions");
+    expect(markup).not.toContain("OpenAI speech");
   });
 
   it("discloses cross-device resume position throughout its account-data lifecycle", () => {
