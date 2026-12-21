@@ -1810,6 +1810,130 @@ test("Play all advances away from the article and keeps reading shortcuts out of
   await expect(page.getByRole("main")).toBeFocused();
 });
 
+test("Play all pauses for keyboard Retry or Skip without moving reading progress past a failure", async ({
+  page,
+}) => {
+  await mockArticleData(page);
+  await mockMediaPlayback(page);
+  let summaryReady = false;
+  await page.route("**/api/tts", (route) => {
+    const { text } = route.request().postDataJSON();
+    if (summaryReady && text.startsWith("Ada Lovelace")) {
+      return route.fulfill({
+        contentType: "audio/mpeg",
+        path: "public/audio/curio-garden-listening-sample-edge-v1.mp3",
+      });
+    }
+    return route.fulfill({
+      status: 503,
+      json: { error: "Audio unavailable." },
+    });
+  });
+  await page.goto("/article/Ada_Lovelace");
+  const controls = page.locator("[data-article-listening-controls]");
+  const player = page.getByRole("region", { name: "Now playing" });
+  const failure = page
+    .getByRole("alert")
+    .filter({ hasText: "Audio unavailable." });
+  const savedSection = () =>
+    page.evaluate(() => {
+      const history: { slug: string; lastSectionKey?: string }[] = JSON.parse(
+        localStorage.getItem("curio-garden-history") ?? "[]",
+      );
+      return history.find((entry) => entry.slug === "Ada_Lovelace")
+        ?.lastSectionKey;
+    });
+
+  const playAll = controls.getByRole("button", { name: /^Play all/ });
+  await expect(playAll).toBeVisible();
+  const liveRegions = await page.evaluateHandle(() =>
+    Array.from(document.querySelectorAll('[role="alert"][aria-atomic="true"]')),
+  );
+  await playAll.press("Enter");
+  await expect(failure).toHaveCount(1);
+  await expect(failure).toContainText("Play all paused at Summary.");
+  expect(
+    await failure.evaluate(
+      (node, regions) => regions.includes(node),
+      liveRegions,
+    ),
+  ).toBe(true);
+  await expect(
+    page.locator('[id^="toc-listen-"] [aria-live="polite"]'),
+  ).toHaveCount(0);
+  const retry = controls.getByRole("button", { name: "Retry Summary" });
+  await expect(retry).toBeFocused();
+  expect(await savedSection()).toBeUndefined();
+  summaryReady = true;
+  await page.keyboard.press("Space");
+  await expect(
+    controls.getByRole("button", { name: /^Pause playing all/ }),
+  ).toBeFocused();
+  await expect(failure).toHaveCount(0);
+  expect(await savedSection()).toBe("summary");
+
+  await page.locator("audio").dispatchEvent("ended");
+  await expect(failure).toHaveCount(1);
+  await expect(failure).toContainText("Play all paused at Early life.");
+  await expect(
+    controls.getByRole("button", { name: "Retry Early life" }),
+  ).toBeFocused();
+  await page.keyboard.press("Tab");
+  await expect(
+    controls.getByRole("button", { name: "Skip Early life" }),
+  ).toBeFocused();
+  await page.keyboard.press("Enter");
+  await expect(failure).toContainText("Play all paused at Recognition.");
+  await expect(
+    controls.getByRole("button", { name: "Retry Recognition" }),
+  ).toBeFocused();
+  expect(await savedSection()).toBe("summary");
+
+  await player.getByRole("button", { name: "Retry Recognition" }).focus();
+  await page.keyboard.press("Tab");
+  await expect(
+    player.getByRole("button", { name: "Skip Recognition" }),
+  ).toBeFocused();
+  await page.keyboard.press("Space");
+  await expect(player).toHaveCount(0);
+  await expect(failure).toHaveCount(0);
+  await expect(playAll).toBeFocused();
+  expect(await savedSection()).toBe("summary");
+  await liveRegions.dispose();
+});
+
+test("Play all hands focus to Retry and restores the position after a media error", async ({
+  page,
+}) => {
+  await mockArticleData(page);
+  await page.route("**/api/tts", (route) =>
+    route.fulfill({
+      contentType: "audio/mpeg",
+      path: "public/audio/curio-garden-listening-sample-edge-v1.mp3",
+    }),
+  );
+  await page.goto("/article/Ada_Lovelace");
+  await page.getByRole("button", { name: /^Play all/ }).press("Enter");
+  const player = page.getByRole("region", { name: "Now playing" });
+  const pause = player.getByRole("button", { name: "Pause Summary" });
+  await expect(pause).toBeVisible();
+  const slider = player.getByRole("slider");
+  await slider.focus();
+  const audio = page.locator("audio");
+  await audio.evaluate((element: HTMLAudioElement) => {
+    element.currentTime = 4;
+    element.dispatchEvent(new Event("error"));
+  });
+  const retry = player.getByRole("button", { name: "Retry Summary" });
+  await expect(retry).toBeFocused();
+  await expect(slider).toHaveAttribute("aria-valuetext", /^0:04 of /);
+  await page.keyboard.press("Enter");
+  await expect(pause).toBeFocused();
+  expect(
+    await audio.evaluate((element: HTMLAudioElement) => element.currentTime),
+  ).toBeGreaterThanOrEqual(4);
+});
+
 test("Now playing steps between single sections and says where the listener is", async ({
   page,
 }) => {

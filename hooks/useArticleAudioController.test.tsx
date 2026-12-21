@@ -71,10 +71,6 @@ vi.mock("@/components/BadgeProgressToastProvider", () => ({
   }),
 }));
 
-vi.mock("@/hooks/useBadgeListenTracking", () => ({
-  useBadgeListenTracking: vi.fn(),
-}));
-
 vi.mock("@/hooks/useMediaSession", () => ({
   useMediaSession: vi.fn(),
 }));
@@ -194,7 +190,7 @@ const ControllerHarness = ({
   } = useArticleAudioController({
     slug: "An_Unexpected_Journey",
     article: articleValue,
-    badgeTrackingEnabled: false,
+    badgeTrackingEnabled: Boolean(articleValue._id),
     updateProgress: mocks.updateProgress,
     claimPlayback: mocks.claimPlayback,
   });
@@ -267,6 +263,7 @@ describe("useArticleAudioController", () => {
       .mockImplementation(function (this: HTMLMediaElement) {
         playingMedia.add(this);
         this.dispatchEvent(new Event("play"));
+        this.dispatchEvent(new Event("playing"));
         return Promise.resolve();
       });
     vi.spyOn(HTMLMediaElement.prototype, "pause").mockImplementation(function (
@@ -832,17 +829,13 @@ describe("useArticleAudioController", () => {
     expect(controller().audioSrc).toBe("blob:first-section");
   });
 
-  it("continues Play All after a section fails", async () => {
+  it("keeps a failed Play All section in place without recording it as heard", async () => {
     mocks.generateTts.mockImplementation(
       ({ sectionKey }: { sectionKey: string }) => {
         if (sectionKey === "section-0") {
           return Promise.reject(new Error("Troll trouble"));
         }
-        return Promise.resolve(
-          audioResult(
-            sectionKey === "summary" ? "blob:summary" : "blob:section-1",
-          ),
-        );
+        return Promise.resolve(audioResult(`blob:${sectionKey}`));
       },
     );
 
@@ -850,8 +843,10 @@ describe("useArticleAudioController", () => {
       controller().actions.playAll();
     });
     await waitForExpectation(() =>
-      expect(controller().state.playback.sectionKey).toBe("summary"),
+      expect(controller().state.playback.status).toBe("playing"),
     );
+    // A failed lookahead request doesn't interrupt the summary.
+    expect(controller().state.error).toBeNull();
 
     const audio = container.querySelector("audio")!;
     act(() => {
@@ -859,14 +854,249 @@ describe("useArticleAudioController", () => {
     });
 
     await waitForExpectation(() => {
-      expect(controller().state.error).toBeNull();
+      expect(controller().state.error).toBe("Troll trouble");
       expect(controller().state.playback).toMatchObject({
-        status: "playing",
+        status: "error",
         mode: "play_all",
-        sectionKey: "section-1",
+        sectionKey: "section-0",
+        sectionIdx: 0,
       });
-      expect(controller().audioSrc).toBe("blob:section-1");
     });
+    expect(controller().state.finishedPlaying).toBe(false);
+    expect(controller().state.navigation.position).toEqual({
+      current: 2,
+      total: 4,
+    });
+    expect(mocks.updateProgress.mock.calls).toEqual([
+      ["An_Unexpected_Journey", "summary", null],
+    ]);
+
+    // A late media event from the summary must not advance the queue.
+    await act(async () => {
+      audio.dispatchEvent(new Event("ended"));
+    });
+    expect(controller().state.playback.sectionKey).toBe("section-0");
+    await act(async () => controller().actions.skipSection());
+    expect(controller().state.error).toBeNull();
+    expect(controller().state.playback).toMatchObject({
+      mode: "play_all",
+      status: "playing",
+      sectionKey: "section-1",
+    });
+    expect(mocks.updateProgress.mock.calls.map(([, key]) => key)).toEqual([
+      "summary",
+      "section-1",
+    ]);
+  });
+
+  it("retries the first failed section repeatedly and then resumes the original queue", async () => {
+    let unavailable = true;
+    mocks.generateTts.mockImplementation(
+      async ({ sectionKey }: { sectionKey: string }) => {
+        if (sectionKey === "summary" && unavailable) {
+          throw new Error("Summary unavailable");
+        }
+        return audioResult(`blob:${sectionKey}`);
+      },
+    );
+    await act(async () => controller().actions.playAll());
+    const failedSummary = {
+      mode: "play_all",
+      status: "error",
+      sectionKey: "summary",
+    };
+    expect(controller().state.playback).toMatchObject(failedSummary);
+    await act(async () => controller().actions.retry());
+    expect(controller().state.playback).toMatchObject(failedSummary);
+    expect(mocks.updateProgress).not.toHaveBeenCalled();
+
+    unavailable = false;
+    await act(async () => controller().actions.retry());
+    expect(controller().state.error).toBeNull();
+    const audio = container.querySelector("audio")!;
+    for (const sectionKey of [
+      "summary",
+      "section-0",
+      "section-1",
+      "section-2",
+    ]) {
+      expect(controller().state.playback).toMatchObject({
+        mode: "play_all",
+        status: "playing",
+        sectionKey,
+      });
+      await act(async () => {
+        audio.dispatchEvent(new Event("ended"));
+      });
+    }
+    expect(controller().state.finishedPlaying).toBe(true);
+  });
+
+  it("ends Play All without completion or listening credit when the listener skips a failed final section", async () => {
+    await act(async () => {
+      root.render(
+        <Harness
+          onChange={captureController}
+          articleValue={{ ...article, _id: "article-42" }}
+        />,
+      );
+    });
+    mocks.generateTts.mockImplementation(
+      async ({ sectionKey }: { sectionKey: string }) => {
+        if (sectionKey === "section-2") throw new Error("Audio unavailable");
+        return audioResult(`blob:${sectionKey}`);
+      },
+    );
+    await act(async () => controller().actions.playAll());
+    const audio = container.querySelector("audio")!;
+    for (let i = 0; i < 3; i++) {
+      await act(async () => {
+        audio.currentTime = 1;
+        vi.advanceTimersByTime(1_000);
+        audio.currentTime = 0;
+        audio.dispatchEvent(new Event("ended"));
+      });
+    }
+    expect(controller().state.playback).toMatchObject({
+      status: "error",
+      sectionKey: "section-2",
+    });
+    expect(controller().state.finishedPlaying).toBe(false);
+    expect(controller().state.navigation.next).toBeNull();
+
+    await act(async () => controller().actions.skipSection());
+    expect(controller().state.playback.status).toBe("idle");
+    expect(controller().state.finishedPlaying).toBe(false);
+    expect(controller().state.error).toBeNull();
+    expect(mocks.updateProgress.mock.calls.map(([, key]) => key)).toEqual([
+      "summary",
+      "section-0",
+      "section-1",
+    ]);
+    expect(
+      mocks.mutation.mock.calls.map(([batch]) => batch.sectionKey),
+    ).toEqual(["summary", "section-0", "section-1"]);
+  });
+
+  it("doesn't record a listen when the browser tries to play but cannot decode the clip", async () => {
+    mocks.generateTts.mockImplementation(
+      async ({ sectionKey }: { sectionKey: string }) =>
+        audioResult(`blob:${sectionKey}`),
+    );
+    const audio = container.querySelector("audio")!;
+    playSpy.mockImplementationOnce(async () => {
+      Object.defineProperty(audio, "paused", { value: false });
+      audio.dispatchEvent(new Event("play"));
+      throw new DOMException("Cannot decode audio", "NotSupportedError");
+    });
+    await act(async () => controller().actions.playAll());
+    expect(mocks.updateProgress).not.toHaveBeenCalled();
+    expect(controller().state.playback).toMatchObject({
+      mode: "play_all",
+      status: "error",
+      sectionKey: "summary",
+    });
+    expect(controller().state.error).toBe("Audio playback failed.");
+  });
+
+  it("resumes interrupted audio at its last position after a failed retry, then continues Play All", async () => {
+    let summaryUrl: string | null = "blob:summary";
+    mocks.generateTts.mockImplementation(
+      async ({ sectionKey }: { sectionKey: string }) => {
+        if (sectionKey !== "summary") return audioResult(`blob:${sectionKey}`);
+        if (!summaryUrl) throw new Error("Audio unavailable");
+        return audioResult(summaryUrl);
+      },
+    );
+    await act(async () => controller().actions.playAll());
+    const audio = container.querySelector("audio")!;
+    Object.defineProperty(audio, "duration", { value: 30 });
+    await act(async () => {
+      audio.dispatchEvent(new Event("loadedmetadata"));
+      audio.currentTime = 12;
+      audio.dispatchEvent(new Event("timeupdate"));
+      audio.dispatchEvent(new Event("error"));
+      audio.dispatchEvent(new Event("ended"));
+    });
+    expect(controller().state.playback.status).toBe("error");
+    expect(controller().state.audioProgress).toEqual({
+      currentTime: 12,
+      duration: 30,
+    });
+    expect(audio.paused).toBe(true);
+
+    summaryUrl = null;
+    audio.currentTime = 0;
+    await act(async () => controller().actions.retry());
+    expect(controller().state.error).toBe("Audio unavailable");
+    expect(controller().state.audioProgress?.currentTime).toBe(12);
+    summaryUrl = "blob:replacement";
+    await act(async () => controller().actions.retry());
+    expect(controller().audioSrc).toBe("blob:replacement");
+    expect(audio.currentTime).toBe(12);
+    expect(controller().state.playback.status).toBe("playing");
+    await act(async () => {
+      audio.dispatchEvent(new Event("ended"));
+    });
+    expect(controller().state.playback.sectionKey).toBe("section-0");
+  });
+
+  it("does not start another request or report a late failure after Stop during lookahead", async () => {
+    const lookahead = deferred<TtsAudioUrlResult>();
+    mocks.generateTts.mockImplementation(
+      ({ sectionKey }: { sectionKey: string }) =>
+        sectionKey === "section-0"
+          ? lookahead.promise
+          : Promise.resolve(audioResult(`blob:${sectionKey}`)),
+    );
+    await act(async () => controller().actions.playAll());
+    const audio = container.querySelector("audio")!;
+    await act(async () => {
+      audio.dispatchEvent(new Event("ended"));
+    });
+    expect(controller().state.playback.status).toBe("loading");
+    await act(async () => controller().actions.stopPlayAll());
+    mocks.generateTts.mockClear();
+    await act(async () => lookahead.reject(new Error("Late failure")));
+    expect(mocks.generateTts).not.toHaveBeenCalled();
+    expect(controller().state.error).toBeNull();
+    expect(controller().state.playback.status).toBe("idle");
+    expect(controller().state.finishedPlaying).toBe(false);
+  });
+
+  it("pauses earlier audio when Play All starts and ignores a superseded retry failure", async () => {
+    const retry = deferred<TtsAudioUrlResult>();
+    let firstAttempt = true;
+    mocks.generateTts.mockImplementation(
+      async ({ sectionKey }: { sectionKey: string }) => {
+        if (sectionKey !== "summary") return audioResult(`blob:${sectionKey}`);
+        if (firstAttempt) {
+          firstAttempt = false;
+          throw new Error("Summary unavailable");
+        }
+        return retry.promise;
+      },
+    );
+    await act(async () => controller().actions.listenSection(1));
+    const audio = container.querySelector("audio")!;
+    expect(audio.paused).toBe(false);
+    await act(async () => controller().actions.playAll());
+    expect(controller().state.playback.status).toBe("error");
+    expect(audio.paused).toBe(true);
+    expect(controller().state.audioProgress).toBeUndefined();
+    await act(async () => controller().actions.retry());
+    await act(async () => controller().actions.listenSection(0));
+    await act(async () => retry.reject(new Error("Superseded")));
+    expect(controller().state.error).toBeNull();
+    expect(controller().state.playback).toMatchObject({
+      mode: "single",
+      status: "playing",
+      sectionKey: "section-0",
+    });
+    expect(mocks.updateProgress.mock.calls.map(([, key]) => key)).toEqual([
+      "section-1",
+      "section-0",
+    ]);
   });
 
   it("exposes a single-item failure and retries it successfully", async () => {
@@ -1099,11 +1329,11 @@ describe("useArticleAudioController", () => {
       canGoToNext: true,
     });
 
-    // Next on the last section finishes Play all, as Skip section does.
+    // Skipping the last section ends the queue without finishing the article.
     act(() => controller().actions.nextSection());
     await waitForExpectation(() => {
       expect(controller().state.playback.status).toBe("idle");
-      expect(controller().state.finishedPlaying).toBe(true);
+      expect(controller().state.finishedPlaying).toBe(false);
     });
   });
 

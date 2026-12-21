@@ -118,9 +118,17 @@ function PlaybackSession({
     sectionIdx === null
       ? "Summary"
       : (article.sections?.[sectionIdx]?.title ?? null);
+  const playAllFailure =
+    ownsPlayback && status === "error" && state.playback.mode === "play_all"
+      ? `Play all paused at ${sectionTitle ?? article.title}. ${state.error}`
+      : null;
 
   return (
     <>
+      {/* Mount before Play all starts, including for an immediate first failure. */}
+      <p role="alert" aria-atomic="true" className="sr-only">
+        {playAllFailure}
+      </p>
       <audio
         ref={audioRef}
         src={audioSrc ?? undefined}
@@ -136,7 +144,9 @@ function PlaybackSession({
           }
           sectionTitle={sectionTitle}
           returnFocusRef={page?.playAllButtonRef}
-          error={page || status !== "error" ? null : state.error}
+          error={
+            playAllFailure ?? (!page && status === "error" ? state.error : null)
+          }
           onRetry={actions.retry}
           playback={state.playback}
           audioProgress={state.audioProgress}

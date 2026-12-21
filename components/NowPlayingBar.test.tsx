@@ -175,6 +175,44 @@ describe("NowPlayingBar", () => {
     expect(props.onStop).toHaveBeenCalledOnce();
   });
 
+  it("keeps Retry and Skip accessible when minimized without repeating the Play All alert", () => {
+    const props = makeProps({
+      isPlayingArticlePage: false,
+      playback: playback({ mode: "play_all" }),
+      onRetry: vi.fn(),
+    });
+    act(() => root.render(<NowPlayingBar {...props} />));
+    act(() => button(container, "Player controls").click());
+    const primary = button(container, "Pause History");
+    primary.focus();
+
+    const failed = {
+      ...props,
+      playback: playback({ mode: "play_all", status: "error" }),
+      error: "Play all paused at History. Audio unavailable.",
+    };
+    act(() => root.render(<NowPlayingBar {...failed} />));
+    expect(container.textContent).toContain(failed.error);
+    expect(container.querySelector("[role='alert']")).toBeNull();
+    expect(container.querySelector("[role='status']")?.textContent).toBe("");
+    expect(document.activeElement).toBe(button(container, "Retry History"));
+    act(() => primary.click());
+    expect(props.onRetry).toHaveBeenCalledOnce();
+    expect(props.onTogglePlayback).not.toHaveBeenCalled();
+
+    // Returning to the article with the same failure does not create an alert.
+    act(() => root.render(<NowPlayingBar {...failed} isPlayingArticlePage />));
+    expect(container.querySelector("[role='alert']")).toBeNull();
+    const skip = button(container, "Skip History");
+    expect(skip.closest("[hidden]")).toBeNull();
+    skip.focus();
+    act(() => skip.click());
+    expect(props.onNextSection).toHaveBeenCalledOnce();
+    act(() => root.render(<NowPlayingBar {...props} sectionTitle="Legacy" />));
+    expect(document.activeElement).toBe(button(container, "Pause Legacy"));
+    expect(container.querySelector("[role='alert']")).toBeNull();
+  });
+
   it("focuses the current page's main content after Stop away from the article", () => {
     const render = (state: AudioPlaybackState) =>
       root.render(
