@@ -138,7 +138,7 @@ export const resolveOpenAiTtsQuota = async ({
 
     return { mode: "public", exceeded: false };
   } catch (error) {
-    console.error("[tts-quota] quota check failed; using Edge fallback", error);
+    console.error("[tts-quota] quota check failed; using Edge fallback");
     // Fail to Edge by design: quota storage issues should not block audio, but
     // they should protect the OpenAI path until quota state is healthy again.
     return {

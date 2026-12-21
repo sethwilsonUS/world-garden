@@ -290,7 +290,7 @@ describe("syncFeaturedPodcastEpisode publication attestations", () => {
     );
     expect(mocks.generateTtsAudioWithMetadata).toHaveBeenCalledWith(
       expect.objectContaining({ provider: "edge" }),
-      { apiBaseUrl: baseUrl, headers: generationHeaders },
+      { apiBaseUrl: baseUrl, headers: generationHeaders, signRequest: expect.any(Function) },
     );
     expect(mocks.recordAudioCacheReadResultBestEffort).toHaveBeenCalledWith({
       source: "featured_podcast",

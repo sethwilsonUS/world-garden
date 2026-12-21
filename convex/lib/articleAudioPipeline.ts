@@ -1,3 +1,4 @@
+import { signTtsRequest } from "../../lib/tts-request-attestation";
 import { type Id } from "../_generated/dataModel";
 import { titleToSlug } from "./wikipedia";
 import { addMp3MetadataToBlob } from "../../lib/audio-metadata";
@@ -293,6 +294,7 @@ export const assembleArticleAudio = async <TStorageId = string>({
             },
             {
               apiBaseUrl: baseUrl,
+              signRequest: signTtsRequest,
               headers: await getTrustedTtsGenerationHeaders(
                 baseUrl,
                 aiCostSource,

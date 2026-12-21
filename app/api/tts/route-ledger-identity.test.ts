@@ -1,4 +1,4 @@
-import { NextRequest } from "next/server";
+import { signedTtsRequest } from "@/test-utils/signed-tts-request";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { edgeSpeechResponse } from "@/test-utils/edge-tts-audio";
 
@@ -37,6 +37,7 @@ describe("POST /api/tts ledger identity failure", () => {
     vi.resetModules();
     vi.unstubAllEnvs();
     vi.unstubAllGlobals();
+    vi.stubEnv("TTS_QUOTA_BYPASS_SECRET", "test-signing-secret");
     vi.stubEnv("AI_COST_LEDGER_MODE", "observe");
     auth.mockResolvedValue({ userId: null });
   });
@@ -47,7 +48,7 @@ describe("POST /api/tts ledger identity failure", () => {
 
     const { POST } = await import("./route");
     const response = await POST(
-      new NextRequest("https://curiogarden.org/api/tts", {
+      await signedTtsRequest("https://curiogarden.org/api/tts", {
         method: "POST",
         body: JSON.stringify({
           text: "This article section text is comfortably long enough.",
@@ -71,7 +72,7 @@ describe("POST /api/tts ledger identity failure", () => {
 
     const { POST } = await import("./route");
     const response = await POST(
-      new NextRequest("https://curiogarden.org/api/tts", {
+      await signedTtsRequest("https://curiogarden.org/api/tts", {
         method: "POST",
         body: JSON.stringify({
           text: "This article section text is comfortably long enough.",

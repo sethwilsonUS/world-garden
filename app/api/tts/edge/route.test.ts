@@ -12,6 +12,7 @@ const request = (text: string, signal?: AbortSignal, voiceId?: string) =>
 describe("POST /api/tts/edge", () => {
   beforeEach(() => {
     vi.resetModules();
+    vi.stubEnv("LOCAL_MODE", "true");
     vi.stubEnv("EDGE_TTS_PYTHON_PATH", resolve("test-utils/fake-edge-tts.mjs"));
   });
   afterEach(() => {
