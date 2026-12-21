@@ -6,6 +6,7 @@ import {
   validateEdgeTtsAudio,
   MAX_EDGE_TTS_RESPONSE_BYTES,
 } from "@/lib/edge-tts-audio";
+import { readTtsRequest } from "@/lib/tts-request-attestation";
 import { createRequestDeadline } from "@/lib/request-deadline";
 import {
   DEFAULT_TTS_MAX_CHARACTERS_PER_REQUEST,
@@ -63,7 +64,9 @@ const generateWithEdgeTts = (
   });
 
 export const POST = async (req: NextRequest) => {
-  const body = await req.json().catch(() => null);
+  const request = await readTtsRequest(req, "/api/tts/edge");
+  if ("response" in request) return request.response;
+  const { body } = request;
   const text = typeof body?.text === "string" ? body.text.trim() : "";
   if (
     !text ||

@@ -85,28 +85,35 @@ describe("generateArticleSectionAudioUrlWithMetadata", () => {
     });
   });
 
-  it("surfaces structured route errors", async () => {
-    vi.stubGlobal(
-      "fetch",
-      vi
-        .fn()
-        .mockResolvedValue(
-          Response.json(
-            { error: "Article narration changed; refresh and try again." },
-            { status: 409 },
-          ),
-        ),
-    );
+  it.each([
+    [409, "Article narration changed; refresh and try again."],
+    [
+      429,
+      "New section audio is being requested too often. Try again in 58 seconds.",
+    ],
+    [
+      503,
+      "New section audio is temporarily unavailable. Try again in 60 seconds.",
+    ],
+  ] as const)(
+    "surfaces the %i message for the player without an automatic retry",
+    async (status, error) => {
+      vi.stubGlobal(
+        "fetch",
+        vi.fn().mockResolvedValue(Response.json({ error }, { status })),
+      );
 
-    await expect(
-      generateArticleSectionAudioUrlWithMetadata({
-        slug: "The_Silmarillion",
-        sectionKey: "summary",
-        sourceHash: "stale",
-        provider: "edge",
-      }),
-    ).rejects.toThrow("Article narration changed; refresh and try again.");
-  });
+      await expect(
+        generateArticleSectionAudioUrlWithMetadata({
+          slug: "The_Silmarillion",
+          sectionKey: "summary",
+          sourceHash: "stale",
+          provider: "edge",
+        }),
+      ).rejects.toThrow(error);
+      expect(fetch).toHaveBeenCalledOnce();
+    },
+  );
 
   it("aborts a stalled canonical audio request", async () => {
     vi.useFakeTimers();

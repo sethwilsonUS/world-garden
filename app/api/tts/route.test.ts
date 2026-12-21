@@ -1,3 +1,4 @@
+import { signedTtsRequest } from "@/test-utils/signed-tts-request";
 import { edgeMp3, edgeSpeechResponse } from "@/test-utils/edge-tts-audio";
 import { NextRequest } from "next/server";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -78,7 +79,7 @@ describe("POST /api/tts", () => {
 
     const { POST } = await import("./route");
     const response = await POST(
-      new NextRequest("https://curiogarden.org/api/tts", {
+      await signedTtsRequest("https://curiogarden.org/api/tts", {
         method: "POST",
         body: JSON.stringify({
           text: "This article section text is comfortably long enough.",
@@ -114,7 +115,7 @@ describe("POST /api/tts", () => {
     vi.stubGlobal("fetch", fetchMock);
     const { POST } = await import("./route");
     const response = await POST(
-      new NextRequest("https://curiogarden.org/api/tts", {
+      await signedTtsRequest("https://curiogarden.org/api/tts", {
         method: "POST",
         body: JSON.stringify({ text: "Silver lanterns." }),
       }),
@@ -165,7 +166,7 @@ describe("POST /api/tts", () => {
       vi.stubGlobal("fetch", vi.fn().mockResolvedValue(upstream));
       const { POST } = await import("./route");
       const response = await POST(
-        new NextRequest("https://curiogarden.org/api/tts", {
+        await signedTtsRequest("https://curiogarden.org/api/tts", {
           method: "POST",
           body: JSON.stringify({ text: "Silver lanterns." }),
         }),
@@ -198,7 +199,7 @@ describe("POST /api/tts", () => {
       vi.stubGlobal("fetch", vi.fn().mockResolvedValue(upstream));
       const { POST } = await import("./route");
       const response = await POST(
-        new NextRequest("https://curiogarden.org/api/tts", {
+        await signedTtsRequest("https://curiogarden.org/api/tts", {
           method: "POST",
           body: JSON.stringify({
             text: "Silver lanterns.",
@@ -233,7 +234,7 @@ describe("POST /api/tts", () => {
       vi.stubGlobal("fetch", vi.fn().mockResolvedValue(upstream));
       const { POST } = await import("./route");
       const pending = POST(
-        new NextRequest("https://curiogarden.org/api/tts", {
+        await signedTtsRequest("https://curiogarden.org/api/tts", {
           method: "POST",
           body: JSON.stringify({ text: "Silver lanterns." }),
           signal: caller.signal,
@@ -258,7 +259,7 @@ describe("POST /api/tts", () => {
 
     const { POST } = await import("./route");
     const response = await POST(
-      new NextRequest("https://curiogarden.org/api/tts", {
+      await signedTtsRequest("https://curiogarden.org/api/tts", {
         method: "POST",
         body: JSON.stringify({ text: "x".repeat(4_097) }),
       }),
@@ -286,7 +287,7 @@ describe("POST /api/tts", () => {
 
     const { POST } = await import("./route");
     const response = await POST(
-      new NextRequest("https://curiogarden.org/api/tts", {
+      await signedTtsRequest("https://curiogarden.org/api/tts", {
         method: "POST",
         headers,
         body: JSON.stringify({
@@ -304,7 +305,7 @@ describe("POST /api/tts", () => {
     ).toEqual(["featured_podcast", "featured_podcast"]);
   });
 
-  it("does not trust a public client's self-declared TTS source", async () => {
+  it("records an unverified cost source as unknown on an authorized request", async () => {
     auth.mockResolvedValue({ userId: null });
     vi.stubGlobal(
       "fetch",
@@ -313,7 +314,7 @@ describe("POST /api/tts", () => {
 
     const { POST } = await import("./route");
     const response = await POST(
-      new NextRequest("https://curiogarden.org/api/tts", {
+      await signedTtsRequest("https://curiogarden.org/api/tts", {
         method: "POST",
         headers: {
           [TTS_AI_COST_SOURCE_HEADER]: "picture_of_day",
@@ -344,7 +345,7 @@ describe("POST /api/tts", () => {
 
     const { POST } = await import("./route");
     const response = await POST(
-      new NextRequest("https://curiogarden.org/api/tts", {
+      await signedTtsRequest("https://curiogarden.org/api/tts", {
         method: "POST",
         body: JSON.stringify({
           text: "This article section text is comfortably long enough.",
@@ -392,7 +393,7 @@ describe("POST /api/tts", () => {
 
     const { POST } = await import("./route");
     const response = await POST(
-      new NextRequest("https://curiogarden.org/api/tts", {
+      await signedTtsRequest("https://curiogarden.org/api/tts", {
         method: "POST",
         headers: await getTtsQuotaBypassHeaders("https://curiogarden.org"),
         body: JSON.stringify({
@@ -424,7 +425,7 @@ describe("POST /api/tts", () => {
 
     const { POST } = await import("./route");
     const response = await POST(
-      new NextRequest("https://curiogarden.org/api/tts", {
+      await signedTtsRequest("https://curiogarden.org/api/tts", {
         method: "POST",
         body: JSON.stringify({
           text: "This article section text is comfortably long enough.",
@@ -445,9 +446,10 @@ describe("POST /api/tts", () => {
   });
 
   it("uses Edge in local mode without consulting Clerk", async () => {
+    vi.stubEnv("LOCAL_MODE", "true");
     vi.stubEnv("NEXT_PUBLIC_LOCAL_MODE", "true");
     vi.stubEnv("TTS_EDGE_FALLBACK", "false");
-    vi.stubEnv("TTS_QUOTA_BYPASS_SECRET", "internal-secret");
+    vi.stubEnv("TTS_QUOTA_BYPASS_SECRET", undefined);
     auth.mockResolvedValue({ userId: "user_local" });
     const fetchMock = vi.fn<typeof fetch>(async (input: RequestInfo | URL) => {
       expect(String(input)).toBe("https://curiogarden.org/api/tts/edge");
@@ -459,9 +461,6 @@ describe("POST /api/tts", () => {
     const response = await POST(
       new NextRequest("https://curiogarden.org/api/tts", {
         method: "POST",
-        headers: {
-          "x-curio-tts-quota-bypass": "internal-secret",
-        },
         body: JSON.stringify({
           text: "This article section text is comfortably long enough.",
           provider: "openai",
@@ -495,7 +494,7 @@ describe("POST /api/tts", () => {
 
     const { POST } = await import("./route");
     const response = await POST(
-      new NextRequest("https://curiogarden.org/api/tts", {
+      await signedTtsRequest("https://curiogarden.org/api/tts", {
         method: "POST",
         body: JSON.stringify({
           text: "This article section text is comfortably long enough.",
@@ -547,7 +546,7 @@ describe("POST /api/tts", () => {
     const { POST } = await import("./route");
 
     const response = await POST(
-      new NextRequest("https://curiogarden.org/api/tts", {
+      await signedTtsRequest("https://curiogarden.org/api/tts", {
         method: "POST",
         body: JSON.stringify({
           text: "This request was queued under an older narration profile.",
@@ -578,7 +577,7 @@ describe("POST /api/tts", () => {
 
     const { POST } = await import("./route");
     const response = await POST(
-      new NextRequest("https://curiogarden.org/api/tts", {
+      await signedTtsRequest("https://curiogarden.org/api/tts", {
         method: "POST",
         headers: {
           cookie: "session=secret",
@@ -620,7 +619,7 @@ describe("POST /api/tts", () => {
 
     const { POST } = await import("./route");
     const response = await POST(
-      new NextRequest("https://curiogarden.org/api/tts", {
+      await signedTtsRequest("https://world-garden-preview.vercel.app/api/tts", {
         method: "POST",
         body: JSON.stringify({
           text: "This article section text is comfortably long enough.",
@@ -718,7 +717,7 @@ describe("POST /api/tts", () => {
     );
     const { POST } = await import("./route");
     const response = await POST(
-      new NextRequest("https://curiogarden.org/api/tts", {
+      await signedTtsRequest("https://curiogarden.org/api/tts", {
         method: "POST",
         headers,
         body: JSON.stringify({
@@ -731,7 +730,7 @@ describe("POST /api/tts", () => {
 
     expect(response.status).toBe(500);
     await expect(response.json()).resolves.toEqual({
-      error: "OpenAI unavailable",
+      error: "Audio generation failed",
     });
     expect(fetchMock.mock.calls.map(([input]) => String(input))).toEqual([
       "https://api.openai.com/v1/audio/speech",
@@ -776,7 +775,7 @@ describe("POST /api/tts", () => {
       );
       const { POST } = await import("./route");
       const response = await POST(
-        new NextRequest("https://curiogarden.org/api/tts", {
+        await signedTtsRequest("https://curiogarden.org/api/tts", {
           method: "POST",
           headers,
           body: JSON.stringify({
@@ -824,7 +823,7 @@ describe("POST /api/tts", () => {
       );
       const { POST } = await import("./route");
       const response = await POST(
-        new NextRequest("https://curiogarden.org/api/tts", {
+        await signedTtsRequest("https://curiogarden.org/api/tts", {
           method: "POST",
           headers,
           body: JSON.stringify({
@@ -886,7 +885,7 @@ describe("POST /api/tts", () => {
     );
     const { POST } = await import("./route");
     const responsePromise = POST(
-      new NextRequest("https://curiogarden.org/api/tts", {
+      await signedTtsRequest("https://curiogarden.org/api/tts", {
         method: "POST",
         headers,
         body: JSON.stringify({
@@ -942,7 +941,7 @@ describe("POST /api/tts", () => {
     );
     const { POST } = await import("./route");
     const response = await POST(
-      new NextRequest("https://curiogarden.org/api/tts", {
+      await signedTtsRequest("https://curiogarden.org/api/tts", {
         method: "POST",
         headers,
         body: JSON.stringify({
@@ -1000,7 +999,7 @@ describe("POST /api/tts", () => {
     );
     const { POST } = await import("./route");
     const responsePromise = POST(
-      new NextRequest("https://curiogarden.org/api/tts", {
+      await signedTtsRequest("https://curiogarden.org/api/tts", {
         method: "POST",
         headers,
         body: JSON.stringify({
@@ -1045,7 +1044,7 @@ describe("POST /api/tts", () => {
 
     const { POST } = await import("./route");
     const response = await POST(
-      new NextRequest("https://curiogarden.org/api/tts", {
+      await signedTtsRequest("https://curiogarden.org/api/tts", {
         method: "POST",
         body: JSON.stringify({
           text: "This interactive narration retains its normal fallback.",
@@ -1089,7 +1088,7 @@ describe("POST /api/tts", () => {
     );
     const { POST } = await import("./route");
     const response = await POST(
-      new NextRequest("https://curiogarden.org/api/tts", {
+      await signedTtsRequest("https://curiogarden.org/api/tts", {
         method: "POST",
         headers,
         body: JSON.stringify({
@@ -1124,9 +1123,9 @@ describe("POST /api/tts", () => {
       }),
     );
 
-    expect(response.status).toBe(500);
+    expect(response.status).toBe(403);
     await expect(response.json()).resolves.toEqual({
-      error: "Protected Edge TTS origin is unavailable",
+      error: "A verified speech request is required.",
     });
     expect(fetchMock).not.toHaveBeenCalled();
     expect(JSON.stringify(consoleError.mock.calls)).not.toContain(
@@ -1153,7 +1152,7 @@ describe("POST /api/tts", () => {
 
     const { POST } = await import("./route");
     const response = await POST(
-      new NextRequest("https://curiogarden.org/api/tts", {
+      await signedTtsRequest("https://curiogarden.org/api/tts", {
         method: "POST",
         body: JSON.stringify({
           text: "This article section text is comfortably long enough.",
@@ -1212,7 +1211,7 @@ describe("POST /api/tts", () => {
 
     const { POST } = await import("./route");
     const responsePromise = POST(
-      new NextRequest("https://curiogarden.org/api/tts", {
+      await signedTtsRequest("https://curiogarden.org/api/tts", {
         method: "POST",
         body: JSON.stringify({
           text: "This article section text is comfortably long enough.",
@@ -1295,7 +1294,7 @@ describe("POST /api/tts", () => {
 
     const { POST } = await import("./route");
     const responsePromise = POST(
-      new NextRequest("https://curiogarden.org/api/tts", {
+      await signedTtsRequest("https://curiogarden.org/api/tts", {
         method: "POST",
         body: JSON.stringify({
           text: "This article section text is comfortably long enough.",
@@ -1376,7 +1375,7 @@ describe("POST /api/tts", () => {
 
     const { POST } = await import("./route");
     const responsePromise = POST(
-      new NextRequest("https://curiogarden.org/api/tts", {
+      await signedTtsRequest("https://curiogarden.org/api/tts", {
         method: "POST",
         body: JSON.stringify({
           text: "This article section text is comfortably long enough.",
@@ -1426,7 +1425,7 @@ describe("POST /api/tts", () => {
 
     const { POST } = await import("./route");
     const response = await POST(
-      new NextRequest("https://curiogarden.org/api/tts", {
+      await signedTtsRequest("https://curiogarden.org/api/tts", {
         method: "POST",
         body: JSON.stringify({
           text: "This article section text is comfortably long enough.",
@@ -1489,7 +1488,7 @@ describe("POST /api/tts", () => {
 
     const { POST } = await import("./route");
     const responsePromise = POST(
-      new NextRequest("https://curiogarden.org/api/tts", {
+      await signedTtsRequest("https://curiogarden.org/api/tts", {
         method: "POST",
         body: JSON.stringify({
           text: "This article section text is comfortably long enough.",
@@ -1547,7 +1546,7 @@ describe("POST /api/tts", () => {
 
     const { POST } = await import("./route");
     const response = await POST(
-      new NextRequest("https://curiogarden.org/api/tts", {
+      await signedTtsRequest("https://curiogarden.org/api/tts", {
         method: "POST",
         body: JSON.stringify({
           text: "This article section text is comfortably long enough.",
@@ -1594,7 +1593,7 @@ describe("POST /api/tts", () => {
 
     const { POST } = await import("./route");
     const response = await POST(
-      new NextRequest("https://curiogarden.org/api/tts", {
+      await signedTtsRequest("https://curiogarden.org/api/tts", {
         method: "POST",
         headers: { "x-forwarded-for": "203.0.113.10" },
         body: JSON.stringify({
@@ -1643,7 +1642,7 @@ describe("POST /api/tts", () => {
 
     const { POST } = await import("./route");
     const response = await POST(
-      new NextRequest("https://curiogarden.org/api/tts", {
+      await signedTtsRequest("https://curiogarden.org/api/tts", {
         method: "POST",
         headers: { "x-forwarded-for": "203.0.113.10" },
         body: JSON.stringify({
@@ -1683,7 +1682,7 @@ describe("POST /api/tts", () => {
 
     const { POST } = await import("./route");
     const response = await POST(
-      new NextRequest("https://curiogarden.org/api/tts", {
+      await signedTtsRequest("https://curiogarden.org/api/tts", {
         method: "POST",
         headers: { "x-forwarded-for": "203.0.113.10" },
         body: JSON.stringify({
@@ -1711,7 +1710,7 @@ describe("POST /api/tts", () => {
 
     const { POST } = await import("./route");
     const response = await POST(
-      new NextRequest("https://curiogarden.org/api/tts", {
+      await signedTtsRequest("https://curiogarden.org/api/tts", {
         method: "POST",
         headers: {
           ...(await getTtsQuotaBypassHeaders("https://curiogarden.org")),
@@ -1753,7 +1752,7 @@ describe("POST /api/tts", () => {
 
     const { POST } = await import("./route");
     const response = await POST(
-      new NextRequest("https://curiogarden.org/api/tts", {
+      await signedTtsRequest("https://curiogarden.org/api/tts", {
         method: "POST",
         headers: {
           "x-curio-tts-quota-bypass": "wrong-secret",
@@ -1785,7 +1784,7 @@ describe("POST /api/tts", () => {
 
     const { POST } = await import("./route");
     const response = await POST(
-      new NextRequest("https://curiogarden.org/api/tts", {
+      await signedTtsRequest("https://curiogarden.org/api/tts", {
         method: "POST",
         body: JSON.stringify({
           text: "This article section text is comfortably long enough.",
@@ -1812,7 +1811,7 @@ describe("POST /api/tts", () => {
 
     const { POST } = await import("./route");
     const response = await POST(
-      new NextRequest("https://curiogarden.org/api/tts", {
+      await signedTtsRequest("https://curiogarden.org/api/tts", {
         method: "POST",
         body: JSON.stringify({
           text: "This article section text is comfortably long enough.",
@@ -1823,7 +1822,7 @@ describe("POST /api/tts", () => {
 
     expect(response.status).toBe(500);
     await expect(response.json()).resolves.toEqual({
-      error: "OPENAI_API_KEY is required for OpenAI TTS",
+      error: "Audio generation failed",
     });
     await vi.waitFor(() =>
       expect(recordProviderAttempt).toHaveBeenCalledTimes(1),
@@ -1855,7 +1854,7 @@ describe("POST /api/tts", () => {
 
     const { POST } = await import("./route");
     const response = await POST(
-      new NextRequest("https://curiogarden.org/api/tts", {
+      await signedTtsRequest("https://curiogarden.org/api/tts", {
         method: "POST",
         body: JSON.stringify({
           text: "This Edge narration remains available during ledger failure.",
@@ -1878,7 +1877,7 @@ describe("POST /api/tts", () => {
 
     const { POST } = await import("./route");
     const response = await POST(
-      new NextRequest("https://curiogarden.org/api/tts", {
+      await signedTtsRequest("https://curiogarden.org/api/tts", {
         method: "POST",
         body: JSON.stringify({
           text: "This article section text is comfortably long enough.",
@@ -1889,7 +1888,7 @@ describe("POST /api/tts", () => {
 
     expect(response.status).toBe(400);
     await expect(response.json()).resolves.toEqual({
-      error: "Unsupported OpenAI TTS voice: en-US-AriaNeural",
+      error: "Unsupported OpenAI TTS voice.",
     });
   });
 });
