@@ -1,5 +1,6 @@
 import {
   type MutationCtx,
+  type QueryCtx,
   action,
   internalAction,
   internalMutation,
@@ -9,15 +10,15 @@ import {
 } from "./_generated/server";
 import type { Id } from "./_generated/dataModel";
 import { api, internal } from "./_generated/api";
-import { v } from "convex/values";
-import { getAuthenticatedViewerTokenIdentifier } from "./bookmarks";
+import { ConvexError, v } from "convex/values";
 import {
+  ARTICLE_AUDIO_TTS_METADATA,
   getArticleAudioSections,
   type ArticleAudioSource,
 } from "./lib/articleAudioPipeline";
 import { processViewerPlaylistEpisodeForCtx } from "./lib/personalPlaylistWorker";
 import { buildArticleNarrationHash } from "../lib/section-narration";
-import { isTtsMetadataValid, type TtsMetadata } from "../lib/tts-profile";
+import { doesTtsMetadataMatch, type TtsMetadata } from "../lib/tts-profile";
 import { verifyPersonalFeedMediaReadAttestation } from "../lib/personal-feed-media-attestation";
 import {
   assertViewerAccountActiveForCtx,
@@ -29,6 +30,10 @@ import {
   registerAccountOwnedStorageForCtx,
 } from "./lib/accountOwnedStorage";
 import {
+  PERSONAL_PLAYLIST_LEASE_MS,
+  PLAYLIST_ARIA_LEASE_PREFIX,
+  hasActiveEpisodeLease,
+  isReservedPlaylistUploadForCtx,
   completeViewerPlaylistEpisodeForCtx,
   ensureViewerPersonalPodcastFeedForCtx,
   failViewerPlaylistEpisodeForCtx,
@@ -88,31 +93,65 @@ const serverAttestationValidator = v.object({
 const assertRequestedTtsMetadataValid = (
   metadata: TtsMetadata | undefined,
 ): void => {
-  if (metadata && !isTtsMetadataValid(metadata)) {
-    throw new Error("Invalid TTS profile identity.");
-  }
-  if (metadata && metadata.provider !== "openai") {
-    throw new Error(
-      "Personal Playlist requires an OpenAI TTS profile identity.",
+  if (metadata && !doesTtsMetadataMatch(metadata, ARTICLE_AUDIO_TTS_METADATA)) {
+    throw new ConvexError(
+      "The Personal Playlist voice has changed. Refresh the page and try again.",
     );
   }
 };
 
+// Scope live queries to the signed-in reader during account transitions.
+// Only Convex supplies the owner. Older clients do not send this check.
+const viewerArgs = { expectedUserId: v.optional(v.string()) };
+
+type PlaylistViewerCtx = Pick<QueryCtx, "auth" | "db"> | Pick<QueryCtx, "auth">;
+
+const getPlaylistViewer = async (
+  ctx: PlaylistViewerCtx,
+  expectedUserId?: string,
+) => {
+  const identity = await ctx.auth.getUserIdentity();
+  if (!identity) throw new Error("Unauthorized");
+  if (expectedUserId !== undefined && identity.subject !== expectedUserId)
+    return null;
+  // Actions enforce this through assertViewerPlaylistAccountActiveInternal.
+  if ("db" in ctx)
+    await assertViewerAccountActiveForCtx(ctx, identity.tokenIdentifier);
+  return identity.tokenIdentifier;
+};
+
+const requirePlaylistViewer = async (
+  ctx: PlaylistViewerCtx,
+  expectedUserId?: string,
+) => {
+  const viewer = await getPlaylistViewer(ctx, expectedUserId);
+  if (!viewer)
+    throw new ConvexError(
+      "Your playlist account has changed. Refresh the page and try again.",
+    );
+  return viewer;
+};
+
 export const getViewerFeedState = query({
-  args: {},
-  async handler(ctx) {
-    const viewerTokenIdentifier =
-      await getAuthenticatedViewerTokenIdentifier(ctx);
+  args: viewerArgs,
+  async handler(ctx, args) {
+    const viewerTokenIdentifier = await getPlaylistViewer(
+      ctx,
+      args.expectedUserId,
+    );
+    if (!viewerTokenIdentifier) return getViewerPersonalFeedState(null);
     const feed = await getViewerFeedRecord(ctx, viewerTokenIdentifier);
     return getViewerPersonalFeedState(feed);
   },
 });
 
 export const rotateViewerFeedToken = mutation({
-  args: {},
-  async handler(ctx) {
-    const viewerTokenIdentifier =
-      await getAuthenticatedViewerTokenIdentifier(ctx);
+  args: viewerArgs,
+  async handler(ctx, args) {
+    const viewerTokenIdentifier = await requirePlaylistViewer(
+      ctx,
+      args.expectedUserId,
+    );
     return await rotateViewerPersonalPodcastFeedForCtx(
       ctx,
       viewerTokenIdentifier,
@@ -121,10 +160,12 @@ export const rotateViewerFeedToken = mutation({
 });
 
 export const revokeViewerFeedToken = mutation({
-  args: {},
-  async handler(ctx) {
-    const viewerTokenIdentifier =
-      await getAuthenticatedViewerTokenIdentifier(ctx);
+  args: viewerArgs,
+  async handler(ctx, args) {
+    const viewerTokenIdentifier = await requirePlaylistViewer(
+      ctx,
+      args.expectedUserId,
+    );
     return await revokeViewerPersonalPodcastFeedForCtx(
       ctx,
       viewerTokenIdentifier,
@@ -133,16 +174,20 @@ export const revokeViewerFeedToken = mutation({
 });
 
 export const listViewerPlaylistEpisodes = query({
-  args: {},
-  async handler(ctx) {
-    const viewerTokenIdentifier =
-      await getAuthenticatedViewerTokenIdentifier(ctx);
+  args: viewerArgs,
+  async handler(ctx, args) {
+    const viewerTokenIdentifier = await getPlaylistViewer(
+      ctx,
+      args.expectedUserId,
+    );
+    if (!viewerTokenIdentifier) return [];
     return await listViewerPlaylistEpisodesForCtx(ctx, viewerTokenIdentifier);
   },
 });
 
 export const addViewerPlaylistEpisodeBySlug = action({
   args: {
+    ...viewerArgs,
     slug: v.string(),
     ttsMetadata: v.optional(ttsMetadataValidator),
     // Accepted only so stale pre-deploy clients continue to validate. The
@@ -151,13 +196,12 @@ export const addViewerPlaylistEpisodeBySlug = action({
   },
   async handler(ctx, args): Promise<UpsertViewerPlaylistEpisodeResult> {
     void args.baseUrl;
-    const identity = await ctx.auth.getUserIdentity();
-    if (!identity) {
-      throw new Error("Unauthorized");
-    }
+    const viewerTokenIdentifier = await requirePlaylistViewer(
+      ctx,
+      args.expectedUserId,
+    );
     assertRequestedTtsMetadataValid(args.ttsMetadata);
 
-    const viewerTokenIdentifier = identity.tokenIdentifier;
     await ctx.runQuery(
       internal.personalPlaylist.assertViewerPlaylistAccountActiveInternal,
       { viewerTokenIdentifier },
@@ -182,7 +226,6 @@ export const addViewerPlaylistEpisodeBySlug = action({
         imageUrl: article.thumbnailUrl,
         sectionCount: getArticleAudioSections(article).length,
         narrationHash: buildArticleNarrationHash(article),
-        requestedTtsMetadata: args.ttsMetadata,
       },
     );
   },
@@ -190,12 +233,15 @@ export const addViewerPlaylistEpisodeBySlug = action({
 
 export const moveViewerPlaylistEpisode = mutation({
   args: {
+    ...viewerArgs,
     episodeId: v.id("personalPlaylistEpisodes"),
     direction: moveDirectionValidator,
   },
   async handler(ctx, args) {
-    const viewerTokenIdentifier =
-      await getAuthenticatedViewerTokenIdentifier(ctx);
+    const viewerTokenIdentifier = await requirePlaylistViewer(
+      ctx,
+      args.expectedUserId,
+    );
     const { wakeEpisodeId, ...result } = await moveViewerPlaylistEpisodeForCtx(
       ctx,
       { ...args, viewerTokenIdentifier },
@@ -207,11 +253,14 @@ export const moveViewerPlaylistEpisode = mutation({
 
 export const removeViewerPlaylistEpisode = mutation({
   args: {
+    ...viewerArgs,
     episodeId: v.id("personalPlaylistEpisodes"),
   },
   async handler(ctx, args) {
-    const viewerTokenIdentifier =
-      await getAuthenticatedViewerTokenIdentifier(ctx);
+    const viewerTokenIdentifier = await requirePlaylistViewer(
+      ctx,
+      args.expectedUserId,
+    );
     const { wakeEpisodeId, ...result } =
       await removeViewerPlaylistEpisodeForCtx(ctx, {
         viewerTokenIdentifier,
@@ -224,6 +273,7 @@ export const removeViewerPlaylistEpisode = mutation({
 
 export const retryViewerPlaylistEpisode = mutation({
   args: {
+    ...viewerArgs,
     episodeId: v.id("personalPlaylistEpisodes"),
     ttsMetadata: v.optional(ttsMetadataValidator),
     // Accepted only so stale pre-deploy clients continue to validate. The
@@ -232,13 +282,14 @@ export const retryViewerPlaylistEpisode = mutation({
   },
   async handler(ctx, args) {
     void args.baseUrl;
-    const viewerTokenIdentifier =
-      await getAuthenticatedViewerTokenIdentifier(ctx);
+    const viewerTokenIdentifier = await requirePlaylistViewer(
+      ctx,
+      args.expectedUserId,
+    );
     assertRequestedTtsMetadataValid(args.ttsMetadata);
     const result = await retryViewerPlaylistEpisodeForCtx(ctx, {
       viewerTokenIdentifier,
       episodeId: args.episodeId,
-      requestedTtsMetadata: args.ttsMetadata,
     });
 
     if (result.queued) await schedulePlaylistEpisode(ctx, args.episodeId);
@@ -327,6 +378,7 @@ export const upsertViewerPlaylistEpisodeInternal = internalMutation({
     requestedTtsMetadata: v.optional(ttsMetadataValidator),
   },
   async handler(ctx, args) {
+    assertRequestedTtsMetadataValid(args.requestedTtsMetadata);
     const result = await upsertViewerPlaylistEpisodeForCtx(ctx, args);
     if (result.shouldSchedule) {
       await schedulePlaylistEpisode(ctx, result.episodeId);
@@ -375,16 +427,77 @@ export const getNextQueuedEpisodeForViewerInternal = internalQuery({
   },
 });
 
+// Invoke with {} at cutover. The periodic pass covers dropped actions and
+// workers that die after extending a lease beyond the initial watchdog.
+export const recoverPersonalPlaylistEpisodes = internalMutation({
+  args: {
+    status: v.optional(v.union(v.literal("queued"), v.literal("running"))),
+    cursor: v.optional(v.string()),
+  },
+  async handler(ctx, { status = "queued", cursor }) {
+    const now = Date.now();
+    const page = await ctx.db
+      .query("personalPlaylistEpisodes")
+      .withIndex("by_recovery", (q) => {
+        const active = q.eq("status", status).eq("removedAt", undefined);
+        return status === "running"
+          ? active.lte("leaseExpiresAt", now)
+          : active;
+      })
+      .paginate({ numItems: 32, cursor: cursor ?? null });
+
+    let scheduled = 0;
+    for (const episode of page.page) {
+      const head = await getNextQueuedEpisodeForViewerForCtx(ctx, episode);
+      if (head?._id !== episode._id) continue;
+      if (episode.recoveryWorkerId) {
+        const worker = await ctx.db.system.get(
+          "_scheduled_functions",
+          episode.recoveryWorkerId,
+        );
+        if (
+          worker?.state.kind === "pending" ||
+          worker?.state.kind === "inProgress"
+        )
+          continue;
+      }
+      const recoveryWorkerId = await schedulePlaylistEpisode(ctx, episode._id);
+      await ctx.db.patch(episode._id, { recoveryWorkerId });
+      scheduled++;
+    }
+    if (!page.isDone || status === "queued") {
+      await ctx.scheduler.runAfter(
+        0,
+        internal.personalPlaylist.recoverPersonalPlaylistEpisodes,
+        page.isDone
+          ? { status: "running" }
+          : { status, cursor: page.continueCursor },
+      );
+    }
+    return { scanned: page.page.length, scheduled };
+  },
+});
+
 export const markViewerPlaylistEpisodeRunningInternal = internalMutation({
   args: {
     episodeId: v.id("personalPlaylistEpisodes"),
     owner: v.string(),
   },
   async handler(ctx, args) {
-    const { wakeEpisodeId, ...claim } =
-      await markViewerPlaylistEpisodeRunningForCtx(ctx, args);
-    // The new head may have already yielded to this worker before a reorder.
-    if (wakeEpisodeId) await schedulePlaylistEpisode(ctx, wakeEpisodeId);
+    const claim = await markViewerPlaylistEpisodeRunningForCtx(ctx, args);
+    if (!claim.claimed) {
+      // The new head may have yielded to this worker before a reorder.
+      if ("wakeEpisodeId" in claim && claim.wakeEpisodeId) {
+        await schedulePlaylistEpisode(ctx, claim.wakeEpisodeId);
+      }
+      return { claimed: false as const, viewerTokenIdentifier: null };
+    }
+    // A killed action may never reach its catch block.
+    await ctx.scheduler.runAfter(
+      PERSONAL_PLAYLIST_LEASE_MS + 1_000,
+      internal.personalPlaylist.processViewerPlaylistEpisode,
+      { episodeId: args.episodeId },
+    );
     return claim;
   },
 });
@@ -397,7 +510,7 @@ export const completeViewerPlaylistEpisodeInternal = internalMutation({
     durationSeconds: v.number(),
     byteLength: v.number(),
     ttsCacheKey: v.string(),
-    provider: v.string(),
+    provider: v.union(v.literal("edge"), v.literal("openai")),
     model: v.string(),
     voiceId: v.string(),
     promptVersion: v.string(),
@@ -406,7 +519,10 @@ export const completeViewerPlaylistEpisodeInternal = internalMutation({
     viewerTokenIdentifier: v.optional(v.string()),
   },
   async handler(ctx, args) {
-    return await completeViewerPlaylistEpisodeForCtx(ctx, args);
+    const { wakeEpisodeId, ...result } =
+      await completeViewerPlaylistEpisodeForCtx(ctx, args);
+    if (wakeEpisodeId) await schedulePlaylistEpisode(ctx, wakeEpisodeId);
+    return result;
   },
 });
 
@@ -419,16 +535,14 @@ export const registerViewerPlaylistEpisodeStorageInternal = internalMutation({
   },
   async handler(ctx, args) {
     const episode = await ctx.db.get(args.episodeId);
-    const now = Date.now();
+    if (await isReservedPlaylistUploadForCtx(ctx, episode, args)) {
+      return { registered: false };
+    }
     if (
-      !episode ||
-      episode.removedAt != null ||
-      episode.viewerTokenIdentifier !== args.viewerTokenIdentifier ||
-      episode.status !== "running" ||
-      episode.leaseOwner !== args.owner ||
-      (episode.leaseExpiresAt ?? 0) <= now
+      !hasActiveEpisodeLease(episode, args.owner, Date.now()) ||
+      !(await hasAccountOwnedAudioStorageMarkerForCtx(ctx, args.storageId))
     ) {
-      if (episode?.storageId !== args.storageId) {
+      if (await ctx.db.system.get("_storage", args.storageId)) {
         await deleteAccountOwnedStorageForCtx(
           ctx,
           args.storageId,
@@ -438,20 +552,14 @@ export const registerViewerPlaylistEpisodeStorageInternal = internalMutation({
       return { registered: false };
     }
 
-    if (!(await hasAccountOwnedAudioStorageMarkerForCtx(ctx, args.storageId))) {
-      await deleteAccountOwnedStorageForCtx(
-        ctx,
-        args.storageId,
-        args.viewerTokenIdentifier,
-      );
-      return { registered: false };
-    }
-
     return await registerAccountOwnedStorageForCtx(ctx, {
       viewerTokenIdentifier: args.viewerTokenIdentifier,
       storageId: args.storageId,
       kind: "personal_playlist_episode",
       parentId: String(args.episodeId),
+      playlistLeaseOwner: args.owner.startsWith(PLAYLIST_ARIA_LEASE_PREFIX)
+        ? args.owner
+        : undefined,
     });
   },
 });
@@ -461,6 +569,7 @@ export const discardViewerPlaylistEpisodeStorageInternal = internalMutation({
     episodeId: v.id("personalPlaylistEpisodes"),
     viewerTokenIdentifier: v.string(),
     storageId: v.id("_storage"),
+    owner: v.optional(v.string()),
   },
   async handler(ctx, args) {
     const episode = await ctx.db.get(args.episodeId);
@@ -470,15 +579,17 @@ export const discardViewerPlaylistEpisodeStorageInternal = internalMutation({
     ) {
       return { discarded: false, referenced: false };
     }
-    if (episode?.storageId === args.storageId) {
+    if (await isReservedPlaylistUploadForCtx(ctx, episode, args)) {
       return { discarded: false, referenced: true };
     }
 
-    await deleteAccountOwnedStorageForCtx(
-      ctx,
-      args.storageId,
-      args.viewerTokenIdentifier,
-    );
+    if (await ctx.db.system.get("_storage", args.storageId)) {
+      await deleteAccountOwnedStorageForCtx(
+        ctx,
+        args.storageId,
+        args.viewerTokenIdentifier,
+      );
+    }
     return { discarded: true, referenced: false };
   },
 });
@@ -490,7 +601,12 @@ export const failViewerPlaylistEpisodeInternal = internalMutation({
     lastError: v.string(),
   },
   async handler(ctx, args) {
-    return await failViewerPlaylistEpisodeForCtx(ctx, args);
+    const { wakeEpisodeId, ...result } = await failViewerPlaylistEpisodeForCtx(
+      ctx,
+      args,
+    );
+    if (wakeEpisodeId) await schedulePlaylistEpisode(ctx, wakeEpisodeId);
+    return result;
   },
 });
 

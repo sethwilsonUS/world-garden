@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { type Id } from "./_generated/dataModel";
 import { type TtsMetadata } from "../lib/tts-profile";
+import { buildArticleNarrationHash } from "../lib/section-narration";
 import {
   addViewerPlaylistEpisodeBySlug,
   discardViewerPlaylistEpisodeStorageInternal,
@@ -87,6 +88,8 @@ type AccountOwnedStorageDoc = {
 };
 
 type ArticleDoc = {
+  title?: string;
+  summary?: string;
   _id: Id<"articles">;
   revisionId: string;
 };
@@ -240,7 +243,9 @@ const markViewerPlaylistEpisodeRunningForCtx = (
 
 const updateViewerPlaylistEpisodeProgressForCtx = (
   ctx: unknown,
-  args: Parameters<typeof updateViewerPlaylistEpisodeProgressForCtxSignature>[1],
+  args: Parameters<
+    typeof updateViewerPlaylistEpisodeProgressForCtxSignature
+  >[1],
 ): ReturnType<typeof updateViewerPlaylistEpisodeProgressForCtxSignature> =>
   invokeRegistered(updateViewerPlaylistEpisodeProgressForTest, ctx, args);
 
@@ -310,6 +315,8 @@ const createCtx = (seed?: {
         tableName:
           | "personalPodcastFeeds"
           | "personalPlaylistEpisodes"
+          | "sectionAudio"
+          | "articleAudioExports"
           | "accountDeletionRequests"
           | "accountOwnedStorage",
       ) => ({
@@ -327,6 +334,12 @@ const createCtx = (seed?: {
             },
           };
           apply(builder);
+          if (
+            tableName === "sectionAudio" ||
+            tableName === "articleAudioExports"
+          ) {
+            return { first: async () => null };
+          }
           if (tableName === "accountDeletionRequests") {
             const viewerTokenIdentifier = filters.find(
               ([field]) => field === "viewerTokenIdentifier",
@@ -449,17 +462,17 @@ describe("personal playlist data helpers", () => {
     model: "edge-tts",
     voiceId: "en-US-AriaNeural",
     promptVersion: "edge-default",
-    ttsNormVersion: "ttsNorm:2",
-    ttsCacheKey: "tts:edge:edge-tts:en-US-AriaNeural:edge-default:ttsNorm:2",
+    ttsNormVersion: "ttsNorm:3",
+    ttsCacheKey: "tts:edge:edge-tts:en-US-AriaNeural:edge-default:ttsNorm:3",
   } satisfies TtsMetadata;
-  const refreshedTtsMetadata = {
+  const historicalTtsMetadata = {
     provider: "openai" as const,
     model: "gpt-4o-mini-tts",
     voiceId: "cedar",
     promptVersion: "curio-warm-narrator-v2",
-    ttsNormVersion: "ttsNorm:2",
+    ttsNormVersion: "ttsNorm:3",
     ttsCacheKey:
-      "tts:openai:gpt-4o-mini-tts:cedar:curio-warm-narrator-v2:ttsNorm:2",
+      "tts:openai:gpt-4o-mini-tts:cedar:curio-warm-narrator-v2:ttsNorm:3",
   } satisfies TtsMetadata;
   beforeEach(() => {
     vi.useFakeTimers();
@@ -532,7 +545,6 @@ describe("personal playlist data helpers", () => {
       imageUrl: "https://images.example.com/mars.jpg",
       sectionCount: 4,
       narrationHash,
-      requestedTtsMetadata,
     });
 
     expect(result.added).toBe(true);
@@ -601,16 +613,12 @@ describe("personal playlist data helpers", () => {
     const activeState = requireViewerPersonalFeedState(
       await invokeRegistered(getViewerFeedState, ctx, {}),
     );
-    const oldPublicFeed = await invokeRegistered(
-      getFeedEpisodesByToken,
-      ctx,
-      { feedToken: oldFeedToken },
-    );
-    const newPublicFeed = await invokeRegistered(
-      getFeedEpisodesByToken,
-      ctx,
-      { feedToken: rotated.feedToken ?? "" },
-    );
+    const oldPublicFeed = await invokeRegistered(getFeedEpisodesByToken, ctx, {
+      feedToken: oldFeedToken,
+    });
+    const newPublicFeed = await invokeRegistered(getFeedEpisodesByToken, ctx, {
+      feedToken: rotated.feedToken ?? "",
+    });
 
     expect(rotated).toMatchObject({ status: "active" });
     expect(rotated.feedToken).toMatch(/^[a-f0-9]{64}$/);
@@ -668,11 +676,9 @@ describe("personal playlist data helpers", () => {
     const viewerState = requireViewerPersonalFeedState(
       await invokeRegistered(getViewerFeedState, ctx, {}),
     );
-    const publicFeed = await invokeRegistered(
-      getFeedEpisodesByToken,
-      ctx,
-      { feedToken: originalFeedToken },
-    );
+    const publicFeed = await invokeRegistered(getFeedEpisodesByToken, ctx, {
+      feedToken: originalFeedToken,
+    });
 
     expect(revoked).toEqual({
       status: "revoked",
@@ -765,11 +771,9 @@ describe("personal playlist data helpers", () => {
       episodes: [readyEpisode, failedEpisode],
     });
 
-    const payload = await invokeRegistered(
-      getFeedEpisodesByToken,
-      ctx,
-      { feedToken },
-    );
+    const payload = await invokeRegistered(getFeedEpisodesByToken, ctx, {
+      feedToken,
+    });
 
     expect(payload).toEqual({
       feed: { updatedAt: 2_500 },
@@ -861,10 +865,14 @@ describe("personal playlist data helpers", () => {
     const identity = { feedToken, episodeId: episode._id };
     const attestation = await createPersonalFeedMediaReadAttestation(identity);
 
-    const resolved = await invokeRegistered(getEpisodeForPersonalFeedServer, ctx, {
-      ...identity,
-      attestation,
-    });
+    const resolved = await invokeRegistered(
+      getEpisodeForPersonalFeedServer,
+      ctx,
+      {
+        ...identity,
+        attestation,
+      },
+    );
 
     expect(resolved).toEqual({
       title: "Mars",
@@ -916,7 +924,7 @@ describe("personal playlist data helpers", () => {
           title: "Mars",
           status: "ready",
           narrationHash,
-          requestedTtsMetadata,
+          requestedTtsMetadata: historicalTtsMetadata,
           storageId: "storage-ready" as Id<"_storage">,
         }),
       ],
@@ -930,7 +938,6 @@ describe("personal playlist data helpers", () => {
       title: "Mars",
       sectionCount: 4,
       narrationHash,
-      requestedTtsMetadata: refreshedTtsMetadata,
     });
 
     expect(result).toMatchObject({
@@ -939,7 +946,7 @@ describe("personal playlist data helpers", () => {
     });
     expect(getEpisodes()[0]).toMatchObject({
       storageId: "storage-ready",
-      requestedTtsMetadata,
+      requestedTtsMetadata: historicalTtsMetadata,
     });
   });
 
@@ -960,7 +967,6 @@ describe("personal playlist data helpers", () => {
     const refreshed = await upsertViewerPlaylistEpisodeForCtx(ctx, {
       ...args,
       narrationHash: "narration-v2",
-      requestedTtsMetadata: refreshedTtsMetadata,
     });
 
     expect(refreshed).toMatchObject({
@@ -972,7 +978,7 @@ describe("personal playlist data helpers", () => {
       narrationHash: "narration-v2",
       status: "queued",
       completedSectionCount: 0,
-      requestedTtsMetadata: refreshedTtsMetadata,
+      requestedTtsMetadata,
     });
   });
 
@@ -1023,7 +1029,6 @@ describe("personal playlist data helpers", () => {
       title: "Mars",
       sectionCount: 4,
       narrationHash: "narration-v2",
-      requestedTtsMetadata,
     });
 
     expect(deleteStorage.mock.calls.map(([id]) => id).sort()).toEqual([
@@ -1055,10 +1060,7 @@ describe("personal playlist data helpers", () => {
     let visible = await listViewerPlaylistEpisodesForCtx(ctx, "user-1");
     expect(visible).toEqual([]);
 
-    const restored = await upsertViewerPlaylistEpisodeForCtx(ctx, {
-      ...args,
-      requestedTtsMetadata: refreshedTtsMetadata,
-    });
+    const restored = await upsertViewerPlaylistEpisodeForCtx(ctx, args);
     visible = await listViewerPlaylistEpisodesForCtx(ctx, "user-1");
 
     expect(restored.episodeId).toBe(first.episodeId);
@@ -1071,7 +1073,7 @@ describe("personal playlist data helpers", () => {
     expect(visible[0]).not.toHaveProperty("requestedTtsMetadata");
   });
 
-  it("preserves a pinned profile when a legacy restore omits metadata", async () => {
+  it("pins a restored episode to Aria even if a previous add used a legacy voice", async () => {
     const { ctx, getEpisodes } = createCtx();
     const args = {
       viewerTokenIdentifier: "user-1",
@@ -1081,24 +1083,16 @@ describe("personal playlist data helpers", () => {
       title: "Mars",
       sectionCount: 4,
       narrationHash,
-      requestedTtsMetadata,
     };
     const first = await upsertViewerPlaylistEpisodeForCtx(ctx, args);
+    await ctx.db.patch(first.episodeId, {
+      requestedTtsMetadata: historicalTtsMetadata,
+    });
     await removeViewerPlaylistEpisodeForCtx(ctx, {
       viewerTokenIdentifier: "user-1",
       episodeId: first.episodeId,
     });
-    const legacyArgs = {
-      viewerTokenIdentifier: args.viewerTokenIdentifier,
-      articleId: args.articleId,
-      wikiPageId: args.wikiPageId,
-      slug: args.slug,
-      title: args.title,
-      sectionCount: args.sectionCount,
-      narrationHash: args.narrationHash,
-    };
-
-    await upsertViewerPlaylistEpisodeForCtx(ctx, legacyArgs);
+    await upsertViewerPlaylistEpisodeForCtx(ctx, args);
 
     expect(getEpisodes()[0].requestedTtsMetadata).toEqual(requestedTtsMetadata);
   });
@@ -1214,6 +1208,14 @@ describe("personal playlist data helpers", () => {
     const targetId =
       "personalPlaylistEpisodes-2" as Id<"personalPlaylistEpisodes">;
     const { ctx, getEpisodes } = createCtx({
+      articles: [
+        {
+          _id: "article-1" as Id<"articles">,
+          title: "Mars",
+          revisionId: "1",
+          summary: "Mars is a planet.",
+        },
+      ],
       episodes: [
         buildEpisode({
           _id: headId,
@@ -1237,30 +1239,33 @@ describe("personal playlist data helpers", () => {
     await expect(
       markViewerPlaylistEpisodeRunningForCtx(ctx, {
         episodeId: targetId,
-        owner: "worker-b",
+        owner: "aria:worker-b",
       }),
-    ).resolves.toEqual({ claimed: false, viewerTokenIdentifier: "user-1" });
+    ).resolves.toEqual({ claimed: false, viewerTokenIdentifier: null });
 
     vi.advanceTimersByTime(30_001);
     await expect(
       markViewerPlaylistEpisodeRunningForCtx(ctx, {
         episodeId: targetId,
-        owner: "worker-b",
+        owner: "aria:worker-b",
       }),
     ).resolves.toMatchObject({ claimed: false, wakeEpisodeId: headId });
     await expect(
       markViewerPlaylistEpisodeRunningForCtx(ctx, {
         episodeId: headId,
-        owner: "worker-b",
+        owner: "aria:worker-b",
       }),
-    ).resolves.toEqual({ claimed: true, viewerTokenIdentifier: "user-1" });
+    ).resolves.toMatchObject({
+      claimed: true,
+      viewerTokenIdentifier: "user-1",
+    });
 
     expect(
       getEpisodes().find((episode) => episode._id === headId),
     ).toMatchObject({
       status: "running",
       stage: "rendering_audio",
-      leaseOwner: "worker-b",
+      leaseOwner: "aria:worker-b",
       leaseExpiresAt: Date.now() + 8 * 60 * 1_000,
     });
   });
@@ -1295,6 +1300,7 @@ describe("personal playlist data helpers", () => {
         episodeId,
         owner: "worker-a",
         storageId: "late-upload" as Id<"_storage">,
+        viewerTokenIdentifier: "user-1",
         durationSeconds: 120,
         byteLength: 12_000,
         ttsCacheKey: "voice-a",
@@ -1312,7 +1318,7 @@ describe("personal playlist data helpers", () => {
     expect(getEpisodes()[0]).not.toHaveProperty("storageId");
   });
 
-  it("rejects duplicate completion after deletion starts and removes its ledgered blob", async () => {
+  it("rejects duplicate completion after deletion starts and leaves the published blob to account erasure", async () => {
     const episodeId =
       "personalPlaylistEpisodes-1" as Id<"personalPlaylistEpisodes">;
     const storageId = "ready-storage" as Id<"_storage">;
@@ -1359,8 +1365,8 @@ describe("personal playlist data helpers", () => {
       }),
     ).resolves.toEqual({ completed: false });
 
-    expect(deleteStorage).toHaveBeenCalledWith(storageId);
-    expect(getOwnedStorage()).toEqual([]);
+    expect(deleteStorage).not.toHaveBeenCalled();
+    expect(getOwnedStorage()).toHaveLength(1);
   });
 
   it("binds combined-upload registration to the current unexpired lease", async () => {
@@ -1490,6 +1496,14 @@ describe("personal playlist data helpers", () => {
     const episodeId =
       "personalPlaylistEpisodes-1" as Id<"personalPlaylistEpisodes">;
     const { ctx, getEpisodes } = createCtx({
+      articles: [
+        {
+          _id: "article-1" as Id<"articles">,
+          title: "Mars",
+          revisionId: "1",
+          summary: "Mars is a planet.",
+        },
+      ],
       episodes: [
         buildEpisode({
           _id: episodeId,
@@ -1507,23 +1521,26 @@ describe("personal playlist data helpers", () => {
     await expect(
       markViewerPlaylistEpisodeRunningForCtx(ctx, {
         episodeId,
-        owner: "worker-b",
+        owner: "aria:worker-b",
       }),
-    ).resolves.toEqual({ claimed: false, viewerTokenIdentifier: "user-1" });
+    ).resolves.toEqual({ claimed: false, viewerTokenIdentifier: null });
 
     vi.advanceTimersByTime(30_001);
     await expect(
       markViewerPlaylistEpisodeRunningForCtx(ctx, {
         episodeId,
-        owner: "worker-b",
+        owner: "aria:worker-b",
       }),
-    ).resolves.toEqual({ claimed: true, viewerTokenIdentifier: "user-1" });
+    ).resolves.toMatchObject({
+      claimed: true,
+      viewerTokenIdentifier: "user-1",
+    });
     await expect(
       updateViewerPlaylistEpisodeProgressForCtx(ctx, {
         episodeId,
         owner: "worker-a",
         completedSectionCount: 1,
-        sectionCount: 2,
+        sectionCount: 1,
         stage: "packaging",
       }),
     ).resolves.toEqual({ updated: false });
@@ -1554,15 +1571,15 @@ describe("personal playlist data helpers", () => {
     await expect(
       updateViewerPlaylistEpisodeProgressForCtx(ctx, {
         episodeId,
-        owner: "worker-b",
+        owner: "aria:worker-b",
         completedSectionCount: 1,
-        sectionCount: 2,
+        sectionCount: 1,
         stage: "packaging",
       }),
     ).resolves.toEqual({ updated: true });
     expect(getEpisodes()[0]).toMatchObject({
       status: "running",
-      leaseOwner: "worker-b",
+      leaseOwner: "aria:worker-b",
       leaseExpiresAt: Date.now() + PERSONAL_PLAYLIST_LEASE_MS,
     });
   });
@@ -1636,7 +1653,6 @@ describe("personal playlist data helpers", () => {
       retryViewerPlaylistEpisodeForCtx(ctx, {
         viewerTokenIdentifier: "user-1",
         episodeId,
-        requestedTtsMetadata: refreshedTtsMetadata,
       }),
     ).resolves.toEqual({ queued: true });
     expect(getEpisodes()[0]).toMatchObject({
@@ -1644,14 +1660,22 @@ describe("personal playlist data helpers", () => {
       stage: "queued",
       completedSectionCount: 0,
       lastError: undefined,
-      requestedTtsMetadata: refreshedTtsMetadata,
+      requestedTtsMetadata,
     });
   });
+
+  const source = {
+    _id: "article-1" as Id<"articles">,
+    title: "Mars",
+    revisionId: "1",
+    summary: "Mars is a planet.",
+  };
 
   it("completes only for the lease owner and records the generated audio variant", async () => {
     const episodeId =
       "personalPlaylistEpisodes-1" as Id<"personalPlaylistEpisodes">;
     const { ctx, getEpisodes } = createCtx({
+      articles: [source],
       episodes: [
         buildEpisode({
           _id: episodeId,
@@ -1660,8 +1684,9 @@ describe("personal playlist data helpers", () => {
           title: "Mars",
           status: "running",
           stage: "packaging",
-          sectionCount: 4,
-          completedSectionCount: 3,
+          sectionCount: 1,
+          completedSectionCount: 1,
+
           leaseOwner: "worker-a",
           leaseExpiresAt: Date.now() + 60_000,
         }),
@@ -1671,14 +1696,10 @@ describe("personal playlist data helpers", () => {
       episodeId,
       storageId: "storage-1" as Id<"_storage">,
       durationSeconds: 120,
-      byteLength: 12_000,
-      ttsCacheKey: "tts-key",
-      provider: "edge",
-      model: "edge-tts",
-      voiceId: "voice-1",
-      promptVersion: "prompt-1",
-      ttsNormVersion: "norm-1",
-      narrationHash,
+      byteLength: 1,
+      viewerTokenIdentifier: "user-1",
+      ...requestedTtsMetadata,
+      narrationHash: buildArticleNarrationHash(source),
     };
 
     await expect(
@@ -1699,13 +1720,13 @@ describe("personal playlist data helpers", () => {
       stage: undefined,
       storageId: "storage-1",
       durationSeconds: 120,
-      completedSectionCount: 4,
+      completedSectionCount: 1,
       leaseOwner: undefined,
     });
     expect(getEpisodes()[0].audioVariants).toEqual([
       expect.objectContaining({
         storageId: "storage-1",
-        ttsCacheKey: "tts-key",
+        ttsCacheKey: requestedTtsMetadata.ttsCacheKey,
       }),
     ]);
   });
@@ -1714,6 +1735,7 @@ describe("personal playlist data helpers", () => {
     const episodeId =
       "personalPlaylistEpisodes-1" as Id<"personalPlaylistEpisodes">;
     const { ctx, deleteStorage, getEpisodes } = createCtx({
+      articles: [source],
       episodes: [
         buildEpisode({
           _id: episodeId,
@@ -1722,18 +1744,15 @@ describe("personal playlist data helpers", () => {
           title: "Mars",
           status: "running",
           stage: "packaging",
+          sectionCount: 1,
+          completedSectionCount: 1,
           leaseOwner: "worker-a",
           leaseExpiresAt: Date.now() + 60_000,
           storageId: "voice-a-old" as Id<"_storage">,
           audioVariants: [
             {
               storageId: "voice-a-old",
-              ttsCacheKey: "voice-a",
-              provider: "openai",
-              model: "gpt-4o-mini-tts",
-              voiceId: "sage",
-              promptVersion: "v1",
-              ttsNormVersion: "v1",
+              ...historicalTtsMetadata,
               createdAt: 1,
             },
             {
@@ -1757,14 +1776,10 @@ describe("personal playlist data helpers", () => {
         owner: "worker-a",
         storageId: "voice-a-new" as Id<"_storage">,
         durationSeconds: 120,
-        byteLength: 12_000,
-        ttsCacheKey: "voice-a",
-        provider: "openai",
-        model: "gpt-4o-mini-tts",
-        voiceId: "sage",
-        promptVersion: "v1",
-        ttsNormVersion: "v1",
-        narrationHash,
+        byteLength: 1,
+        viewerTokenIdentifier: "user-1",
+        ...historicalTtsMetadata,
+        narrationHash: buildArticleNarrationHash(source),
       }),
     ).resolves.toEqual({ completed: true });
 

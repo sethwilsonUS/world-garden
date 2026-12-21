@@ -1,7 +1,17 @@
 import { ConvexError } from "convex/values";
 import type { Doc, Id } from "../_generated/dataModel";
 import type { MutationCtx, QueryCtx } from "../_generated/server";
-import type { TtsMetadata } from "../../lib/tts-profile";
+import {
+  ARTICLE_AUDIO_TTS_METADATA,
+  getArticleAudioSections,
+} from "./articleAudioPipeline";
+import { buildArticleNarrationHash } from "../../lib/section-narration";
+import {
+  doesTtsMetadataMatch,
+  isTtsMetadataValid,
+  type TtsMetadata,
+} from "../../lib/tts-profile";
+import { isAccountOwnedAudioStorageContentType } from "../../lib/account-owned-audio-storage";
 import {
   createPersonalFeedToken,
   isValidPersonalFeedToken,
@@ -13,6 +23,7 @@ import {
 } from "./ttsAudioVariants";
 import {
   deleteAccountOwnedStorageForCtx,
+  isPublishedArticleAudioForCtx,
   registerAccountOwnedStorageForCtx,
 } from "./accountOwnedStorage";
 import {
@@ -23,6 +34,7 @@ import {
 export type PersonalPlaylistReadCtx = Pick<QueryCtx, "db" | "storage">;
 export type PersonalPlaylistMutationCtx = Pick<MutationCtx, "db" | "storage">;
 
+export const PLAYLIST_ARIA_LEASE_PREFIX = "aria:";
 export const PERSONAL_PLAYLIST_LEASE_MS = 8 * 60 * 1000;
 export type PersonalPlaylistEpisodeDoc = Omit<
   Doc<"personalPlaylistEpisodes">,
@@ -89,24 +101,6 @@ const VIEWER_PLAYLIST_FAILURE_MESSAGE =
 
 const buildPublishedAt = (baseTimestamp: number, position: number): number =>
   baseTimestamp - position * 60_000;
-
-export const withStorageUrl = async <
-  T extends {
-    storageId?: Id<"_storage">;
-  },
->(
-  ctx: {
-    storage: {
-      getUrl(storageId: Id<"_storage">): Promise<string | null>;
-    };
-  },
-  record: T,
-) => {
-  const audioUrl = record.storageId
-    ? await ctx.storage.getUrl(record.storageId)
-    : null;
-  return { ...record, audioUrl };
-};
 
 const sortEpisodesByQueue = (
   episodes: PersonalPlaylistEpisodeDoc[],
@@ -257,7 +251,7 @@ const assertPlaylistCapacity = (episodes: PersonalPlaylistEpisodeDoc[]) => {
 
 const rewriteActiveViewerQueue = async (
   ctx: PersonalPlaylistMutationCtx,
-  episodes: PersonalPlaylistEpisodeDoc[],
+  episodes: Pick<PersonalPlaylistEpisodeDoc, "_id" | "removedAt">[],
   baseTimestamp = Date.now(),
 ) => {
   const orderedEpisodes = episodes.filter(
@@ -424,7 +418,6 @@ export const upsertViewerPlaylistEpisodeForCtx = async (
     imageUrl?: string;
     sectionCount: number;
     narrationHash: string;
-    requestedTtsMetadata?: TtsMetadata;
   },
 ): Promise<UpsertViewerPlaylistEpisodeResult> => {
   await assertViewerAccountActiveForCtx(ctx, args.viewerTokenIdentifier);
@@ -436,168 +429,96 @@ export const upsertViewerPlaylistEpisodeForCtx = async (
     args.articleId,
     args.slug,
   );
-  const activeEpisodes = await getActiveViewerEpisodes(
-    ctx,
-    args.viewerTokenIdentifier,
-  );
-
-  if (existing && existing.removedAt == null) {
-    const narrationChanged = existing.narrationHash !== args.narrationHash;
-    if (narrationChanged) {
-      if (!isGenerating(existing)) assertPlaylistCapacity(activeEpisodes);
-      await deleteSupersededEpisodeAudioForCtx(ctx, existing);
-    }
-    await ctx.db.patch(existing._id, {
-      articleId: args.articleId,
-      wikiPageId: args.wikiPageId,
-      slug: args.slug,
-      title: args.title,
-      description: args.description,
-      imageUrl: args.imageUrl,
-      sectionCount: args.sectionCount,
-      narrationHash: args.narrationHash,
-      ...(narrationChanged
-        ? {
-            ...(args.requestedTtsMetadata
-              ? { requestedTtsMetadata: args.requestedTtsMetadata }
-              : {}),
-            status: "queued" as const,
-            stage: "queued" as const,
-            completedSectionCount: 0,
-            storageId: undefined,
-            durationSeconds: undefined,
-            byteLength: undefined,
-            audioVariants: undefined,
-            lastError: undefined,
-            leaseOwner: undefined,
-            leaseExpiresAt: undefined,
-          }
-        : {}),
-      updatedAt: now,
-    });
-
+  if (
+    existing?.status === "ready" &&
+    existing.removedAt == null &&
+    existing.narrationHash === args.narrationHash
+  ) {
+    // A duplicate request must not republish an existing recording.
     return {
       episodeId: existing._id,
-      status: narrationChanged ? "queued" : existing.status,
+      status: "ready",
       added: false,
-      shouldSchedule: narrationChanged,
+      shouldSchedule: false,
     };
   }
-
-  assertPlaylistCapacity(activeEpisodes);
-  if (existing) {
-    await deleteSupersededEpisodeAudioForCtx(ctx, existing);
-    await ctx.db.patch(existing._id, {
-      articleId: args.articleId,
-      wikiPageId: args.wikiPageId,
-      slug: args.slug,
-      title: args.title,
-      description: args.description,
-      imageUrl: args.imageUrl,
-      removedAt: undefined,
-      position: activeEpisodes.length,
-      status: "queued",
-      stage: "queued",
-      sectionCount: args.sectionCount,
-      narrationHash: args.narrationHash,
-      ...(args.requestedTtsMetadata
-        ? { requestedTtsMetadata: args.requestedTtsMetadata }
-        : {}),
-      completedSectionCount: 0,
-      storageId: undefined,
-      durationSeconds: undefined,
-      byteLength: undefined,
-      audioVariants: undefined,
-      lastError: undefined,
-      leaseOwner: undefined,
-      leaseExpiresAt: undefined,
-      updatedAt: now,
-    });
-
-    const refreshedEpisodes = [
-      ...activeEpisodes,
-      {
-        ...existing,
-        ...args,
-        removedAt: undefined,
-        position: activeEpisodes.length,
-        status: "queued" as const,
-        stage: "queued" as const,
-        sectionCount: args.sectionCount,
-        completedSectionCount: 0,
-        storageId: undefined,
-        durationSeconds: undefined,
-        byteLength: undefined,
-        lastError: undefined,
-        leaseOwner: undefined,
-        leaseExpiresAt: undefined,
-        updatedAt: now,
-      },
-    ];
-    await rewriteActiveViewerQueue(ctx, refreshedEpisodes, now);
-
-    return {
-      episodeId: existing._id,
-      status: "queued",
-      added: true,
-      shouldSchedule: true,
-    };
-  }
-
-  const episodeId = await ctx.db.insert("personalPlaylistEpisodes", {
-    viewerTokenIdentifier: args.viewerTokenIdentifier,
+  const source = {
     articleId: args.articleId,
     wikiPageId: args.wikiPageId,
     slug: args.slug,
     title: args.title,
     description: args.description,
     imageUrl: args.imageUrl,
-    position: activeEpisodes.length,
-    publishedAt: buildPublishedAt(now, activeEpisodes.length),
-    status: "queued",
-    stage: "queued",
     sectionCount: args.sectionCount,
     narrationHash: args.narrationHash,
-    requestedTtsMetadata: args.requestedTtsMetadata,
-    completedSectionCount: 0,
-    createdAt: now,
-    updatedAt: now,
-  });
-
-  await rewriteActiveViewerQueue(
-    ctx,
-    [
-      ...activeEpisodes,
-      {
-        _id: episodeId,
-        viewerTokenIdentifier: args.viewerTokenIdentifier,
-        articleId: args.articleId,
-        wikiPageId: args.wikiPageId,
-        slug: args.slug,
-        title: args.title,
-        description: args.description,
-        imageUrl: args.imageUrl,
-        position: activeEpisodes.length,
-        publishedAt: buildPublishedAt(now, activeEpisodes.length),
-        status: "queued",
-        stage: "queued" as const,
-        sectionCount: args.sectionCount,
-        narrationHash: args.narrationHash,
-        requestedTtsMetadata: args.requestedTtsMetadata,
-        completedSectionCount: 0,
-        createdAt: now,
-        updatedAt: now,
-      },
-    ],
-    now,
-  );
-
-  return {
-    episodeId,
-    status: "queued" as const,
-    added: true,
-    shouldSchedule: true,
   };
+  const active = existing && existing.removedAt == null;
+  if (active && existing.narrationHash === args.narrationHash) {
+    await ctx.db.patch(existing._id, { ...source, updatedAt: now });
+    return {
+      episodeId: existing._id,
+      status: existing.status,
+      added: false,
+      shouldSchedule: false,
+    };
+  }
+
+  const activeEpisodes = await getActiveViewerEpisodes(
+    ctx,
+    args.viewerTokenIdentifier,
+  );
+  if (!active || !isGenerating(existing))
+    assertPlaylistCapacity(activeEpisodes);
+  const queued = {
+    ...source,
+    viewerTokenIdentifier: args.viewerTokenIdentifier,
+    position: active ? existing.position : activeEpisodes.length,
+    status: "queued" as const,
+    stage: "queued" as const,
+    requestedTtsMetadata: ARTICLE_AUDIO_TTS_METADATA,
+    completedSectionCount: 0,
+    updatedAt: now,
+  };
+  let episodeId: Id<"personalPlaylistEpisodes">;
+  if (existing) {
+    // A new text or explicit re-add retires the old recording and its
+    // produced metadata. Keep the ID and, for changed text, the position.
+    episodeId = existing._id;
+    await deleteSupersededEpisodeAudioForCtx(ctx, existing);
+    await ctx.db.patch(episodeId, {
+      ...queued,
+      removedAt: undefined,
+      storageId: undefined,
+      durationSeconds: undefined,
+      byteLength: undefined,
+      audioVariants: undefined,
+      ttsCacheKey: undefined,
+      provider: undefined,
+      model: undefined,
+      voiceId: undefined,
+      promptVersion: undefined,
+      ttsNormVersion: undefined,
+      lastError: undefined,
+      recoveryWorkerId: undefined,
+      leaseOwner: undefined,
+      leaseExpiresAt: undefined,
+    });
+  } else {
+    episodeId = await ctx.db.insert("personalPlaylistEpisodes", {
+      ...queued,
+      publishedAt: buildPublishedAt(now, queued.position),
+      createdAt: now,
+    });
+  }
+
+  if (!active) {
+    await rewriteActiveViewerQueue(
+      ctx,
+      [...activeEpisodes, { _id: episodeId }],
+      now,
+    );
+  }
+  return { episodeId, status: "queued", added: !active, shouldSchedule: true };
 };
 
 export const listViewerPlaylistEpisodesForCtx = async (
@@ -759,7 +680,6 @@ export const retryViewerPlaylistEpisodeForCtx = async (
   args: {
     viewerTokenIdentifier: string;
     episodeId: Id<"personalPlaylistEpisodes">;
-    requestedTtsMetadata?: TtsMetadata;
   },
 ) => {
   const episode = await ctx.db.get(args.episodeId);
@@ -781,9 +701,7 @@ export const retryViewerPlaylistEpisodeForCtx = async (
     status: "queued",
     stage: "queued",
     completedSectionCount: 0,
-    ...(args.requestedTtsMetadata
-      ? { requestedTtsMetadata: args.requestedTtsMetadata }
-      : {}),
+    requestedTtsMetadata: ARTICLE_AUDIO_TTS_METADATA,
     lastError: undefined,
     leaseOwner: undefined,
     leaseExpiresAt: undefined,
@@ -805,14 +723,29 @@ export const getNextQueuedEpisodeForViewerForCtx = async (
   ) {
     return null;
   }
-  const episodes = await getActiveViewerEpisodes(
-    ctx,
-    args.viewerTokenIdentifier,
+  // Recovery and claims only need the active queue, not all prior episodes.
+  const readStatus = (status: "queued" | "running") =>
+    ctx.db
+      .query("personalPlaylistEpisodes")
+      .withIndex("by_viewer_queue", (q) =>
+        q
+          .eq("viewerTokenIdentifier", args.viewerTokenIdentifier)
+          .eq("removedAt", undefined)
+          .eq("status", status),
+      )
+      .collect();
+  const [queued, running] = await Promise.all([
+    readStatus("queued"),
+    readStatus("running"),
+  ]);
+  return eligiblePlaylistHead(
+    sortEpisodesByQueue([...queued, ...running]),
+    Date.now(),
+    args.excludeEpisodeId,
   );
-  return eligiblePlaylistHead(episodes, Date.now(), args.excludeEpisodeId);
 };
 
-const hasActiveEpisodeLease = (
+export const hasActiveEpisodeLease = (
   episode: PersonalPlaylistEpisodeDoc | null,
   owner: string,
   now: number,
@@ -832,57 +765,95 @@ export const markViewerPlaylistEpisodeRunningForCtx = async (
     owner: string;
   },
 ) => {
+  const declined = { claimed: false, viewerTokenIdentifier: null } as const;
+  // Existing leases may finish, but pre-deploy workers cannot start new speech.
+  if (!args.owner.startsWith(PLAYLIST_ARIA_LEASE_PREFIX)) return declined;
   const episode = await ctx.db.get(args.episodeId);
-  if (!episode || episode.removedAt != null) {
-    return { claimed: false, viewerTokenIdentifier: null };
-  }
-  if (
-    await isViewerAccountDeletionActiveForCtx(
-      ctx,
-      episode.viewerTokenIdentifier,
-    )
-  ) {
-    return { claimed: false, viewerTokenIdentifier: null };
+  if (!episode || episode.removedAt != null || !isGenerating(episode)) {
+    return declined;
   }
 
-  const now = Date.now();
-  if (!isGenerating(episode)) {
-    return { claimed: false, viewerTokenIdentifier: null };
-  }
-
-  const viewerEpisodes = await getActiveViewerEpisodes(
-    ctx,
-    episode.viewerTokenIdentifier,
-  );
-  const head = eligiblePlaylistHead(viewerEpisodes, now);
-  if (!head) {
-    return {
-      claimed: false,
-      viewerTokenIdentifier: episode.viewerTokenIdentifier,
-    };
-  }
-
+  const { viewerTokenIdentifier } = episode;
+  const head = await getNextQueuedEpisodeForViewerForCtx(ctx, {
+    viewerTokenIdentifier,
+  });
+  if (!head) return declined;
   if (head._id !== args.episodeId) {
-    return {
-      claimed: false,
-      viewerTokenIdentifier: null,
-      wakeEpisodeId: head._id,
-    };
+    return { ...declined, wakeEpisodeId: head._id };
+  }
+
+  const article = await ctx.db.get(episode.articleId);
+  const sectionCount = article ? getArticleAudioSections(article).length : 0;
+  const now = Date.now();
+  if (!article || !sectionCount) {
+    await ctx.db.patch(args.episodeId, {
+      status: "failed",
+      stage: undefined,
+      leaseOwner: undefined,
+      leaseExpiresAt: undefined,
+      lastError: "Article narration is unavailable.",
+      updatedAt: now,
+    });
+    const next = await getNextQueuedEpisodeForViewerForCtx(ctx, {
+      viewerTokenIdentifier,
+    });
+    return { ...declined, wakeEpisodeId: next?._id };
   }
 
   await ctx.db.patch(args.episodeId, {
     status: "running",
     stage: "rendering_audio",
     lastError: undefined,
+    completedSectionCount: 0,
+    sectionCount,
+    requestedTtsMetadata: ARTICLE_AUDIO_TTS_METADATA,
+    narrationHash: buildArticleNarrationHash(article),
+    recoveryWorkerId: undefined,
     leaseOwner: args.owner,
     leaseExpiresAt: now + PERSONAL_PLAYLIST_LEASE_MS,
     updatedAt: now,
   });
 
   return {
-    claimed: true,
-    viewerTokenIdentifier: episode.viewerTokenIdentifier,
+    claimed: true as const,
+    viewerTokenIdentifier,
+    article: { ...article, slug: article.slug ?? episode.slug },
   };
+};
+
+// The same reader can have uploads for other episodes, exports, or a
+// replacement lease for this very episode. None belongs to an older worker.
+export const isReservedPlaylistUploadForCtx = async (
+  ctx: PersonalPlaylistMutationCtx,
+  episode: PersonalPlaylistEpisodeDoc | null,
+  args: {
+    episodeId: Id<"personalPlaylistEpisodes">;
+    viewerTokenIdentifier?: string;
+    owner?: string;
+    storageId: Id<"_storage">;
+  },
+) => {
+  if (
+    !args.viewerTokenIdentifier ||
+    (episode && episode.viewerTokenIdentifier !== args.viewerTokenIdentifier) ||
+    episode?.audioVariants?.some(
+      (variant) => variant.storageId === args.storageId,
+    ) ||
+    (await isPublishedArticleAudioForCtx(ctx, args.storageId))
+  )
+    return true;
+  const reservations = await ctx.db
+    .query("accountOwnedStorage")
+    .withIndex("by_storageId", (q) => q.eq("storageId", args.storageId))
+    .collect();
+  return reservations.some(
+    (row) =>
+      row.viewerTokenIdentifier !== args.viewerTokenIdentifier ||
+      row.kind !== "personal_playlist_episode" ||
+      row.parentId !== args.episodeId ||
+      (row.playlistLeaseOwner !== undefined &&
+        row.playlistLeaseOwner !== args.owner),
+  );
 };
 
 export const completeViewerPlaylistEpisodeForCtx = async (
@@ -893,43 +864,86 @@ export const completeViewerPlaylistEpisodeForCtx = async (
     storageId: Id<"_storage">;
     durationSeconds: number;
     byteLength: number;
-    ttsCacheKey: string;
-    provider: string;
-    model: string;
-    voiceId: string;
-    promptVersion: string;
-    ttsNormVersion: string;
     narrationHash: string;
     viewerTokenIdentifier?: string;
-  },
+  } & TtsMetadata,
 ) => {
   const episode = await ctx.db.get(args.episodeId);
   const now = Date.now();
-  if (episode?.status === "ready" && episode.storageId === args.storageId) {
-    const registration = await registerAccountOwnedStorageForCtx(ctx, {
-      viewerTokenIdentifier: episode.viewerTokenIdentifier,
-      storageId: args.storageId,
-      kind: "personal_playlist_episode",
-      parentId: String(episode._id),
-    });
-    if (!registration.registered) {
-      return { completed: false };
-    }
-    return { completed: true };
+  if (episode && args.viewerTokenIdentifier !== episode.viewerTokenIdentifier) {
+    return { completed: false };
   }
-  if (
-    !hasActiveEpisodeLease(episode, args.owner, now) ||
-    (episode &&
-      (await isViewerAccountDeletionActiveForCtx(
-        ctx,
-        episode.viewerTokenIdentifier,
-      )))
-  ) {
-    await deleteAccountOwnedStorageForCtx(
+  const deleting =
+    episode &&
+    (await isViewerAccountDeletionActiveForCtx(
       ctx,
-      args.storageId,
-      episode?.viewerTokenIdentifier ?? args.viewerTokenIdentifier,
-    );
+      episode.viewerTokenIdentifier,
+    ));
+  if (episode?.storageId === args.storageId) {
+    // A lost response can replay an exact commit, without mutating its ledger.
+    return {
+      completed:
+        !deleting &&
+        episode.removedAt == null &&
+        episode.status === "ready" &&
+        episode.narrationHash === args.narrationHash &&
+        episode.byteLength === args.byteLength &&
+        episode.durationSeconds === args.durationSeconds &&
+        episode.sectionCount === episode.completedSectionCount &&
+        episode.provider === args.provider &&
+        episode.model === args.model &&
+        episode.voiceId === args.voiceId &&
+        episode.promptVersion === args.promptVersion &&
+        episode.ttsNormVersion === args.ttsNormVersion &&
+        episode.ttsCacheKey === args.ttsCacheKey,
+    };
+  }
+  if (await isReservedPlaylistUploadForCtx(ctx, episode, args)) {
+    return { completed: false };
+  }
+  if (!hasActiveEpisodeLease(episode, args.owner, now) || deleting) {
+    if (await ctx.db.system.get("_storage", args.storageId)) {
+      await deleteAccountOwnedStorageForCtx(
+        ctx,
+        args.storageId,
+        args.viewerTokenIdentifier,
+      );
+    }
+    return { completed: false };
+  }
+
+  // Only a worker already holding a pre-deploy lease can finish the earlier
+  // profile or its Edge fallback. Never infer the produced voice from a request.
+  const matchesVoice = args.owner.startsWith(PLAYLIST_ARIA_LEASE_PREFIX)
+    ? doesTtsMetadataMatch(
+        episode.requestedTtsMetadata,
+        ARTICLE_AUDIO_TTS_METADATA,
+      ) && doesTtsMetadataMatch(args, ARTICLE_AUDIO_TTS_METADATA)
+    : isTtsMetadataValid(args) &&
+      (!episode.requestedTtsMetadata ||
+        doesTtsMetadataMatch(args, episode.requestedTtsMetadata) ||
+        args.provider === "edge");
+  const [article, upload] = await Promise.all([
+    ctx.db.get(episode.articleId),
+    ctx.db.system.get("_storage", args.storageId),
+  ]);
+  if (
+    !matchesVoice ||
+    !article ||
+    !upload ||
+    !isAccountOwnedAudioStorageContentType(upload.contentType) ||
+    upload.size !== args.byteLength ||
+    args.byteLength <= 0 ||
+    !Number.isFinite(args.durationSeconds) ||
+    args.durationSeconds < 0 ||
+    episode.stage !== "packaging" ||
+    !episode.sectionCount ||
+    episode.completedSectionCount !== episode.sectionCount ||
+    getArticleAudioSections(article).length !== episode.sectionCount ||
+    (episode.narrationHash !== undefined &&
+      episode.narrationHash !== args.narrationHash) ||
+    buildArticleNarrationHash(article) !== args.narrationHash
+  ) {
     return { completed: false };
   }
 
@@ -978,14 +992,14 @@ export const completeViewerPlaylistEpisodeForCtx = async (
     narrationHash: args.narrationHash,
     audioVariants,
     lastError: undefined,
-    completedSectionCount:
-      episode.sectionCount ?? episode.completedSectionCount ?? 0,
+    completedSectionCount: episode.sectionCount,
     leaseOwner: undefined,
     leaseExpiresAt: undefined,
     updatedAt: now,
   });
 
-  return { completed: true };
+  const next = await getNextQueuedEpisodeForViewerForCtx(ctx, episode);
+  return { completed: true, wakeEpisodeId: next?._id };
 };
 
 export const failViewerPlaylistEpisodeForCtx = async (
@@ -1009,6 +1023,26 @@ export const failViewerPlaylistEpisodeForCtx = async (
     return { failed: false };
   }
 
+  // A pre-deploy worker can lose its speech endpoint during the switch.
+  // Release that one live lease before the failure becomes a settled episode.
+  if (
+    !args.owner.startsWith(PLAYLIST_ARIA_LEASE_PREFIX) &&
+    episode.stage === "rendering_audio"
+  ) {
+    await ctx.db.patch(args.episodeId, {
+      status: "queued",
+      stage: "queued",
+      requestedTtsMetadata: ARTICLE_AUDIO_TTS_METADATA,
+      completedSectionCount: 0,
+      lastError: undefined,
+      leaseOwner: undefined,
+      leaseExpiresAt: undefined,
+      updatedAt: now,
+    });
+    const next = await getNextQueuedEpisodeForViewerForCtx(ctx, episode);
+    return { failed: false, wakeEpisodeId: next?._id };
+  }
+
   await ctx.db.patch(args.episodeId, {
     status: "failed",
     stage: undefined,
@@ -1018,7 +1052,8 @@ export const failViewerPlaylistEpisodeForCtx = async (
     updatedAt: now,
   });
 
-  return { failed: true };
+  const next = await getNextQueuedEpisodeForViewerForCtx(ctx, episode);
+  return { failed: true, wakeEpisodeId: next?._id };
 };
 
 export const updateViewerPlaylistEpisodeProgressForCtx = async (
@@ -1040,6 +1075,29 @@ export const updateViewerPlaylistEpisodeProgressForCtx = async (
         ctx,
         episode.viewerTokenIdentifier,
       )))
+  ) {
+    return { updated: false };
+  }
+
+  // A legacy pass can start again from track one on its existing lease.
+  const legacyRestart =
+    !args.owner.startsWith(PLAYLIST_ARIA_LEASE_PREFIX) &&
+    episode.stage === "rendering_audio" &&
+    args.stage === "rendering_audio" &&
+    args.completedSectionCount === 1;
+  if (
+    !Number.isSafeInteger(args.sectionCount) ||
+    args.sectionCount <= 0 ||
+    (episode.sectionCount !== undefined &&
+      args.sectionCount !== episode.sectionCount) ||
+    !Number.isSafeInteger(args.completedSectionCount) ||
+    (!legacyRestart &&
+      args.completedSectionCount < (episode.completedSectionCount ?? 0)) ||
+    args.completedSectionCount > args.sectionCount ||
+    (args.stage !== "rendering_audio" && args.stage !== "packaging") ||
+    (args.stage === "packaging" &&
+      args.completedSectionCount !== args.sectionCount) ||
+    (episode.stage === "packaging" && args.stage !== "packaging")
   ) {
     return { updated: false };
   }

@@ -14,7 +14,6 @@ import { useAction, useConvexAuth, useMutation, useQuery } from "convex/react";
 import { ConvexError } from "convex/values";
 import { api } from "@/convex/_generated/api";
 import { type Id } from "@/convex/_generated/dataModel";
-import { getTtsMetadata, getTtsProfile } from "@/lib/tts-profile";
 
 const isLocal = process.env.NEXT_PUBLIC_LOCAL_MODE === "true";
 
@@ -139,25 +138,29 @@ export const PersonalPlaylistProvider = ({
 }) => {
   const { isLoaded: isClerkLoaded, isSignedIn, userId, sessionId } = useAuth();
   const { isLoading: isConvexAuthLoading, isAuthenticated } = useConvexAuth();
-  const canUseAccountApi = Boolean(isSignedIn && isAuthenticated);
+  const expectedUserId =
+    isClerkLoaded &&
+    isSignedIn &&
+    !isConvexAuthLoading &&
+    isAuthenticated &&
+    userId
+      ? userId
+      : undefined;
+  const canUseAccountApi = expectedUserId !== undefined;
 
   const { addingSlugs, isFeedUpdating, politeMessage, alert, updateActivity } =
     usePlaylistActivity({ userId, sessionId, canUseAccountApi });
   const alertMessage = typeof alert === "string" ? alert : "";
   const visibleAlert =
     canUseAccountApi && typeof alert === "object" ? alert : null;
-  const personalPlaylistTtsMetadata = useMemo(
-    () => getTtsMetadata(getTtsProfile("openai")),
-    [],
-  );
 
   const entries = useQuery(
     api.personalPlaylist.listViewerPlaylistEpisodes,
-    canUseAccountApi ? {} : "skip",
+    canUseAccountApi ? { expectedUserId } : "skip",
   ) as PlaylistEntry[] | undefined;
   const feedState = useQuery(
     api.personalPlaylist.getViewerFeedState,
-    canUseAccountApi ? {} : "skip",
+    canUseAccountApi ? { expectedUserId } : "skip",
   ) as PersonalFeedState | undefined;
 
   const addEpisodeBySlug = useAction(
@@ -208,10 +211,7 @@ export const PersonalPlaylistProvider = ({
       }));
 
       try {
-        const result = await addEpisodeBySlug({
-          slug,
-          ttsMetadata: personalPlaylistTtsMetadata,
-        });
+        const result = await addEpisodeBySlug({ slug, expectedUserId });
 
         updateActivity({
           politeMessage: result.added
@@ -239,26 +239,30 @@ export const PersonalPlaylistProvider = ({
     [
       addEpisodeBySlug,
       canUseAccountApi,
+      expectedUserId,
       isSignedIn,
       updateActivity,
-      personalPlaylistTtsMetadata,
     ],
   );
 
   const remove = useCallback(
     async (episodeId: string, title: string) => {
+      if (!expectedUserId) return;
       updateActivity({ alert: null });
       await removeEpisode({
+        expectedUserId,
         episodeId: episodeId as Id<"personalPlaylistEpisodes">,
       });
       updateActivity({ politeMessage: `${title} removed from your playlist.` });
     },
-    [removeEpisode, updateActivity],
+    [expectedUserId, removeEpisode, updateActivity],
   );
 
   const moveUp = useCallback(
     async (episodeId: string, title: string) => {
+      if (!expectedUserId) return;
       const result = await moveEpisode({
+        expectedUserId,
         episodeId: episodeId as Id<"personalPlaylistEpisodes">,
         direction: "up",
       });
@@ -268,12 +272,14 @@ export const PersonalPlaylistProvider = ({
         });
       }
     },
-    [moveEpisode, updateActivity],
+    [expectedUserId, moveEpisode, updateActivity],
   );
 
   const moveDown = useCallback(
     async (episodeId: string, title: string) => {
+      if (!expectedUserId) return;
       const result = await moveEpisode({
+        expectedUserId,
         episodeId: episodeId as Id<"personalPlaylistEpisodes">,
         direction: "down",
       });
@@ -283,17 +289,18 @@ export const PersonalPlaylistProvider = ({
         });
       }
     },
-    [moveEpisode, updateActivity],
+    [expectedUserId, moveEpisode, updateActivity],
   );
 
   const retry = useCallback(
     async (episodeId: string, title: string) => {
+      if (!expectedUserId) return;
       const trigger = document.activeElement;
       updateActivity({ alert: null });
       try {
         const result = await retryEpisode({
+          expectedUserId,
           episodeId: episodeId as Id<"personalPlaylistEpisodes">,
-          ttsMetadata: personalPlaylistTtsMetadata,
         });
 
         if (result.queued) {
@@ -316,7 +323,7 @@ export const PersonalPlaylistProvider = ({
         });
       }
     },
-    [personalPlaylistTtsMetadata, retryEpisode, updateActivity],
+    [expectedUserId, retryEpisode, updateActivity],
   );
 
   const rotateFeed = useCallback(async () => {
@@ -326,7 +333,7 @@ export const PersonalPlaylistProvider = ({
 
     updateActivity({ alert: null, isFeedUpdating: true });
     try {
-      await rotateFeedToken({});
+      await rotateFeedToken({ expectedUserId });
       updateActivity({
         politeMessage:
           feedState?.status === "active"
@@ -343,7 +350,13 @@ export const PersonalPlaylistProvider = ({
     } finally {
       updateActivity({ isFeedUpdating: false });
     }
-  }, [canUseAccountApi, feedState, rotateFeedToken, updateActivity]);
+  }, [
+    canUseAccountApi,
+    expectedUserId,
+    feedState,
+    rotateFeedToken,
+    updateActivity,
+  ]);
 
   const revokeFeed = useCallback(async () => {
     if (!canUseAccountApi) {
@@ -352,7 +365,7 @@ export const PersonalPlaylistProvider = ({
 
     updateActivity({ alert: null, isFeedUpdating: true });
     try {
-      await revokeFeedToken({});
+      await revokeFeedToken({ expectedUserId });
       updateActivity({
         politeMessage: "Your private feed is off. Your playlist is still here.",
       });
@@ -366,7 +379,7 @@ export const PersonalPlaylistProvider = ({
     } finally {
       updateActivity({ isFeedUpdating: false });
     }
-  }, [canUseAccountApi, revokeFeedToken, updateActivity]);
+  }, [canUseAccountApi, expectedUserId, revokeFeedToken, updateActivity]);
 
   const value = useMemo<PersonalPlaylistContextValue>(
     () => ({

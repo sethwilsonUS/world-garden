@@ -7,6 +7,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 const mocks = vi.hoisted(() => ({
   auth: { isLoaded: true, isSignedIn: true, userId: "user-1" as string | null },
+  query: vi.fn(),
   feedState: {
     status: "active" as const,
     feedToken: "a".repeat(64),
@@ -46,8 +47,11 @@ vi.mock("convex/react", () => ({
     if (reference === "revoke-feed") return mocks.revokeFeed;
     return vi.fn();
   },
-  useQuery: (reference: string) =>
-    reference === "list" ? [] : mocks.feedState,
+  useQuery: (reference: string, args: unknown) => {
+    mocks.query(reference, args);
+    if (args === "skip") return undefined;
+    return reference === "list" ? [] : mocks.feedState;
+  },
 }));
 
 import {
@@ -97,6 +101,7 @@ describe("PersonalPlaylistProvider", () => {
   };
 
   beforeEach(async () => {
+    mocks.query.mockClear();
     mocks.addEpisode.mockReset();
     mocks.retryEpisode.mockReset();
     mocks.rotateFeed.mockReset();
@@ -326,6 +331,35 @@ describe("PersonalPlaylistProvider", () => {
     );
   });
 
+  it("changes both private query keys with the active account and clears the token at sign-out", async () => {
+    await signInAs("user-2");
+    expect(mocks.query).toHaveBeenCalledWith("list", {
+      expectedUserId: "user-2",
+    });
+    expect(mocks.query).toHaveBeenCalledWith("feed-state", {
+      expectedUserId: "user-2",
+    });
+    await signInAs(null);
+    expect(currentFeedUrl).toBeNull();
+  });
+
+  it("leaves narration selection to the server on add and retry", async () => {
+    mocks.addEpisode.mockResolvedValueOnce({ added: true });
+    mocks.retryEpisode.mockResolvedValueOnce({ queued: true });
+    await act(async () => {
+      await addFromContext?.({ slug: "mars", title: "Mars" });
+      await retryFromContext?.("episode-1", "Mars");
+    });
+    expect(mocks.addEpisode).toHaveBeenCalledWith({
+      slug: "mars",
+      expectedUserId: "user-1",
+    });
+    expect(mocks.retryEpisode).toHaveBeenCalledWith({
+      episodeId: "episode-1",
+      expectedUserId: "user-1",
+    });
+  });
+
   it("keeps successful retries in the polite live region", async () => {
     mocks.retryEpisode.mockResolvedValueOnce({ queued: true });
 
@@ -349,7 +383,7 @@ describe("PersonalPlaylistProvider", () => {
       await rotateFeedFromContext?.();
     });
 
-    expect(mocks.rotateFeed).toHaveBeenCalledWith({});
+    expect(mocks.rotateFeed).toHaveBeenCalledWith({ expectedUserId: "user-1" });
     expect(container.querySelector('[role="status"]')?.textContent).toBe(
       "Your private feed URL was replaced. The old address no longer works. Copy the new address into your podcast app.",
     );
@@ -360,7 +394,7 @@ describe("PersonalPlaylistProvider", () => {
       await revokeFeedFromContext?.();
     });
 
-    expect(mocks.revokeFeed).toHaveBeenCalledWith({});
+    expect(mocks.revokeFeed).toHaveBeenCalledWith({ expectedUserId: "user-1" });
     expect(container.querySelector('[role="status"]')?.textContent).toBe(
       "Your private feed is off. Your playlist is still here.",
     );
