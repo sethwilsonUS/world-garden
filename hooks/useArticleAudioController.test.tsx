@@ -16,6 +16,7 @@ import {
 import { createTestSection } from "@/lib/test-section-narration";
 import { useMediaSession } from "@/hooks/useMediaSession";
 import { useArticleAudioController } from "./useArticleAudioController";
+import { ArticleReaderContext, useArticleVisit, useHistory } from "./useHistory";
 
 const mocks = vi.hoisted(() => ({
   audioStartup: vi.fn(),
@@ -179,6 +180,7 @@ const captureController = (value: ObservedController) => {
 
 const Harness = ({
   onChange,
+  history,
   articleValue = article,
   listenerId = Boolean(articleValue._id) ||
   (mocks.auth.isSignedIn === true && mocks.convexAuth.isAuthenticated)
@@ -186,6 +188,7 @@ const Harness = ({
     : null,
 }: {
   onChange: (value: ObservedController) => void;
+  history?: ReturnType<typeof useHistory>;
   articleValue?: TestArticle;
   listenerId?: string | null;
 }) => {
@@ -196,8 +199,8 @@ const Harness = ({
   } = useArticleAudioController({
     slug: "An_Unexpected_Journey",
     article: articleValue,
-    listenerId,
-    updateProgress: mocks.updateProgress,
+    listenerId: history ? history.readerId : listenerId,
+    updateProgress: history?.updateProgress ?? mocks.updateProgress,
     claimPlayback: mocks.claimPlayback,
   });
 
@@ -206,6 +209,12 @@ const Harness = ({
   }, [actions, audioSrc, onChange, state]);
 
   return <audio ref={audioRef} src={audioSrc ?? undefined} />;
+};
+
+const VisitingPlayer = () => {
+  useArticleVisit("An_Unexpected_Journey", article.title);
+  const history = useHistory();
+  return <Harness onChange={captureController} history={history} />;
 };
 
 const controller = (): ObservedController => {
@@ -536,6 +545,68 @@ describe("useArticleAudioController", () => {
       ttsCacheKey: ariaMetadata.ttsCacheKey,
     });
   });
+
+  it.each([
+    { reader: null, action: "continue" },
+    { reader: "A", action: "continue" },
+    { reader: "A", action: "switch" },
+    { reader: "A", action: "stop" },
+  ])(
+    "only records audio heard by the first confirmed reader ($reader, then $action)",
+    async ({ reader, action }) => {
+      const key = `curio-garden-history:${reader ? "owner:A" : "guest"}`;
+      const otherKey = "curio-garden-history:owner:B";
+      const previous = JSON.stringify([
+        {
+          slug: "An_Unexpected_Journey",
+          title: article.title,
+          lastSectionKey: "summary",
+        },
+      ]);
+      localStorage.removeItem(key);
+      localStorage.setItem(otherKey, previous);
+      const identify = async (value?: string | null) => {
+        await act(async () =>
+          root.render(
+            <ArticleReaderContext.Provider value={value}>
+              <VisitingPlayer />
+            </ArticleReaderContext.Provider>,
+          ),
+        );
+      };
+      await identify();
+      mocks.generateTts.mockResolvedValue(audioResult("blob:section-1"));
+      await act(async () => controller().actions.listenSection(1));
+      expect(controller().state.playback.status).toBe("playing");
+      expect(localStorage.getItem(key)).toBeNull();
+      const audio = container.querySelector("audio")!;
+      const listen = () =>
+        act(() => {
+          audio.currentTime += 0.25;
+          audio.dispatchEvent(new Event("timeupdate"));
+        });
+      await identify(reader);
+      const visit = () => JSON.parse(localStorage.getItem(key)!)[0];
+      expect(visit().lastSectionKey).toBeUndefined();
+      if (action === "continue") {
+        listen();
+        expect(visit()).toMatchObject({
+          lastSectionKey: "section-1",
+          lastSectionIndex: 1,
+        });
+      } else if (action === "stop") {
+        await act(async () => controller().actions.stopPlayAll());
+        listen();
+      }
+      await identify();
+      await identify("B");
+      listen();
+      expect(localStorage.getItem(otherKey)).toBe(previous);
+      if (action !== "continue") expect(visit().lastSectionKey).toBeUndefined();
+      localStorage.removeItem(key);
+      localStorage.removeItem(otherKey);
+    },
+  );
 
   it("ignores a stale section completion after a newer request wins", async () => {
     const first = deferred<TtsAudioUrlResult>();

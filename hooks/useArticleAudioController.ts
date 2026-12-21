@@ -572,6 +572,40 @@ export const useArticleAudioController = ({
     playbackRate,
   });
 
+  // A cached section can already be playing when the first reader resolves.
+  // Only save a position if playback continues for that confirmed reader.
+  // Never carry a cursor across sign-in, sign-out or account changes.
+  const awaitingFirstReader = useRef(listenerId === undefined);
+  useEffect(() => {
+    if (!awaitingFirstReader.current || listenerId === undefined) return;
+    awaitingFirstReader.current = false;
+    const audio = audioRef.current;
+    if (!audio || !trackingSectionKey || audioPlayback.status !== "playing") {
+      return;
+    }
+    const position = audio.currentTime;
+    const record = () => {
+      if (
+        audioLoadId === requestId.current &&
+        !audio.paused &&
+        audio.currentTime > position
+      ) {
+        updateProgress(slug, trackingSectionKey, audioPlayback.sectionIdx);
+      }
+    };
+    audio.addEventListener("timeupdate", record, { once: true });
+    return () => audio.removeEventListener("timeupdate", record);
+  }, [
+    listenerId,
+    audioRef,
+    audioLoadId,
+    audioPlayback.status,
+    audioPlayback.sectionIdx,
+    trackingSectionKey,
+    slug,
+    updateProgress,
+  ]);
+
   /**
    * Put a track's audio in the element. Returning to the URL that is already
    * loaded (Next, then Previous before the next section arrives) changes no
