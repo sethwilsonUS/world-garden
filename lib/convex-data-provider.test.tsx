@@ -47,11 +47,6 @@ vi.mock("convex/react-clerk", () => ({
   ConvexProviderWithClerk: ({ children }: { children: ReactNode }) => children,
 }));
 
-vi.mock("@/lib/tts-audience", () => ({
-  AuthAwareTtsProfileProvider: ({ children }: { children: ReactNode }) =>
-    children,
-}));
-
 vi.mock("@/hooks/useBookmarks", () => ({
   HybridBookmarkProvider: ({ children }: { children: ReactNode }) => children,
 }));

@@ -698,32 +698,4 @@ describe("TableOfContents narration", () => {
     );
     expect(markup).not.toContain("OpenAI is taking");
   });
-
-  it("renders the high-demand fallback voice notice as polite status text", () => {
-    const markup = renderToStaticMarkup(
-      createElement(
-        DataContext.Provider,
-        { value: dataContextValue },
-        createElement(ArticleAudio, {
-          identity: articleIdentity,
-          summaryText: "Lead summary with enough text to estimate a duration.",
-          sections: [],
-          playback: playback(),
-          fallbackVoiceNotice:
-            "High demand is using Curio Garden’s fallback voice for this article. Audio will keep playing.",
-          onListenSection: () => {},
-          onListenSummary: () => {},
-          onPlayAll: () => {},
-          onStopPlayAll: () => {},
-          playbackRate: 1,
-        }),
-      ),
-    );
-
-    expect(markup).toContain('role="status"');
-    expect(markup).toContain('aria-live="polite"');
-    expect(markup).toContain(
-      "High demand is using Curio Garden’s fallback voice for this article. Audio will keep playing.",
-    );
-  });
 });

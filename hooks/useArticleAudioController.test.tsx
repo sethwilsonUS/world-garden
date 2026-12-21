@@ -10,7 +10,6 @@ import {
   getTtsProfile,
   type TtsProvider,
 } from "@/lib/tts-profile";
-import { AuthAwareTtsProfileProvider } from "@/lib/tts-audience";
 import {
   buildArticleNarrationHash,
   buildArticleNarrationTracks,
@@ -173,7 +172,7 @@ const captureController = (value: ObservedController) => {
   latest = value;
 };
 
-const ControllerHarness = ({
+const Harness = ({
   onChange,
   articleValue = article,
 }: {
@@ -187,7 +186,9 @@ const ControllerHarness = ({
   } = useArticleAudioController({
     slug: "An_Unexpected_Journey",
     article: articleValue,
-    badgeTrackingEnabled: Boolean(articleValue._id),
+    badgeTrackingEnabled:
+      Boolean(articleValue._id) ||
+      (mocks.auth.isSignedIn === true && mocks.convexAuth.isAuthenticated),
     updateProgress: mocks.updateProgress,
     claimPlayback: mocks.claimPlayback,
   });
@@ -198,15 +199,6 @@ const ControllerHarness = ({
 
   return <audio ref={audioRef} src={audioSrc ?? undefined} />;
 };
-
-const Harness = (props: {
-  onChange: (value: ObservedController) => void;
-  articleValue?: TestArticle;
-}) => (
-  <AuthAwareTtsProfileProvider>
-    <ControllerHarness {...props} />
-  </AuthAwareTtsProfileProvider>
-);
 
 const controller = (): ObservedController => {
   if (!latest) throw new Error("Controller has not rendered.");
@@ -365,7 +357,7 @@ describe("useArticleAudioController", () => {
     });
   });
 
-  it("stops subscribing to raw section cache URLs when OpenAI becomes active", async () => {
+  it("keeps the shared Aria cache subscription after authentication", async () => {
     const articleWithId = { ...article, _id: "article-1" };
     await act(async () => {
       root.render(
@@ -385,7 +377,10 @@ describe("useArticleAudioController", () => {
       );
     });
 
-    expect(mocks.sectionAudioQuery.mock.calls.at(-1)?.[1]).toBe("skip");
+    expect(mocks.sectionAudioQuery.mock.calls.at(-1)?.[1]).toMatchObject({
+      articleId: "article-1",
+      ttsCacheKey: getTtsProfile("edge").ttsCacheKey,
+    });
   });
 
   it("ignores a stale section completion after a newer request wins", async () => {
@@ -424,107 +419,54 @@ describe("useArticleAudioController", () => {
     expect(controller().audioSrc).toBe("blob:newer");
   });
 
-  it("stops guest audio and rejects its late result when sign-in changes the profile", async () => {
-    const edgeRequest = deferred<TtsAudioUrlResult>();
-    mocks.generateTts.mockReturnValueOnce(edgeRequest.promise);
-
-    act(() => controller().actions.listenSummary());
-    await waitForExpectation(() =>
+  it.each([false, true])(
+    "keeps Play All and reuses the loaded summary across account changes (initially signed in %s)",
+    async (signedIn) => {
+      const switchTo = async (signedIn: boolean) => {
+        mocks.auth.isSignedIn = signedIn;
+        mocks.convexAuth.isAuthenticated = signedIn;
+        await act(async () => {
+          root.render(<Harness onChange={captureController} />);
+        });
+      };
+      await switchTo(signedIn);
+      const first = deferred<TtsAudioUrlResult>();
+      mocks.generateTts
+        .mockReturnValueOnce(first.promise)
+        .mockImplementation(async ({ sectionKey }) =>
+          audioResult("blob:" + sectionKey),
+        );
+      await act(async () => controller().actions.playAll());
       expect(mocks.generateTts).toHaveBeenCalledWith({
         slug: "An_Unexpected_Journey",
         sectionKey: "summary",
         sourceHash: articleTracks[0].sourceHash,
-        provider: "edge",
-        localText: article.summary,
-      }),
-    );
-
-    mocks.auth.isSignedIn = true;
-    mocks.convexAuth.isAuthenticated = true;
-    await act(async () => {
-      root.render(<Harness onChange={captureController} />);
-    });
-    await waitForExpectation(() => {
-      expect(controller().state.playback.status).toBe("idle");
-      expect(controller().audioSrc).toBeNull();
-    });
-
-    await act(async () => {
-      edgeRequest.resolve(audioResult("blob:late-edge", "edge"));
-      await edgeRequest.promise;
-    });
-    expect(controller().audioSrc).toBeNull();
-    expect(playSpy).not.toHaveBeenCalled();
-
-    mocks.generateTts.mockResolvedValueOnce(
-      audioResult("blob:signed-in-openai", "openai"),
-    );
-    act(() => controller().actions.listenSummary());
-
-    await waitForExpectation(() => {
-      expect(mocks.generateTts).toHaveBeenLastCalledWith({
-        slug: "An_Unexpected_Journey",
-        sectionKey: "summary",
-        sourceHash: articleTracks[0].sourceHash,
-        provider: "openai",
         localText: article.summary,
       });
-      expect(controller().audioSrc).toBe("blob:signed-in-openai");
-    });
-  });
-
-  it("stops OpenAI audio and rejects its late result after sign-out", async () => {
-    mocks.auth.isSignedIn = true;
-    mocks.convexAuth.isAuthenticated = true;
-    await act(async () => {
-      root.render(<Harness onChange={captureController} />);
-    });
-
-    const openAiRequest = deferred<TtsAudioUrlResult>();
-    mocks.generateTts.mockReturnValueOnce(openAiRequest.promise);
-    act(() => controller().actions.listenSummary());
-    await waitForExpectation(() =>
-      expect(mocks.generateTts).toHaveBeenCalledWith({
-        slug: "An_Unexpected_Journey",
-        sectionKey: "summary",
-        sourceHash: articleTracks[0].sourceHash,
-        provider: "openai",
-        localText: article.summary,
-      }),
-    );
-
-    mocks.auth.isSignedIn = false;
-    mocks.convexAuth.isAuthenticated = false;
-    await act(async () => {
-      root.render(<Harness onChange={captureController} />);
-    });
-    await waitForExpectation(() => {
-      expect(controller().state.playback.status).toBe("idle");
-      expect(controller().audioSrc).toBeNull();
-    });
-
-    await act(async () => {
-      openAiRequest.resolve(audioResult("blob:late-openai", "openai"));
-      await openAiRequest.promise;
-    });
-    expect(controller().audioSrc).toBeNull();
-
-    mocks.generateTts.mockResolvedValueOnce(
-      audioResult("blob:signed-out-edge", "edge"),
-    );
-    act(() => controller().actions.listenSummary());
-
-    await waitForExpectation(() => {
-      expect(mocks.generateTts).toHaveBeenLastCalledWith({
-        slug: "An_Unexpected_Journey",
-        sectionKey: "summary",
-        sourceHash: articleTracks[0].sourceHash,
-        provider: "edge",
-        localText: article.summary,
+      await switchTo(!signedIn);
+      expect(controller().state.playback.status).toBe("loading");
+      await act(async () => first.resolve(audioResult("blob:shared")));
+      const element = container.querySelector("audio")!;
+      element.currentTime = 7;
+      await switchTo(signedIn);
+      expect(controller().audioSrc).toBe("blob:shared");
+      expect(controller().state.playback.status).toBe("playing");
+      expect(element.currentTime).toBe(7);
+      expect(playSpy).toHaveBeenCalledTimes(1);
+      await act(async () => {
+        element.dispatchEvent(new Event("ended"));
       });
-      expect(controller().audioSrc).toBe("blob:signed-out-edge");
-    });
-  });
+      expect(controller().audioSrc).toBe("blob:section-0");
+      await switchTo(!signedIn);
+      await act(async () => controller().actions.listenSummary());
+      expect(controller().audioSrc).toBe("blob:shared");
+      expect(
+        mocks.generateTts.mock.calls.filter(
+          ([args]) => args.sectionKey === "summary",
+        ),
+      ).toHaveLength(1);
+    },
+  );
 
   it("keeps historical fallback recordings out of the new export action", async () => {
     const articleWithId = { ...article, _id: "article-42" };
@@ -766,7 +708,6 @@ describe("useArticleAudioController", () => {
       sourceHash: buildArticleNarrationTracks(transitionArticle).find(
         (track) => track.sectionKey === "section-0",
       )?.sourceHash,
-      provider: "edge",
       localText: "Next section: Misty Mountains.",
     });
     expect(mocks.updateProgress).not.toHaveBeenCalled();
@@ -999,7 +940,9 @@ describe("useArticleAudioController", () => {
     let nextUrl = "blob:undecodable";
     mocks.generateTts.mockImplementation(
       async ({ sectionKey }: { sectionKey: string }) =>
-        audioResult(sectionKey === "section-0" ? nextUrl : `blob:${sectionKey}`),
+        audioResult(
+          sectionKey === "section-0" ? nextUrl : `blob:${sectionKey}`,
+        ),
     );
     mocks.sectionAudioQuery.mockReturnValue({
       urls: {},

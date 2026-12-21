@@ -4,12 +4,7 @@ import {
   InvalidEdgeAudioError,
   validateEdgeSectionAudio,
 } from "./edge-tts-audio";
-import {
-  isTtsMetadataValid,
-  parseTtsFallbackReason,
-  parseTtsMetadataFromHeaders,
-  type TtsProvider,
-} from "./tts-profile";
+import { DEFAULT_EDGE_TTS_VOICE } from "./tts-profile";
 import {
   generateTtsAudioUrlWithMetadata,
   readTtsError,
@@ -23,7 +18,6 @@ type ArticleSectionAudioRequest = {
   slug: string;
   sectionKey: string;
   sourceHash: string;
-  provider: TtsProvider;
   /** Local mode has no shared cache, so it can use already-fetched text. */
   localText?: string;
 };
@@ -45,6 +39,7 @@ export const generateArticleSectionAudioUrlWithMetadata = async (
     return await generateTtsAudioUrlWithMetadata({
       text: request.localText ?? "",
       provider: "edge",
+      voiceId: DEFAULT_EDGE_TTS_VOICE,
     });
   }
 
@@ -61,7 +56,6 @@ export const generateArticleSectionAudioUrlWithMetadata = async (
           slug: request.slug,
           sectionKey: request.sectionKey,
           sourceHash: request.sourceHash,
-          provider: request.provider,
         }),
         signal: deadline.signal,
       });
@@ -70,28 +64,10 @@ export const generateArticleSectionAudioUrlWithMetadata = async (
 
       const audio = new Uint8Array(await response.arrayBuffer());
       deadline.signal.throwIfAborted();
-      const metadata =
-        request.provider === "edge" ||
-        response.headers.get("X-Curio-TTS-Provider") === "edge"
-          ? validateEdgeSectionAudio(response.headers, audio)
-          : parseTtsMetadataFromHeaders(response.headers);
-      if (
-        response.status !== 200 ||
-        !audio.length ||
-        !isTtsMetadataValid(metadata)
-      ) {
-        throw new InvalidEdgeAudioError();
-      }
-
-      const fallbackReason = parseTtsFallbackReason(
-        response.headers.get("X-Curio-TTS-Fallback-Reason"),
-      );
+      if (response.status !== 200) throw new InvalidEdgeAudioError();
+      const metadata = validateEdgeSectionAudio(response.headers, audio);
       const blob = new Blob([audio], { type: "audio/mpeg" });
-      return {
-        url: URL.createObjectURL(blob),
-        metadata,
-        ...(fallbackReason ? { fallbackReason } : {}),
-      };
+      return { url: URL.createObjectURL(blob), metadata };
     });
   } finally {
     deadline.dispose();

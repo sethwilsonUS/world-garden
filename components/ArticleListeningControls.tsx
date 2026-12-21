@@ -45,7 +45,6 @@ type ArticleListeningControlsProps = {
   downloadHref?: string;
   playbackRate?: number;
   onPlaybackRateChange?: (rate: PlaybackRate) => void;
-  fallbackVoiceNotice?: string | null;
 };
 
 const countWords = (text: string): number =>
@@ -109,7 +108,6 @@ export const ArticleListeningControls = ({
   downloadHref,
   playbackRate = 1,
   onPlaybackRateChange,
-  fallbackVoiceNotice,
 }: ArticleListeningControlsProps) => {
   const articleTitle = identity.title;
 
@@ -370,15 +368,6 @@ export const ArticleListeningControls = ({
           : `${playableCount} audio items, including the summary. `}
         Audio is generated with synthetic speech.
       </p>
-      {fallbackVoiceNotice ? (
-        <p
-          className="mb-0 mt-3 rounded-xl border border-border bg-surface-2 px-3 py-2 text-sm leading-normal text-foreground-2"
-          role="status"
-          aria-live="polite"
-        >
-          {fallbackVoiceNotice}
-        </p>
-      ) : null}
       {playback.status === "loading" && playback.slowLoading ? (
         <p
           className="mb-0 mt-3 rounded-xl border border-border bg-surface-2 px-3 py-2 text-sm leading-normal text-foreground-2"

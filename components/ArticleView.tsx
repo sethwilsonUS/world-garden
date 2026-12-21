@@ -254,7 +254,6 @@ const ArticleViewContent = ({ slug }: { slug: string }) => {
               downloadStage={audioState.download.stage}
               playbackRate={audioState.playbackRate}
               onPlaybackRateChange={audioActions.changePlaybackRate}
-              fallbackVoiceNotice={audioState.fallbackVoiceNotice}
             />
           ) : (
             <p

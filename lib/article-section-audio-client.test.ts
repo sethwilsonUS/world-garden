@@ -21,7 +21,6 @@ describe("generateArticleSectionAudioUrlWithMetadata", () => {
       slug: "The_Silmarillion",
       sectionKey: "summary",
       sourceHash: "source-hash",
-      provider: "edge",
     });
 
     expect(result).toEqual({ url: "blob:section-audio", metadata });
@@ -31,31 +30,33 @@ describe("generateArticleSectionAudioUrlWithMetadata", () => {
       slug: "The_Silmarillion",
       sectionKey: "summary",
       sourceHash: "source-hash",
-      provider: "edge",
     });
     expect(String(init.body)).not.toContain("text");
   });
 
-  it("preserves fallback metadata from the server", async () => {
-    const metadata = getTtsMetadata(getTtsProfile("edge"));
+  it("rejects a historical Marin recording even when all its headers agree", async () => {
     const response = edgeSpeechResponse();
-    response.headers.set("X-Curio-TTS-Fallback", "true");
-    response.headers.set("X-Curio-TTS-Fallback-Reason", "openai_quota");
+    response.headers.set("X-Curio-TTS-Provider", "openai");
+    response.headers.set("X-Curio-TTS-Voice", "marin");
+    response.headers.set("X-Curio-TTS-Model", "gpt-4o-mini-tts");
+    response.headers.set(
+      "X-Curio-TTS-Prompt-Version",
+      "curio-warm-narrator-v1",
+    );
+    response.headers.set(
+      "X-Curio-TTS-Cache-Key",
+      "tts:openai:gpt-4o-mini-tts:marin:curio-warm-narrator-v1:ttsNorm:3",
+    );
     vi.stubGlobal("fetch", vi.fn().mockResolvedValue(response));
-    vi.spyOn(URL, "createObjectURL").mockReturnValue("blob:fallback");
-
+    const createUrl = vi.spyOn(URL, "createObjectURL");
     await expect(
       generateArticleSectionAudioUrlWithMetadata({
         slug: "The_Silmarillion",
         sectionKey: "summary",
         sourceHash: "source-hash",
-        provider: "openai",
       }),
-    ).resolves.toEqual({
-      url: "blob:fallback",
-      metadata,
-      fallbackReason: "openai_quota",
-    });
+    ).rejects.toThrow("incomplete");
+    expect(createUrl).not.toHaveBeenCalled();
   });
 
   it.each(["missing metadata", "wrong voice", "short body", "bad frame"])(
@@ -80,7 +81,6 @@ describe("generateArticleSectionAudioUrlWithMetadata", () => {
           slug: "The_Silmarillion",
           sectionKey: "summary",
           sourceHash: "source-hash",
-          provider: "edge",
         }),
       ).rejects.toThrow();
       expect(createUrl).not.toHaveBeenCalled();
@@ -104,7 +104,6 @@ describe("generateArticleSectionAudioUrlWithMetadata", () => {
       slug: "The_Silmarillion",
       sectionKey: "summary",
       sourceHash: "source-hash",
-      provider: "edge",
     });
     expect(createUrl).toHaveBeenCalledWith(
       expect.objectContaining({ size: audio.length }),
@@ -134,7 +133,6 @@ describe("generateArticleSectionAudioUrlWithMetadata", () => {
           slug: "The_Silmarillion",
           sectionKey: "summary",
           sourceHash: "stale",
-          provider: "edge",
         }),
       ).rejects.toThrow(error);
       expect(fetch).toHaveBeenCalledOnce();
@@ -155,7 +153,6 @@ describe("generateArticleSectionAudioUrlWithMetadata", () => {
         slug: "The_Silmarillion",
         sectionKey: "summary",
         sourceHash: "source-hash",
-        provider: "edge",
       }),
     ).rejects.toThrow("Audio took too long to load. Please try again.");
     expect(fetch).toHaveBeenCalledOnce();
@@ -197,7 +194,6 @@ describe("generateArticleSectionAudioUrlWithMetadata", () => {
         slug: "The_Silmarillion",
         sectionKey: "summary",
         sourceHash: "source-hash",
-        provider: "edge",
       });
       const rejection = expect(result).rejects.toThrow(
         "Audio took too long to load. Please try again.",
@@ -211,6 +207,7 @@ describe("generateArticleSectionAudioUrlWithMetadata", () => {
 
   it("uses direct Edge speech in local mode without a second article fetch", async () => {
     vi.stubEnv("NEXT_PUBLIC_LOCAL_MODE", "true");
+    vi.stubEnv("NEXT_PUBLIC_EDGE_TTS_VOICE_ID", "en-US-GuyNeural");
     const fetchMock = vi.fn().mockResolvedValue(edgeSpeechResponse());
     vi.stubGlobal("fetch", fetchMock);
     vi.spyOn(URL, "createObjectURL").mockReturnValue("blob:local-edge");
@@ -220,7 +217,6 @@ describe("generateArticleSectionAudioUrlWithMetadata", () => {
         slug: "The_Silmarillion",
         sectionKey: "summary",
         sourceHash: "source-hash",
-        provider: "openai",
         localText: "Already fetched canonical local narration.",
       }),
     ).resolves.toMatchObject({

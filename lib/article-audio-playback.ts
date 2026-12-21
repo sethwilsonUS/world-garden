@@ -4,14 +4,17 @@ import {
   type ArticleNarrationTrack,
 } from "@/lib/section-narration";
 import type { TtsAudioUrlResult } from "@/lib/tts-client";
-import { normalizeTtsProvider, type TtsMetadata } from "@/lib/tts-profile";
+import {
+  DEFAULT_EDGE_TTS_VOICE,
+  getEdgeTtsProfile,
+  normalizeTtsProvider,
+  type TtsMetadata,
+} from "@/lib/tts-profile";
+
+export const ARTICLE_AUDIO_PROFILE = getEdgeTtsProfile(DEFAULT_EDGE_TTS_VOICE);
 
 export type AudioPlaybackStatus =
-  | "idle"
-  | "loading"
-  | "playing"
-  | "paused"
-  | "error";
+  "idle" | "loading" | "playing" | "paused" | "error";
 
 export type AudioPlaybackMode = "single" | "play_all";
 
