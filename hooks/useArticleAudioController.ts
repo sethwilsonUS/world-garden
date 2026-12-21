@@ -23,9 +23,9 @@ import {
   type PlaybackRate,
 } from "@/hooks/usePlaybackRate";
 import { analytics } from "@/lib/analytics";
-import { getQuotaFallbackNoticeForPlayback } from "@/lib/audio-fallback-notice";
 import {
   getCachedSummaryAudio,
+  evictArticleAudio,
   preloadAudioUrl,
   primeSummaryAudio,
 } from "@/lib/audio-prefetch";
@@ -45,8 +45,10 @@ import {
   type AudioStartupSource,
 } from "@/lib/audio-startup";
 import {
+  ARTICLE_AUDIO_PROFILE,
   buildCachedTtsResult,
   buildPlayAllQueue,
+  isReusableArticleAudio,
   createIdleAudioPlayback,
   getAudioRetryTarget,
   type AudioPlaybackMode,
@@ -64,12 +66,12 @@ import {
 } from "@/lib/section-narration";
 import { TTS_NORM_VERSION } from "@/lib/tts-normalize";
 import type { TtsAudioUrlResult } from "@/lib/tts-client";
-import { doesTtsMetadataMatch, getTtsMetadata } from "@/lib/tts-profile";
-import { useTtsProfile } from "@/lib/tts-audience";
-import { generateArticleSectionAudioUrlWithMetadata } from "@/lib/article-section-audio-client";
+import {
+  ArticleNarrationChangedError,
+  generateArticleSectionAudioUrlWithMetadata,
+} from "@/lib/article-section-audio-client";
 
 const PLAY_ALL_WARM_WINDOW = 2;
-const PLAY_ALL_PREFETCH_WAIT_TIMEOUT_MS = 5_000;
 const SLOW_TTS_LOADING_NUDGE_MS = 8_000;
 
 type ArticleAudioArticle = Article & {
@@ -87,7 +89,7 @@ type UseArticleAudioControllerArgs = {
   ownsMediaSession?: boolean;
   slug: string;
   article: ArticleAudioArticle | null;
-  badgeTrackingEnabled: boolean;
+  listenerId: string | null | undefined;
   updateProgress: UpdateProgress;
 };
 
@@ -129,7 +131,7 @@ const canUseViewportAudioWarm = (): boolean => {
 export const useArticleAudioController = ({
   slug,
   article,
-  badgeTrackingEnabled,
+  listenerId,
   updateProgress,
   claimPlayback,
   ownsMediaSession = true,
@@ -144,14 +146,9 @@ export const useArticleAudioController = ({
     isStartingArticle,
   } = useArticleAudioExports();
   const { rate: playbackRate, setRate: setPlaybackRate } = usePlaybackRate();
-  const activeTtsProfile = useTtsProfile();
 
   const articleId = article?._id as Id<"articles"> | undefined;
-  const activeTtsCacheKey = activeTtsProfile.ttsCacheKey;
-  const activeTtsMetadata = useMemo(
-    () => getTtsMetadata(activeTtsProfile),
-    [activeTtsProfile],
-  );
+  const activeTtsCacheKey = ARTICLE_AUDIO_PROFILE.ttsCacheKey;
   const narrationTracks = useMemo(
     () => (article ? buildArticleNarrationTracks(article) : []),
     [article],
@@ -165,7 +162,7 @@ export const useArticleAudioController = ({
   )?.sourceHash;
   const cachedAudio = useQuery(
     api.audio.getAllSectionAudio,
-    articleId && activeTtsProfile.provider === "edge"
+    articleId
       ? {
           articleId,
           ttsNormVersion: TTS_NORM_VERSION,
@@ -208,10 +205,6 @@ export const useArticleAudioController = ({
   const [trackingSectionKey, setTrackingSectionKey] = useState<string | null>(
     null,
   );
-  const [fallbackVoiceNotice, setFallbackVoiceNotice] = useState<string | null>(
-    null,
-  );
-
   const activeSectionIndex = audioPlayback.sectionIdx;
   const isPaused = audioPlayback.status === "paused";
   const isSpeaking =
@@ -227,12 +220,11 @@ export const useArticleAudioController = ({
   const pendingAutoPlay = useRef(false);
   const [warmRegion, setWarmRegion] = useState<HTMLDivElement | null>(null);
   const viewportWarmedArticleKey = useRef<string | null>(null);
-  const fallbackNoticeArticleKey = useRef<string | null>(null);
   const activeAudioRequestKey = useRef<string | null>(null);
   const slowLoadingTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const isPlayingAllRef = useRef(isPlayingAll);
   const ttsCache = useRef<Map<string, TtsAudioUrlResult>>(new Map());
   const ttsRequestCache = useRef(createAudioRequestCache());
+  const refreshRequired = useRef<ArticleNarrationChangedError | null>(null);
   const seededStartupPath = useRef<Map<string, AudioStartupPath>>(new Map());
   const activeAudioIdentityRef = useRef<string | null>(null);
 
@@ -316,7 +308,6 @@ export const useArticleAudioController = ({
       }
       activeAudioRequestKey.current = null;
       pendingAutoPlay.current = false;
-      isPlayingAllRef.current = false;
     },
     [clearSlowLoadingTimer],
   );
@@ -327,9 +318,9 @@ export const useArticleAudioController = ({
       sectionKey: string,
       options: { force?: boolean; owner?: AudioRequestOwner } = {},
     ): Promise<TtsAudioUrlResult> => {
-      if (!options.force && ttsCache.current.has(sectionKey)) {
-        return ttsCache.current.get(sectionKey)!;
-      }
+      const ready = ttsCache.current.get(sectionKey);
+      if (!options.force && isReusableArticleAudio(ready)) return ready;
+      if (refreshRequired.current) throw refreshRequired.current;
 
       const narrationTrack = narrationTracks.find(
         (track) => track.sectionKey === sectionKey,
@@ -343,14 +334,30 @@ export const useArticleAudioController = ({
       const result = await startAudioRequest(
         requestCache,
         sectionKey,
-        () =>
-          generateArticleSectionAudioUrlWithMetadata({
+        async () => {
+          const clip = await generateArticleSectionAudioUrlWithMetadata({
             slug,
             sectionKey,
             sourceHash: narrationTrack.sourceHash,
-            provider: activeTtsProfile.provider,
             localText: text,
-          }),
+          }).catch((error) => {
+            // Let loaded audio finish. A speculative 409 is permanent for this
+            // narration and must not trigger the usual foreground retry.
+            if (
+              error instanceof ArticleNarrationChangedError &&
+              requestCache === ttsRequestCache.current
+            ) {
+              refreshRequired.current = error;
+            }
+            throw error;
+          });
+          if (!isReusableArticleAudio(clip)) {
+            throw new Error(
+              "The narrator changed. Refresh the page to listen.",
+            );
+          }
+          return clip;
+        },
         {
           force: options.force,
           owner: options.owner,
@@ -365,7 +372,7 @@ export const useArticleAudioController = ({
       }
       return result;
     },
-    [activeTtsProfile.provider, narrationTracks, slug],
+    [narrationTracks, slug],
   );
 
   const getTextForSection = useCallback(
@@ -376,18 +383,29 @@ export const useArticleAudioController = ({
   );
 
   const getCachedAudioResult = useCallback(
-    (sectionKey: string): TtsAudioUrlResult | null => {
+    (sectionKey: string) => {
       if (bypassAudioCacheForStress) return null;
-      const result = buildCachedTtsResult(
+      return buildCachedTtsResult(
         cachedAudio?.urls[sectionKey],
         cachedAudio?.metadata?.[sectionKey],
-        activeTtsMetadata,
+        narrationTracks.find((track) => track.sectionKey === sectionKey)
+          ?.sourceHash,
+        cachedAudio?.byteLengths?.[sectionKey],
       );
-      return doesTtsMetadataMatch(result?.metadata, activeTtsMetadata)
-        ? result
-        : null;
     },
-    [activeTtsMetadata, bypassAudioCacheForStress, cachedAudio],
+    [bypassAudioCacheForStress, cachedAudio, narrationTracks],
+  );
+
+  const getPrefetchedAudio = useCallback(
+    (sectionKey: string) => {
+      const result =
+        getAudioRequestResult(ttsRequestCache.current, sectionKey) ??
+        (sectionKey === "summary"
+          ? getCachedSummaryAudio(slug, summarySourceHash)
+          : null);
+      return isReusableArticleAudio(result) ? result : null;
+    },
+    [slug, summarySourceHash],
   );
 
   const seedAudioResult = useCallback(
@@ -399,35 +417,14 @@ export const useArticleAudioController = ({
       ttsCache.current.set(sectionKey, result);
       primeAudioRequest(ttsRequestCache.current, sectionKey, result);
       if (sectionKey === "summary") {
-        primeSummaryAudio(slug, result, activeTtsProfile, summarySourceHash);
+        primeSummaryAudio(slug, result, summarySourceHash);
       }
       preloadAudioUrl(result.url);
       if (startupPath) {
         seededStartupPath.current.set(sectionKey, startupPath);
       }
     },
-    [activeTtsProfile, slug, summarySourceHash],
-  );
-
-  const seedSummaryAudio = useCallback(
-    (result: TtsAudioUrlResult) => {
-      seedAudioResult("summary", result);
-    },
-    [seedAudioResult],
-  );
-
-  const showFallbackNoticeForPlayback = useCallback(
-    (result: TtsAudioUrlResult) => {
-      const notice = getQuotaFallbackNoticeForPlayback({
-        articleKey: slug,
-        announcedArticleKey: fallbackNoticeArticleKey.current,
-        fallbackReason: result.fallbackReason,
-      });
-      if (!notice) return;
-      fallbackNoticeArticleKey.current = notice.articleKey;
-      setFallbackVoiceNotice(notice.message);
-    },
-    [slug],
+    [slug, summarySourceHash],
   );
 
   const trackAudioStartup = useCallback(
@@ -443,34 +440,39 @@ export const useArticleAudioController = ({
         source,
         path,
         provider: result.metadata.provider,
-        fallback: result.metadata.provider !== activeTtsProfile.provider,
+        fallback: false,
         timing: bucketAudioStartupMs(getStartupNow() - startedAt),
       });
     },
-    [activeTtsProfile.provider],
+    [],
   );
 
-  useEffect(() => {
-    const cachedSummary = getCachedAudioResult("summary");
-    if (!cachedSummary) return;
-    seedSummaryAudio(cachedSummary);
-  }, [getCachedAudioResult, seedSummaryAudio]);
-
-  // Browsing hints only preload clips we already have. A miss must never
-  // enter the playback request cache or start a generation.
+  // Hints may verify stored bytes. Only listening may start synthesis.
   const preloadCachedAudio = useCallback(
-    (sectionKey: string) => {
-      const result =
-        ttsCache.current.get(sectionKey) ??
-        getCachedAudioResult(sectionKey) ??
-        getAudioRequestResult(ttsRequestCache.current, sectionKey) ??
-        (sectionKey === "summary"
-          ? getCachedSummaryAudio(slug, activeTtsProfile, summarySourceHash)
-          : null);
-      if (result) preloadAudioUrl(result.url);
-      return result;
+    (sectionKey: string): Promise<TtsAudioUrlResult | null> | null => {
+      const ready =
+        ttsCache.current.get(sectionKey) ?? getPrefetchedAudio(sectionKey);
+      if (isReusableArticleAudio(ready)) {
+        preloadAudioUrl(ready.url);
+        return Promise.resolve(ready);
+      }
+      const requests = ttsRequestCache.current;
+      if (requests.has(sectionKey)) return null;
+      const reading = getCachedAudioResult(sectionKey);
+      if (!reading) return null;
+      return reading.then((result) => {
+        if (
+          isReusableArticleAudio(result) &&
+          ttsRequestCache.current === requests &&
+          !requests.has(sectionKey) &&
+          !ttsCache.current.has(sectionKey)
+        ) {
+          seedAudioResult(sectionKey, result, "convex");
+        }
+        return result;
+      });
     },
-    [activeTtsProfile, getCachedAudioResult, slug, summarySourceHash],
+    [getCachedAudioResult, getPrefetchedAudio, seedAudioResult],
   );
 
   const warmSummaryForIntent = useCallback(() => {
@@ -479,14 +481,15 @@ export const useArticleAudioController = ({
 
   const warmPlayAllSection = useCallback(
     async (sectionKey: string): Promise<TtsAudioUrlResult | null> => {
-      const cached = preloadCachedAudio(sectionKey);
-      if (cached) return cached;
+      const warmRequestId = requestId.current;
+      const pending = preloadCachedAudio(sectionKey);
+      const cached = pending && (await pending);
+      if (cached || requestId.current !== warmRequestId) return cached;
 
       const text = getTextForSection(sectionKey);
       if (!text) return null;
 
       try {
-        const warmRequestId = requestId.current;
         const result = await generateTtsFromApi(text, sectionKey, {
           owner: "warm",
         });
@@ -579,10 +582,6 @@ export const useArticleAudioController = ({
     playbackRate,
   });
 
-  useEffect(() => {
-    isPlayingAllRef.current = isPlayingAll;
-  }, [isPlayingAll]);
-
   /**
    * Put a track's audio in the element. Returning to the URL that is already
    * loaded (Next, then Previous before the next section arrives) changes no
@@ -610,6 +609,17 @@ export const useArticleAudioController = ({
     if (!audio || !sectionKey || requestId.current !== currentRequest) return;
     // Both the play promise and the native error event can report this load.
     requestId.current += 1;
+    const failed = ttsCache.current.get(sectionKey);
+    if (failed && failed.url === audioUrlRef.current) {
+      evictArticleAudio(
+        slug,
+        failed,
+        sectionKey === "summary" ? summarySourceHash : undefined,
+      );
+      ttsCache.current.delete(sectionKey);
+      clearAudioRequest(ttsRequestCache.current, sectionKey);
+      seededStartupPath.current.delete(sectionKey);
+    }
     // An undecodable clip needs a fresh URL even if we never played it.
     // The element may still report the previous section's playhead.
     const hasMetadata = Number.isFinite(audio.duration) && audio.duration > 0;
@@ -705,16 +715,14 @@ export const useArticleAudioController = ({
       clearSlowLoadingTimer();
       ttsCache.current.clear();
       ttsRequestCache.current = createAudioRequestCache();
+      refreshRequired.current = null;
       seededStartupPath.current.clear();
       playAllQueue.current = [];
       activeAudioRequestKey.current = null;
       pendingAutoPlay.current = false;
-      isPlayingAllRef.current = false;
       viewportWarmedArticleKey.current = null;
-      fallbackNoticeArticleKey.current = null;
       setTrackingSectionKey(null);
       setAudioError(null);
-      setFallbackVoiceNotice(null);
       setFinishedPlaying(false);
       audioRef.current?.pause();
       resetAudioPlayback();
@@ -835,11 +843,10 @@ export const useArticleAudioController = ({
 
       const memoryCached =
         !replaceBrokenAudio && ttsCache.current.get(sectionKey);
-      if (memoryCached) {
+      if (memoryCached && isReusableArticleAudio(memoryCached)) {
         const startupPath =
           seededStartupPath.current.get(sectionKey) ?? "memory";
         seededStartupPath.current.delete(sectionKey);
-        showFallbackNoticeForPlayback(memoryCached);
         loadAudioUrl(memoryCached.url);
         pendingAutoPlay.current = true;
         trackAudioStartup(
@@ -847,23 +854,6 @@ export const useArticleAudioController = ({
           source,
           startupPath,
           memoryCached,
-          startupStartedAt,
-        );
-        return;
-      }
-
-      const convexCached =
-        !replaceBrokenAudio && getCachedAudioResult(sectionKey);
-      if (convexCached) {
-        seedAudioResult(sectionKey, convexCached);
-        showFallbackNoticeForPlayback(convexCached);
-        loadAudioUrl(convexCached.url);
-        pendingAutoPlay.current = true;
-        trackAudioStartup(
-          scope,
-          source,
-          "convex",
-          convexCached,
           startupStartedAt,
         );
         return;
@@ -894,47 +884,43 @@ export const useArticleAudioController = ({
         clearSlowLoadingTimer();
         seedAudioResult(sectionKey, result);
         seededStartupPath.current.delete(sectionKey);
-        showFallbackNoticeForPlayback(result);
         loadAudioUrl(result.url);
         trackAudioStartup(scope, source, path, result, startupStartedAt);
       };
 
-      const prefetchedAudio =
-        sectionKey === "summary"
-          ? (getCachedSummaryAudio(slug, activeTtsProfile, summarySourceHash) ??
-            getAudioRequestResult(ttsRequestCache.current, sectionKey))
-          : getAudioRequestResult(ttsRequestCache.current, sectionKey);
-      // Only wait for work started by a listening action. The section route
-      // already checks the cache, so a pending link lookup needn't delay Play.
-      const inflightAudio = awaitAudioRequest(
-        ttsRequestCache.current,
-        sectionKey,
-        {
-          staleAfterMs: PLAY_ALL_PREFETCH_WAIT_TIMEOUT_MS,
-          clearOnTimeout: true,
-        },
-      );
-
+      const prefetchedAudio = replaceBrokenAudio
+        ? null
+        : getPrefetchedAudio(sectionKey);
+      // Lookahead already has the section request's own deadline. Join it
+      // through completion rather than charging again after a short wait.
+      const inflightAudio =
+        replaceBrokenAudio || prefetchedAudio
+          ? null
+          : awaitAudioRequest(ttsRequestCache.current, sectionKey);
+      const stored =
+        replaceBrokenAudio || prefetchedAudio || inflightAudio
+          ? null
+          : getCachedAudioResult(sectionKey);
       resolveAudioStartup({
         memory: null,
         convex: null,
-        prefetched: replaceBrokenAudio ? null : prefetchedAudio,
-        inflight: replaceBrokenAudio ? null : inflightAudio,
+        prefetched: prefetchedAudio,
+        inflight: inflightAudio ?? stored,
         generate: () => {
           // Lookahead may fail after the listener has stopped or moved on.
           if (requestId.current !== currentRequest) {
             throw new DOMException("Playback cancelled", "AbortError");
           }
           return generateTtsFromApi(textContent, sectionKey, {
-            force:
-              replaceBrokenAudio ||
-              (isPlayingAllRef.current &&
-                (source === "play_all" || source === "auto_next")),
+            force: replaceBrokenAudio,
           });
         },
       })
         .then(({ path, result }) => {
-          finishWithAudio(path, result);
+          finishWithAudio(
+            stored && path === "prefetch" ? "convex" : path,
+            result,
+          );
         })
         .catch((error) => {
           if (requestId.current !== currentRequest) return;
@@ -957,21 +943,18 @@ export const useArticleAudioController = ({
         });
     },
     [
-      activeTtsProfile,
       claimPlayback,
       clearSlowLoadingTimer,
       failedMedia,
       generateTtsFromApi,
       getCachedAudioResult,
+      getPrefetchedAudio,
       getTextForSection,
       isPlayingAll,
       loadAudioUrl,
       narrationTracks,
       seedAudioResult,
-      showFallbackNoticeForPlayback,
-      slug,
       startSlowLoadingTimer,
-      summarySourceHash,
       trackAudioStartup,
     ],
   );
@@ -1009,7 +992,6 @@ export const useArticleAudioController = ({
 
     const first = queue.shift()!;
     playAllQueue.current = queue;
-    isPlayingAllRef.current = true;
     generateAudio(first.sectionKey, first.label, first.sectionIdx, "play_all");
     warmPlayAllQueue(queue);
   }, [article, audioElPause, generateAudio, narrationTracks, warmPlayAllQueue]);
@@ -1022,7 +1004,6 @@ export const useArticleAudioController = ({
     activeAudioRequestKey.current = null;
     playAllQueue.current = [];
     pendingAutoPlay.current = false;
-    isPlayingAllRef.current = false;
     setTrackingSectionKey(null);
     resetAudioPlayback();
     audioElPause();
@@ -1046,7 +1027,6 @@ export const useArticleAudioController = ({
       claimPlayback?.();
       generateAudio(next.sectionKey, next.label, next.sectionIdx, "auto_next");
     } else {
-      isPlayingAllRef.current = false;
       setTrackingSectionKey(null);
       resetAudioPlayback();
     }
@@ -1090,7 +1070,6 @@ export const useArticleAudioController = ({
         playAllQueue.current = narrationTracks
           .slice(trackIndex + 1)
           .map((track) => ({ ...track, label: track.title }));
-        isPlayingAllRef.current = true;
         claimPlayback?.();
         generateAudio(
           target.sectionKey,
@@ -1102,7 +1081,6 @@ export const useArticleAudioController = ({
       }
 
       playAllQueue.current = [];
-      isPlayingAllRef.current = false;
       generateAudio(
         target.sectionKey,
         target.title,
@@ -1122,7 +1100,8 @@ export const useArticleAudioController = ({
   const handlePreviousSection = useCallback(() => {
     const { previousIndex, previousStartIndex } = sectionNavigation;
     if (previousIndex === null) return;
-    if (isPlayingAll) navigateToTrack(previousStartIndex ?? previousIndex, true);
+    if (isPlayingAll)
+      navigateToTrack(previousStartIndex ?? previousIndex, true);
     else navigateToTrack(previousIndex, false);
   }, [isPlayingAll, navigateToTrack, sectionNavigation]);
 
@@ -1204,7 +1183,7 @@ export const useArticleAudioController = ({
   });
 
   useBadgeListenTracking({
-    enabled: badgeTrackingEnabled,
+    listenerId,
     articleId,
     wikiPageId: article?.wikiPageId,
     revisionId: article?.revisionId,
@@ -1288,7 +1267,6 @@ export const useArticleAudioController = ({
         return;
       }
       playAllQueue.current = [];
-      isPlayingAllRef.current = false;
       pendingAutoPlay.current = false;
       clearSlowLoadingTimer();
       audioElPause();
@@ -1336,7 +1314,6 @@ export const useArticleAudioController = ({
       return;
     }
     playAllQueue.current = [];
-    isPlayingAllRef.current = false;
     pendingAutoPlay.current = false;
     clearSlowLoadingTimer();
     audioElPause();
@@ -1454,7 +1431,6 @@ export const useArticleAudioController = ({
       playback: audioPlayback,
       error: audioError,
       retryLabel: retryTarget.ariaLabel,
-      fallbackVoiceNotice,
       finishedPlaying,
       playbackRate,
       sectionDurations: cachedAudio?.durations,

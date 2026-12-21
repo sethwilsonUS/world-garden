@@ -1,7 +1,6 @@
 "use client";
 
 import { useCallback, useEffect, useLayoutEffect, useRef } from "react";
-import { useAuth } from "@clerk/nextjs";
 import { usePathname, useRouter } from "next/navigation";
 import { parseCanonicalArticlePath } from "@/lib/article-route";
 import { useArticleAudioController } from "@/hooks/useArticleAudioController";
@@ -32,16 +31,15 @@ type SessionProps = {
   release: (slug: string) => void;
 };
 
-function PlaybackSession({
+export default function ArticlePlaybackSession({
   source,
   page,
   ownsPlayback,
   claim,
   release,
-  badgeTrackingEnabled,
-}: SessionProps & { badgeTrackingEnabled: boolean }) {
+}: SessionProps) {
   const { slug, article } = source;
-  const { updateProgress } = useHistory();
+  const { readerId, updateProgress } = useHistory();
   const router = useRouter();
   const pathname = usePathname();
   const claimPlayback = useCallback(
@@ -51,7 +49,7 @@ function PlaybackSession({
   const controller = useArticleAudioController({
     slug,
     article,
-    badgeTrackingEnabled,
+    listenerId: readerId,
     updateProgress,
     claimPlayback,
     ownsMediaSession: ownsPlayback,
@@ -163,23 +161,5 @@ function PlaybackSession({
         />
       )}
     </>
-  );
-}
-
-function AuthenticatedPlaybackSession(props: SessionProps) {
-  const { isLoaded, isSignedIn } = useAuth();
-  return (
-    <PlaybackSession
-      {...props}
-      badgeTrackingEnabled={isLoaded && isSignedIn === true}
-    />
-  );
-}
-
-export default function ArticlePlaybackSession(props: SessionProps) {
-  return process.env.NEXT_PUBLIC_LOCAL_MODE === "true" ? (
-    <PlaybackSession {...props} badgeTrackingEnabled={false} />
-  ) : (
-    <AuthenticatedPlaybackSession {...props} />
   );
 }

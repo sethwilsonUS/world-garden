@@ -83,7 +83,7 @@ describe("HomeAuthStatusBanner", () => {
 
     expect(markup).toContain("No account needed.");
     expect(markup).toContain(
-      "Sign in for more natural narration, a synced Library, and your personal podcast playlist.",
+      "Sign in to sync your Library and listening progress and create a personal podcast playlist.",
     );
     expect(markup.match(/>Sign in</g)).toHaveLength(1);
     expect(markup).not.toContain(">Library<");
@@ -110,7 +110,7 @@ describe("HomeAuthStatusBanner", () => {
     const markup = renderToStaticMarkup(createElement(HomeAuthStatusBanner));
 
     expect(markup).toContain("Connecting your account");
-    expect(markup).toContain("standard article voice");
+    expect(markup).toContain("You can keep reading and listening.");
     expect(markup).not.toContain("Dashboard has synced");
   });
 
@@ -121,7 +121,8 @@ describe("HomeAuthStatusBanner", () => {
     const markup = renderToStaticMarkup(createElement(HomeAuthStatusBanner));
 
     expect(markup).toContain("Account connection paused");
-    expect(markup).toContain("Browsing still works");
+    expect(markup).toContain("You can keep reading and listening.");
+    expect(markup).not.toContain("more natural narration");
     expect(markup).not.toContain("Dashboard has synced");
   });
 

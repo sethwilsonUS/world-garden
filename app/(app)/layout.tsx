@@ -5,7 +5,6 @@ import { AccessibleLayout } from "@/components/AccessibleLayout";
 import { ServiceWorkerRegistration } from "@/components/ServiceWorkerRegistration";
 import { ThemeProvider } from "@/components/ThemeProvider";
 import { TrendingBriefWarmup } from "@/components/TrendingBriefWarmup";
-import { PublicTtsProfileProvider } from "@/lib/tts-audience";
 
 const clerkAppearance = {
   variables: {
@@ -58,9 +57,7 @@ export default function AppLayout({
     </>
   );
 
-  return isLocal ? (
-    <PublicTtsProfileProvider>{shell}</PublicTtsProfileProvider>
-  ) : (
+  return isLocal ? shell : (
     <ClerkProvider
       dynamic
       appearance={clerkAppearance}

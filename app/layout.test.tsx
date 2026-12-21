@@ -15,12 +15,6 @@ vi.mock("@clerk/nextjs", () => {
 vi.mock("@vercel/analytics/next", () => ({ Analytics: () => null }));
 vi.mock("@vercel/speed-insights/next", () => ({ SpeedInsights: () => null }));
 
-vi.mock("@/lib/tts-profile", () => ({
-  getActiveTtsProfile: () => "test",
-  getTtsMetadata: () => ({}),
-  serializeTtsMetadataForInlineScript: () => "{}",
-}));
-
 import RootLayout from "./layout";
 
 describe("RootLayout", () => {
@@ -34,6 +28,7 @@ describe("RootLayout", () => {
     );
 
     expect(markup).toContain("Page not found");
+    expect(markup).not.toContain("__CURIO_ACTIVE_TTS_METADATA__");
     expect(markup).toContain('name="text-scale"');
     expect(markup).toContain('content="scale"');
     expect(markup).toContain("-apple-system-body");

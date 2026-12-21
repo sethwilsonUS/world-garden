@@ -3,7 +3,12 @@ import { api } from "@/convex/_generated/api";
 import type { Id } from "@/convex/_generated/dataModel";
 import { buildArticleNarrationTracks } from "@/lib/section-narration";
 import type { TtsAudioUrlResult } from "@/lib/tts-client";
-import { isTtsMetadataValid, type TtsProfile } from "@/lib/tts-profile";
+import {
+  ARTICLE_AUDIO_PROFILE,
+  buildCachedTtsResult,
+  isReusableArticleAudio,
+  rejectArticleAudio,
+} from "./article-audio-playback";
 import type { WikipediaArticle } from "@/lib/wikipedia-contracts";
 
 type PrefetchArticle = WikipediaArticle & { _id?: Id<"articles"> };
@@ -54,26 +59,20 @@ type CacheEntry = {
   result: TtsAudioUrlResult | null;
 };
 
-type SummaryTtsProfile = Pick<TtsProfile, "provider" | "ttsCacheKey">;
-
 const cache = new Map<string, CacheEntry>();
 const preloadedAudioUrls = new Set<string>();
 
-const summaryCacheKey = (
-  slug: string,
-  profile: SummaryTtsProfile,
-  sourceHash: string,
-): string => `${profile.ttsCacheKey}::${slug}::${sourceHash}`;
+const summaryCacheKey = (slug: string, sourceHash: string): string =>
+  `${ARTICLE_AUDIO_PROFILE.ttsCacheKey}::${slug}::${sourceHash}`;
 
 const startSummaryWarm = (
   slug: string,
-  profile: SummaryTtsProfile,
   sourceHash: string | undefined,
   work: () => Promise<TtsAudioUrlResult | null>,
 ): Promise<TtsAudioUrlResult | null> => {
   if (!sourceHash) return Promise.resolve(null);
 
-  const key = summaryCacheKey(slug, profile, sourceHash);
+  const key = summaryCacheKey(slug, sourceHash);
   const existing = cache.get(key);
   if (existing) return existing.promise;
 
@@ -84,18 +83,13 @@ const startSummaryWarm = (
 
   const promise = work()
     .then((result) => {
-      if (result && result.metadata.ttsCacheKey !== profile.ttsCacheKey) {
-        if (cache.get(key) === entry) cache.delete(key);
-        return result;
+      if (cache.get(key) !== entry) return cache.get(key)?.result ?? null;
+      if (!isReusableArticleAudio(result)) {
+        cache.delete(key);
+        return null;
       }
-      if (cache.get(key) === entry) {
-        if (result) {
-          entry.result = result;
-          preloadAudioUrl(result.url);
-        } else {
-          cache.delete(key);
-        }
-      }
+      entry.result = result;
+      preloadAudioUrl(result.url);
       return result;
     })
     .catch(() => {
@@ -111,15 +105,25 @@ const startSummaryWarm = (
 export const primeSummaryAudio = (
   slug: string,
   result: TtsAudioUrlResult,
-  profile: SummaryTtsProfile,
   sourceHash?: string,
 ): void => {
-  if (!sourceHash || result.metadata.ttsCacheKey !== profile.ttsCacheKey)
-    return;
-  cache.set(summaryCacheKey(slug, profile, sourceHash), {
+  if (!sourceHash || !isReusableArticleAudio(result)) return;
+  cache.set(summaryCacheKey(slug, sourceHash), {
     promise: Promise.resolve(result),
     result,
   });
+};
+
+export const evictArticleAudio = (
+  slug: string,
+  result: TtsAudioUrlResult,
+  summarySourceHash?: string,
+) => {
+  rejectArticleAudio(result);
+  preloadedAudioUrls.delete(result.url);
+  if (!summarySourceHash) return;
+  const key = summaryCacheKey(slug, summarySourceHash);
+  if (cache.get(key)?.result === result) cache.delete(key);
 };
 
 export const preloadAudioUrl = (url: string): void => {
@@ -136,35 +140,30 @@ export const preloadAudioUrl = (url: string): void => {
 export const warmSummaryAudio = async (
   slug: string,
   fetchArticle: FetchArticleFn,
-  profile: TtsProfile,
   convex: Pick<ConvexReactClient, "query">,
 ): Promise<TtsAudioUrlResult | null> => {
   try {
     const article = await fetchArticleCached(slug, fetchArticle);
     const articleId = article._id;
-    if (!articleId || profile.provider !== "edge") return null;
+    if (!articleId) return null;
     const summaryTrack = buildArticleNarrationTracks(article).find(
       (track) => track.sectionKey === "summary",
     );
     if (!summaryTrack) return null;
     const { sectionKey, sourceHash } = summaryTrack;
-    return await startSummaryWarm(slug, profile, sourceHash, async () => {
+    return await startSummaryWarm(slug, sourceHash, async () => {
       const cached = await convex.query(api.audio.getAllSectionAudio, {
         articleId,
-        ttsNormVersion: profile.ttsNormVersion,
-        ttsCacheKey: profile.ttsCacheKey,
+        ttsNormVersion: ARTICLE_AUDIO_PROFILE.ttsNormVersion,
+        ttsCacheKey: ARTICLE_AUDIO_PROFILE.ttsCacheKey,
         sourceHashes: [{ sectionKey, sourceHash }],
       });
-      const url = cached.urls[sectionKey];
-      const metadata = cached.metadata[sectionKey];
-      if (
-        !url ||
-        !isTtsMetadataValid(metadata) ||
-        metadata.ttsCacheKey !== profile.ttsCacheKey
-      ) {
-        return null;
-      }
-      return { url, metadata };
+      return await buildCachedTtsResult(
+        cached.urls[sectionKey],
+        cached.metadata[sectionKey],
+        sourceHash,
+        cached.byteLengths?.[sectionKey],
+      );
     });
   } catch {
     return null;
@@ -174,32 +173,28 @@ export const warmSummaryAudio = async (
 /** Returns the cached blob URL if the audio is ready, or `null`. */
 export const getCachedSummaryUrl = (
   slug: string,
-  profile: SummaryTtsProfile,
   sourceHash?: string,
 ): string | null =>
   sourceHash
-    ? (cache.get(summaryCacheKey(slug, profile, sourceHash))?.result?.url ??
-      null)
+    ? (cache.get(summaryCacheKey(slug, sourceHash))?.result?.url ?? null)
     : null;
 
 /** Returns the cached audio result if it is ready, or `null`. */
 export const getCachedSummaryAudio = (
   slug: string,
-  profile: SummaryTtsProfile,
   sourceHash?: string,
 ): TtsAudioUrlResult | null =>
   sourceHash
-    ? (cache.get(summaryCacheKey(slug, profile, sourceHash))?.result ?? null)
+    ? (cache.get(summaryCacheKey(slug, sourceHash))?.result ?? null)
     : null;
 
 /** Returns a promise that resolves when the audio is ready (or `null` on failure). */
 export const awaitSummaryAudio = (
   slug: string,
-  profile: SummaryTtsProfile,
   sourceHash?: string,
 ): Promise<string | null> | null =>
   sourceHash
     ? (cache
-        .get(summaryCacheKey(slug, profile, sourceHash))
+        .get(summaryCacheKey(slug, sourceHash))
         ?.promise.then((result) => result?.url ?? null) ?? null)
     : null;

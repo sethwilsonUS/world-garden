@@ -40,6 +40,7 @@ export type AudioCacheSaveAttestationPayload = {
   byteLength?: number;
   ledgerAssetKey?: string;
   expectedExistingLedgerAssetKey?: string;
+  expectedExistingStorageId?: string;
   ledgerSource?: AiCostSource;
 };
 
@@ -102,4 +103,7 @@ export const buildAudioCacheSaveAttestationPayload = (
   args.ledgerAssetKey ?? null,
   args.expectedExistingLedgerAssetKey ?? null,
   args.ledgerSource ?? null,
+  ...(args.expectedExistingStorageId !== undefined
+    ? [args.expectedExistingStorageId]
+    : []),
 ];

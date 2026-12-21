@@ -23,6 +23,7 @@ type HarnessProps = {
   title?: string;
   durationSeconds?: number;
   enabled?: boolean;
+  listenerId?: string;
   onBadgesAwarded?: (args: {
     articleTitle: string;
     badges: AwardedBadgeProgress[];
@@ -44,12 +45,13 @@ const Harness = ({
   slug = "Roman_roads",
   title = "Roman roads",
   durationSeconds = 10,
-  enabled,
+  enabled = true,
+  listenerId = "reader-A",
   onBadgesAwarded,
   resolveAwardedBadges,
 }: HarnessProps) => {
   useBadgeListenTracking({
-    enabled,
+    listenerId: enabled ? listenerId : null,
     articleId: harnessArticleId as never,
     wikiPageId,
     revisionId: "revision-1",
@@ -117,6 +119,62 @@ describe("useBadgeListenTracking", () => {
     container.remove();
     vi.useRealTimers();
   });
+
+  it.each(["award", "retry", "unauthorized"])(
+    "keeps a late %s with the old reader and samples only new playback for the next",
+    async (outcome) => {
+      const audio = createAudioStub();
+      const pending = Promise.withResolvers<unknown>();
+      const reportProgress = vi
+        .fn()
+        .mockReturnValueOnce(pending.promise)
+        .mockResolvedValue(undefined);
+      const onBadgesAwarded = vi.fn();
+      const listen = async (listenerId: string) => {
+        await act(async () => {
+          root.render(
+            <Harness
+              listenerId={listenerId}
+              audio={audio}
+              trackingSectionKey="summary"
+              isPlaying
+              reportProgress={reportProgress}
+              onBadgesAwarded={onBadgesAwarded}
+            />,
+          );
+        });
+      };
+      const advanceTo = (time: number) => {
+        while (audio.currentTime < time) {
+          audio.currentTime += 1;
+          vi.advanceTimersByTime(1_000);
+        }
+      };
+      await listen("reader-A");
+      advanceTo(6);
+      expect(reportProgress).toHaveBeenCalledTimes(1);
+      await listen("reader-B");
+      await act(async () => {
+        if (outcome === "award") {
+          pending.resolve({ awardedBadges: [{ key: "history" }] });
+        } else {
+          pending.reject(new Error(outcome));
+        }
+      });
+      advanceTo(9);
+      window.dispatchEvent(new Event("pagehide"));
+      expect(onBadgesAwarded).not.toHaveBeenCalled();
+      expect(reportProgress).toHaveBeenCalledTimes(2);
+      expect(reportProgress.mock.calls[0][0]).toMatchObject({
+        expectedUserId: "reader-A",
+        heardRanges: [{ startSecond: 0, endSecond: 5 }],
+      });
+      expect(reportProgress.mock.calls[1][0]).toMatchObject({
+        expectedUserId: "reader-B",
+        heardRanges: [{ startSecond: 6, endSecond: 9 }],
+      });
+    },
+  );
 
   it("flushes heard ranges when playback pauses", async () => {
     const audio = createAudioStub();
@@ -571,6 +629,45 @@ describe("useBadgeListenTracking", () => {
         progressStartedAt: nextSectionStartedAt,
       }),
     ]);
+  });
+
+  it("uses current callbacks without resetting samples or reports on quarter-second renders", async () => {
+    const audio = createAudioStub();
+    audio.playbackRate = 2;
+    const report = vi.fn().mockResolvedValue({ awardedBadgeKeys: ["history"] });
+    const resolve = vi.fn().mockResolvedValue([{ key: "history" }]);
+    const award = vi.fn();
+    const render = async (tick: number) => {
+      await act(async () => {
+        root.render(
+          <Harness
+            audio={audio}
+            durationSeconds={20}
+            trackingSectionKey="summary"
+            isPlaying
+            reportProgress={(batch) => report(tick, batch)}
+            resolveAwardedBadges={(keys) => resolve(tick, keys)}
+            onBadgesAwarded={(badges) => award(tick, badges)}
+          />,
+        );
+      });
+    };
+    await render(0);
+    for (let tick = 1; tick <= 40; tick++) {
+      audio.currentTime = tick / 2;
+      await act(async () => {
+        vi.advanceTimersByTime(250);
+      });
+      await render(tick);
+    }
+    expect(
+      report.mock.calls.map(([tick, batch]) => [tick, batch.heardRanges]),
+    ).toEqual([
+      [19, [{ startSecond: 0, endSecond: 10 }]],
+      [39, [{ startSecond: 10, endSecond: 20 }]],
+    ]);
+    expect(resolve.mock.calls.map(([tick]) => tick)).toEqual([19, 39]);
+    expect(award.mock.calls.map(([tick]) => tick)).toEqual([19, 39]);
   });
 
   it("keeps one listening session across periodic five-second flushes", async () => {

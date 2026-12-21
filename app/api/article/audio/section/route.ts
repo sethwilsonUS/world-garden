@@ -1,9 +1,12 @@
-import { auth } from "@clerk/nextjs/server";
 import { anyApi } from "convex/server";
 import { fetchMutation, fetchQuery } from "convex/nextjs";
 import { after, NextRequest, NextResponse } from "next/server";
 import type { Id } from "@/convex/_generated/dataModel";
-import { isCompleteEdgeMp3 } from "@/lib/edge-tts-audio";
+import { readStoredEdgeSectionAudio } from "@/lib/edge-tts-audio";
+import {
+  createRequestDeadline,
+  runWithAbortSignal,
+} from "@/lib/request-deadline";
 import { estimateAudioDurationSeconds } from "@/lib/article-audio-duration";
 import { resolveCanonicalArticleNarrationTrack } from "@/lib/article-section-audio";
 import { fetchArticleByTitle, slugToTitle } from "@/convex/lib/wikipedia";
@@ -19,7 +22,6 @@ import { isLocalSpeechMode } from "@/lib/runtime-mode";
 import { signTtsRequest } from "@/lib/tts-request-attestation";
 import { TtsTimeoutError } from "@/lib/tts-contract";
 import { generateTtsAudioWithMetadata } from "@/lib/tts-client";
-import { resolveTtsProviderAccess } from "@/lib/tts-access-policy";
 import {
   createAudioCacheLedgerAssetKey,
   recordAudioCacheReadResultBestEffort,
@@ -29,10 +31,8 @@ import {
 import {
   buildTtsMetadataHeaders,
   doesTtsMetadataMatch,
-  getTtsMetadata,
-  getTtsProfile,
-  normalizeTtsProvider,
-  type TtsFallbackReason,
+  DEFAULT_EDGE_TTS_VOICE,
+  getEdgeTtsProfile,
   type TtsMetadata,
 } from "@/lib/tts-profile";
 
@@ -59,6 +59,8 @@ type StoredArticle = {
 type CachedSectionAudio = {
   urls: Record<string, string>;
   durations?: Record<string, number>;
+  byteLengths?: Record<string, number>;
+  storageIds?: Record<string, Id<"_storage">>;
   metadata: Record<string, Record<string, string>>;
   ledgerAssetKeys?: Record<string, string>;
 };
@@ -89,32 +91,6 @@ const getCanonicalArticle = async (
   })) as StoredArticle | null;
 };
 
-const getSession = async (): Promise<{
-  userId: string | null;
-  convexToken?: string;
-}> => {
-  if (isLocalSpeechMode()) return { userId: null };
-
-  try {
-    const session = await auth();
-    if (!session.userId) return { userId: null };
-    const convexToken = await session
-      .getToken({ template: "convex" })
-      .catch(() => null);
-    return {
-      userId: session.userId,
-      ...(convexToken ? { convexToken } : {}),
-    };
-  } catch (error) {
-    if (error instanceof DOMException && error.name === "AbortError")
-      throw error;
-    console.warn(
-      "[/api/article/audio/section] authentication unavailable; using Edge",
-    );
-    return { userId: null };
-  }
-};
-
 const fetchWithTimeout = async (
   input: RequestInfo | URL,
   init: RequestInit,
@@ -127,11 +103,7 @@ const fetchWithTimeout = async (
   return await fetch(input, { ...init, signal });
 };
 
-const audioResponse = (
-  blob: Blob,
-  metadata: TtsMetadata,
-  fallbackReason?: TtsFallbackReason,
-): NextResponse =>
+const audioResponse = (blob: Blob, metadata: TtsMetadata): NextResponse =>
   new NextResponse(blob, {
     status: 200,
     headers: {
@@ -139,36 +111,9 @@ const audioResponse = (
       "Content-Type": blob.type || "audio/mpeg",
       "Content-Length": String(blob.size),
       "X-Curio-TTS-Audio-Bytes": String(blob.size),
-      ...buildTtsMetadataHeaders(metadata, {
-        fallback: fallbackReason != null,
-        fallbackReason,
-      }),
+      ...buildTtsMetadataHeaders(metadata),
     },
   });
-
-const fetchCachedAudioBlob = async (
-  url: string,
-  provider: TtsMetadata["provider"],
-): Promise<Blob | null> => {
-  try {
-    const response = await fetchWithTimeout(
-      url,
-      { cache: "no-store" },
-      CACHE_READ_TIMEOUT_MS,
-    );
-    if (response.status !== 200) return null;
-    if (provider === "edge") {
-      const audio = new Uint8Array(await response.arrayBuffer());
-      return isCompleteEdgeMp3(response.headers, audio)
-        ? new Blob([audio], { type: "audio/mpeg" })
-        : null;
-    }
-    const blob = await response.blob();
-    return blob.size > 0 ? blob : null;
-  } catch {
-    return null;
-  }
-};
 
 type PersistGeneratedAudioArgs = {
   articleId: Id<"articles">;
@@ -178,6 +123,7 @@ type PersistGeneratedAudioArgs = {
   text: string;
   metadata: TtsMetadata;
   expectedExistingLedgerAssetKey?: string;
+  expectedExistingStorageId?: Id<"_storage">;
 };
 
 const persistGeneratedAudioAttempt = async ({
@@ -189,6 +135,7 @@ const persistGeneratedAudioAttempt = async ({
   metadata,
   ledgerAssetKey,
   expectedExistingLedgerAssetKey,
+  expectedExistingStorageId,
 }: PersistGeneratedAudioArgs & { ledgerAssetKey?: string }): Promise<void> => {
   const uploadAttestation = await createAudioCacheUploadAttestation();
   const uploadUrl = (await fetchMutation(anyApi.audio.generateUploadUrl, {
@@ -215,7 +162,6 @@ const persistGeneratedAudioAttempt = async ({
 
   const ledgerArgs = ledgerAssetKey
     ? {
-        byteLength: blob.size,
         ledgerAssetKey,
         expectedExistingLedgerAssetKey,
         ledgerSource: "interactive_article" as const,
@@ -233,6 +179,8 @@ const persistGeneratedAudioAttempt = async ({
     voiceId: metadata.voiceId,
     promptVersion: metadata.promptVersion,
     durationSeconds: estimateAudioDurationSeconds(text),
+    byteLength: blob.size,
+    expectedExistingStorageId,
     ...ledgerArgs,
   };
   const saveAttestation = await createAudioCacheSaveAttestation(saveArgs);
@@ -272,6 +220,8 @@ export const POST = async (req: NextRequest) => {
       sectionKey?: unknown;
       sourceHash?: unknown;
       provider?: unknown;
+      voiceId?: unknown;
+      expectedTtsCacheKey?: unknown;
     } | null;
     if (
       !body ||
@@ -285,20 +235,24 @@ export const POST = async (req: NextRequest) => {
       );
     }
 
-    const requestedProvider = normalizeTtsProvider(
-      typeof body.provider === "string" ? body.provider : undefined,
-    );
-    if (!requestedProvider) {
+    const expectedMetadata = getEdgeTtsProfile(DEFAULT_EDGE_TTS_VOICE);
+    // Older tabs sent a voice preference. Let compatible ones keep playing,
+    // and decline incompatible requests before doing any work or charging.
+    if (
+      (body.provider !== undefined &&
+        body.provider !== expectedMetadata.provider) ||
+      (body.voiceId !== undefined &&
+        body.voiceId !== expectedMetadata.voiceId) ||
+      (body.expectedTtsCacheKey !== undefined &&
+        body.expectedTtsCacheKey !== expectedMetadata.ttsCacheKey)
+    ) {
       return NextResponse.json(
-        { error: "A supported TTS provider is required." },
-        { status: 400, headers: NO_STORE_HEADERS },
+        { error: "The narrator changed. Refresh the page to listen." },
+        { status: 409, headers: NO_STORE_HEADERS },
       );
     }
 
-    const [article, session] = await Promise.all([
-      getCanonicalArticle(body.slug),
-      getSession(),
-    ]);
+    const article = await getCanonicalArticle(body.slug);
     if (!article) {
       return NextResponse.json(
         { error: "Article not found." },
@@ -318,14 +272,6 @@ export const POST = async (req: NextRequest) => {
       );
     }
 
-    const providerAccess = resolveTtsProviderAccess({
-      audience: session.userId ? "authenticated" : "public",
-      requestedProvider,
-      localMode: isLocalSpeechMode(),
-    });
-    const expectedMetadata = getTtsMetadata(
-      getTtsProfile(providerAccess.provider),
-    );
     const cacheArgs = article._id
       ? {
           articleId: article._id,
@@ -338,15 +284,25 @@ export const POST = async (req: NextRequest) => {
       : null;
 
     let expectedExistingLedgerAssetKey: string | undefined;
+    let expectedExistingStorageId: Id<"_storage"> | undefined;
     if (cacheArgs) {
+      const deadline = createRequestDeadline(
+        CACHE_READ_TIMEOUT_MS,
+        new TtsTimeoutError(),
+        req.signal,
+      );
       try {
         const readAttestation =
           await createAudioCacheReadAttestation(cacheArgs);
-        const cached = (await fetchMutation(
-          anyApi.audio.getAllSectionAudioForServer,
-          { ...cacheArgs, attestation: readAttestation },
-          session.convexToken ? { token: session.convexToken } : {},
-        )) as CachedSectionAudio;
+        const cached = await runWithAbortSignal(
+          deadline.signal,
+          () =>
+            fetchMutation(anyApi.audio.getAllSectionAudioForServer, {
+              ...cacheArgs,
+              attestation: readAttestation,
+            }) as Promise<CachedSectionAudio>,
+        );
+        expectedExistingStorageId = cached.storageIds?.[track.sectionKey];
         expectedExistingLedgerAssetKey =
           cached.ledgerAssetKeys?.[track.sectionKey];
         const url = cached.urls[track.sectionKey];
@@ -357,9 +313,16 @@ export const POST = async (req: NextRequest) => {
             expectedMetadata,
           )
         ) {
-          const cachedBlob = await fetchCachedAudioBlob(
-            url,
-            expectedMetadata.provider,
+          const cachedBlob = await runWithAbortSignal(
+            deadline.signal,
+            async () =>
+              readStoredEdgeSectionAudio(
+                await fetch(url, {
+                  cache: "no-store",
+                  signal: deadline.signal,
+                }),
+                cached.byteLengths?.[track.sectionKey],
+              ),
           );
           if (cachedBlob) {
             const cachedDurationSeconds = cached.durations?.[track.sectionKey];
@@ -374,11 +337,7 @@ export const POST = async (req: NextRequest) => {
                   ? cachedDurationSeconds
                   : estimateAudioDurationSeconds(track.text),
             });
-            return audioResponse(
-              cachedBlob,
-              expectedMetadata,
-              providerAccess.fallbackReason,
-            );
+            return audioResponse(cachedBlob, expectedMetadata);
           }
         }
       } catch (error) {
@@ -386,6 +345,14 @@ export const POST = async (req: NextRequest) => {
         console.warn(
           "[article-audio-cache] Failed to read canonical section audio.",
         );
+        return NextResponse.json(
+          {
+            error: "Saved audio is temporarily unavailable. Please try again.",
+          },
+          { status: 503, headers: NO_STORE_HEADERS },
+        );
+      } finally {
+        deadline.dispose();
       }
       recordInteractiveCacheReadAfterResponse({
         provider: expectedMetadata.provider,
@@ -411,7 +378,7 @@ export const POST = async (req: NextRequest) => {
 
     const apiBaseUrl = getRequestAudioGenerationBaseUrl(req.url);
     const generated = await generateTtsAudioWithMetadata(
-      { text: track.text, provider: providerAccess.provider },
+      { text: track.text, provider: "edge", voiceId: DEFAULT_EDGE_TTS_VOICE },
       {
         apiBaseUrl,
         signRequest: signTtsRequest,
@@ -425,8 +392,6 @@ export const POST = async (req: NextRequest) => {
       },
     );
     req.signal.throwIfAborted();
-    const fallbackReason =
-      providerAccess.fallbackReason ?? generated.fallbackReason;
 
     if (article._id) {
       after(async () => {
@@ -439,6 +404,7 @@ export const POST = async (req: NextRequest) => {
             text: track.text,
             metadata: generated.metadata,
             expectedExistingLedgerAssetKey,
+            expectedExistingStorageId,
           });
         } catch (error) {
           if (error instanceof DOMException && error.name === "AbortError")
@@ -450,7 +416,7 @@ export const POST = async (req: NextRequest) => {
       });
     }
 
-    return audioResponse(generated.blob, generated.metadata, fallbackReason);
+    return audioResponse(generated.blob, generated.metadata);
   } catch (error) {
     if (
       req.signal.aborted ||

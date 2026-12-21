@@ -78,7 +78,7 @@ const Player = ({
   } = useArticleAudioController({
     slug: article.title,
     article,
-    badgeTrackingEnabled: false,
+    listenerId: null,
     updateProgress: () => {},
   });
   return (
@@ -105,6 +105,13 @@ const Player = ({
           onWarmSummary={actions.warmSummary}
         />
       </div>
+      <button id="stop-listening" onClick={actions.stopPlayAll}>
+        Stop
+      </button>
+      <button id="retry-listening" onClick={actions.retry}>
+        Retry
+      </button>
+      <output>{state.error}</output>
       <audio ref={audioRef} src={audioSrc ?? undefined} />
     </>
   );
@@ -199,6 +206,7 @@ describe("article audio prefetch", () => {
     await act(async () => enterViewport());
 
     const url = "https://storage.example/hollin.mp3";
+    vi.mocked(fetch).mockResolvedValueOnce(new Response(sample));
     sectionCache.mockReturnValue({
       ...cacheMiss,
       urls: { "section-0": url },
@@ -209,10 +217,139 @@ describe("article audio prefetch", () => {
     expect(audio.play).not.toHaveBeenCalled();
 
     await act(async () => firstSection.click());
-    expect(audio.src).toBe(url);
+    expect(audio.src).toBe("blob:article-audio");
     expect(audio.play).toHaveBeenCalledTimes(1);
+    expect(fetch).toHaveBeenCalledOnce();
+    expect(fetch).toHaveBeenCalledWith(
+      url,
+      expect.objectContaining({ signal: expect.any(AbortSignal) }),
+    );
+  });
+
+  it.each(["stop", "retry"])(
+    "evicts failed summary audio across %s, reactive updates and remounts",
+    async (action) => {
+      const slug = action === "stop" ? "Dale" : "Lake-town";
+      const old = "https://storage.example/" + slug + ".mp3";
+      const stored = {
+        ...cacheMiss,
+        urls: { summary: old },
+        metadata: { summary: metadata },
+      };
+      query.mockResolvedValue(stored);
+      sectionCache.mockReturnValue(stored);
+      vi.mocked(fetch).mockImplementation(respondWithAudio);
+      vi.mocked(URL.createObjectURL)
+        .mockReturnValueOnce("blob:bad-" + slug)
+        .mockReturnValue("blob:replacement-" + slug);
+      const { audio, link, summary } = await renderPlayer(slug);
+      await act(async () => link.focus());
+      await act(async () => summary.click());
+      expect(audio.src).toBe("blob:bad-" + slug);
+      expect(fetch).toHaveBeenCalledOnce();
+      await act(async () => {
+        audio.dispatchEvent(new Event("error"));
+      });
+      await act(async () =>
+        container
+          .querySelector<HTMLButtonElement>("#" + action + "-listening")!
+          .click(),
+      );
+      if (action === "stop") {
+        await act(async () => root.render(null));
+        const player = await renderPlayer(slug);
+        await act(async () => player.summary.click());
+      }
+      expect(vi.mocked(fetch).mock.calls.map(([url]) => String(url))).toEqual([
+        old,
+        "/api/article/audio/section",
+      ]);
+      sectionCache.mockReturnValue({ ...stored });
+      await act(async () => root.render(null));
+      const replay = await renderPlayer(slug);
+      await act(async () => replay.summary.click());
+      expect(replay.audio.src).toBe("blob:replacement-" + slug);
+      expect(fetch).toHaveBeenCalledTimes(2);
+    },
+  );
+
+  it("plays valid Aria clips from a mixed article and only requests missing or corrupt speech", async () => {
+    const stored = {
+      urls: {
+        summary: "https://storage.example/shared.mp3",
+        "section-0": "https://storage.example/restricted.mp3",
+        "section-1": "https://storage.example/short.mp3",
+        "section-2": "https://storage.example/matching.mp3",
+      },
+      metadata: {
+        summary: metadata,
+        "section-0": { ...metadata, provider: "openai", voiceId: "marin" },
+        "section-1": metadata,
+        "section-2": metadata,
+      },
+      byteLengths: { "section-1": sample.length + 144 },
+    };
+    sectionCache.mockReturnValue(stored);
+    const spoken: string[] = [];
+    vi.mocked(fetch).mockImplementation(async (url, init) => {
+      if (url === "/api/article/audio/section") {
+        const request = JSON.parse(String(init?.body));
+        expect(request).not.toHaveProperty("provider");
+        spoken.push(request.sectionKey);
+        return await respondWithAudio();
+      }
+      return new Response(sample);
+    });
+    const { playAll, audio } = await renderPlayer("Erebor");
+    await act(async () => playAll.focus());
+    expect(spoken).toEqual([]);
+    await act(async () => playAll.click());
+    for (let i = 0; i < 5; i++) {
+      await act(async () => {
+        audio.dispatchEvent(new Event("ended"));
+      });
+    }
+    expect(audio.play).toHaveBeenCalledTimes(5);
+    expect(spoken.toSorted()).toEqual(["section-0", "section-1", "section-3"]);
+    expect(vi.mocked(fetch).mock.calls.map(([url]) => url)).not.toContain(
+      stored.urls["section-0"],
+    );
+    vi.mocked(fetch).mockClear();
+    await act(async () => playAll.click());
     expect(fetch).not.toHaveBeenCalled();
   });
+
+  it.each(["before", "after"])(
+    "finishes loaded audio and surfaces one refresh instruction when lookahead returns 409 %s the transition",
+    async (when) => {
+      const requests: string[] = [];
+      const stale = Promise.withResolvers<Response>();
+      const message = "The narrator changed. Refresh the page to listen.";
+      vi.mocked(fetch).mockImplementation(async (_url, init) => {
+        const { sectionKey } = JSON.parse(String(init?.body));
+        requests.push(sectionKey);
+        return sectionKey === "section-0" ? stale.promise : respondWithAudio();
+      });
+
+      const { playAll, audio } = await renderPlayer("Stale-" + when);
+      await act(async () => playAll.click());
+      const finish = async () =>
+        act(async () => {
+          audio.dispatchEvent(new Event("ended"));
+        });
+      if (when === "after") await finish();
+      await act(async () => {
+        stale.resolve(Response.json({ error: message }, { status: 409 }));
+      });
+      if (when === "before") {
+        expect(container.querySelector("output")?.textContent).toBe("");
+        await finish();
+      }
+      expect(audio.play).toHaveBeenCalledTimes(1);
+      expect(requests.filter((key) => key === "section-0")).toHaveLength(1);
+      expect(container.querySelector("output")?.textContent).toBe(message);
+    },
+  );
 
   it("never requests speech when the listening controls enter the viewport or receive focus", async () => {
     const enterViewport = observeViewport();
