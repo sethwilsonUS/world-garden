@@ -194,7 +194,10 @@ it("keeps the 04:45 Marin recording through the 05:15 retry and manual sync", as
     expect(audio.headers.get("Location")).toBe(media);
     expect((await download()).equals(recordedBytes)).toBe(true);
   }
-  expect(fetch).toHaveBeenCalledTimes(3);
+  // Each sync checks storage once. Daily player, feed and archive reads don't.
+  expect(vi.mocked(fetch).mock.calls.map(([url]) => url)).toEqual(
+    Array(5).fill(media),
+  );
   expect(fetchMutation.mock.calls.map(([ref]) => getFunctionName(ref))).toEqual(
     ["rateLimits:consumeRouteQuota", "rateLimits:consumeRouteQuota"],
   );

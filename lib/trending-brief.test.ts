@@ -522,7 +522,7 @@ describe("cached trending brief reuse", () => {
       const { fetchMutation, fetchQuery } = await import("convex/nextjs");
       vi.stubEnv("TTS_QUOTA_BYPASS_SECRET", "server-secret");
       vi.stubEnv("OPENAI_API_KEY", "test-key");
-      vi.stubGlobal("fetch", vi.fn());
+      vi.stubGlobal("fetch", vi.fn(async () => new Response(edgeMp3())));
       vi.spyOn(console, "info").mockImplementation(() => undefined);
       vi.spyOn(console, "error").mockImplementation(() => undefined);
       vi.mocked(getTrendingOpenAIClient).mockImplementation(() => {
@@ -570,7 +570,9 @@ describe("cached trending brief reuse", () => {
       });
       expect(getTrendingOpenAIClient).not.toHaveBeenCalled();
       expect(renderTrendingPodcastArtworkPng).not.toHaveBeenCalled();
-      expect(fetch).not.toHaveBeenCalled();
+      expect(vi.mocked(fetch).mock.calls.map(([url]) => url)).toEqual([
+        published.audioUrl,
+      ]);
     },
   );
 
@@ -667,6 +669,7 @@ describe("cached trending brief reuse", () => {
 
   it("leaves current artwork alone even when the published brief uses an older writing prompt", async () => {
     const { fetchMutation, fetchQuery } = await import("convex/nextjs");
+    vi.stubGlobal("fetch", vi.fn(async () => new Response(edgeMp3())));
     const published = {
       _id: "brief-1",
       status: "ready",
@@ -699,6 +702,65 @@ describe("cached trending brief reuse", () => {
     expect(fetchMutation).not.toHaveBeenCalled();
     expect(getTrendingOpenAIClient).not.toHaveBeenCalled();
   });
+
+  it("rejects an artwork-only sync for a missing file even if the artwork is current", async () => {
+    const { fetchMutation, fetchQuery } = await import("convex/nextjs");
+    vi.stubGlobal("fetch", vi.fn(async () => new Response(null, { status: 404 })));
+    vi.mocked(fetchQuery).mockResolvedValue({
+      status: "ready",
+      audioUrl: "https://cdn.example/removed.mp3",
+      artworkVersion: 2,
+    });
+    await expect(
+      syncDailyTrendingBrief({
+        baseUrl: "https://curiogarden.org",
+        regenArt: true,
+      }),
+    ).rejects.toThrow("Artwork refresh requires a playable recording");
+    expect(fetchMutation).not.toHaveBeenCalled();
+    expect(renderTrendingPodcastArtworkPng).not.toHaveBeenCalled();
+  });
+
+  it.each([true, false])(
+    "checks a competing repair before creating another episode (lease claimed=%s)",
+    async (claimed) => {
+      vi.stubEnv("OPENAI_API_KEY", "test-key");
+      vi.stubEnv("TTS_QUOTA_BYPASS_SECRET", "server-secret");
+      const { fetchMutation, fetchQuery } = await import("convex/nextjs");
+      const published = {
+        ...currentTrendingAudioMetadata,
+        status: "ready",
+        storageId: "replacement",
+        audioUrl: "https://cdn.example/replacement.mp3",
+      };
+      vi.mocked(fetchQuery)
+        .mockResolvedValueOnce({
+          ...published,
+          storageId: "removed",
+          audioUrl: "https://cdn.example/removed.mp3",
+        })
+        .mockResolvedValue(published);
+      vi.mocked(fetchMutation)
+        .mockResolvedValueOnce({ claimed })
+        .mockResolvedValue({ updated: true });
+      vi.stubGlobal(
+        "fetch",
+        vi.fn(async (url) =>
+          url === published.audioUrl
+            ? new Response(edgeMp3())
+            : new Response(null, { status: 404 }),
+        ),
+      );
+      await expect(
+        syncDailyTrendingBrief({ baseUrl: "https://curiogarden.org" }),
+      ).resolves.toMatchObject({ status: "already_exists", brief: published });
+      expect(vi.mocked(fetch).mock.calls.map(([url]) => url)).toEqual([
+        "https://cdn.example/removed.mp3",
+        published.audioUrl,
+      ]);
+      expect(fetchMutation).toHaveBeenCalledTimes(claimed ? 2 : 1);
+    },
+  );
 
   it("refuses a forced artwork refresh if a published Aria frame is damaged at the original length", async () => {
     vi.stubEnv("TTS_QUOTA_BYPASS_SECRET", "server-secret");
@@ -750,9 +812,13 @@ describe("cached trending brief reuse", () => {
       "trending:claimTrendingBriefJob",
       "trending:finalizeTrendingBriefJob",
     ]);
-    await expect(
-      syncDailyTrendingBrief({ baseUrl: "https://curiogarden.org" }),
-    ).resolves.toMatchObject({ status: "already_exists", brief: episode });
+    vi.stubEnv("NEXT_PUBLIC_LOCAL_MODE", "false");
+    vi.stubEnv("NEXT_PUBLIC_CONVEX_URL", "https://example.convex.cloud");
+    await expect(getDailyTrendingBriefState()).resolves.toMatchObject({
+      status: "ready",
+      brief: episode,
+    });
+    expect(fetch).toHaveBeenCalledOnce();
   });
 
   it.each([
@@ -887,15 +953,22 @@ describe("cached trending brief reuse", () => {
   });
 
   it.each([
-    "valid",
-    "truncated",
-    "broken frame",
-    "storage outage",
-    "interrupted transfer",
-    "interrupted identity transfer",
+    ["failed", "valid"],
+    ["failed", "truncated"],
+    ["failed", "broken frame"],
+    ["failed", "storage outage"],
+    ["failed", "interrupted transfer"],
+    ["failed", "interrupted identity transfer"],
+    ["ready", "valid"],
+    ["ready", "missing"],
+    ["ready", "gone"],
+    ["ready", "truncated"],
+    ["ready", "broken frame"],
+    ["ready", "storage outage"],
+    ["ready", "interrupted transfer"],
   ])(
-    "verifies unpublished Aria audio and only replaces proven damage (%s)",
-    async (condition) => {
+    "verifies %s Aria audio and only replaces proven damage (%s)",
+    async (status, condition) => {
       vi.stubEnv("OPENAI_API_KEY", "openai-key");
       vi.stubEnv("TTS_QUOTA_BYPASS_SECRET", "server-secret");
       vi.spyOn(console, "info").mockImplementation(() => undefined);
@@ -915,7 +988,9 @@ describe("cached trending brief reuse", () => {
         condition === "interrupted transfer" ||
         condition === "interrupted identity transfer";
       const transient = condition === "storage outage" || interruptedTransfer;
-      const corrupt = condition === "truncated" || condition === "broken frame";
+      const corrupt = ["truncated", "broken frame", "missing", "gone"].includes(
+        condition,
+      );
       let reads = 0;
       const speech: string[] = [];
       vi.stubGlobal(
@@ -923,6 +998,11 @@ describe("cached trending brief reuse", () => {
         vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
           if (input === url) {
             reads += 1;
+            if (condition === "missing" || condition === "gone") {
+              return new Response(null, {
+                status: condition === "missing" ? 404 : 410,
+              });
+            }
             if (condition === "storage outage" && reads === 1) {
               return new Response(null, { status: 503 });
             }
@@ -960,7 +1040,7 @@ describe("cached trending brief reuse", () => {
       } = {
         _id: "brief-1",
         trendingDate: "2026-03-11",
-        status: "failed",
+        status,
         headline: "Cached headline",
         summary: "Cached summary",
         podcastDescription: "Cached description",
@@ -975,7 +1055,7 @@ describe("cached trending brief reuse", () => {
         ...currentTrendingAudioMetadata,
         audioUrl: url,
         artworkUrl: "https://cdn.example.com/cover.png",
-        updatedAt: Date.now(),
+        updatedAt: 1_700_000_000_000,
       };
       const { fetchMutation, fetchQuery } = await import("convex/nextjs");
       vi.mocked(fetchQuery).mockImplementation(async () => persisted as never);
@@ -990,10 +1070,13 @@ describe("cached trending brief reuse", () => {
         }
         if (functionName === "trending:saveTrendingBrief") {
           const saved = args as { status: string; storageId?: string };
+          if (status === "ready" && saved.status !== "ready") {
+            throw new Error("Repairs must leave the published episode live");
+          }
           persisted = {
             ...saved,
             audioUrl: saved.storageId ? url : null,
-            updatedAt: Date.now(),
+            updatedAt: status === "ready" ? persisted.updatedAt : Date.now(),
           };
           return "brief-1" as never;
         }
@@ -1004,29 +1087,40 @@ describe("cached trending brief reuse", () => {
       });
 
       const run = () =>
-        syncDailyTrendingBrief({ baseUrl: "https://curiogarden.org" });
+        syncDailyTrendingBrief({
+          baseUrl: "https://curiogarden.org",
+          force: condition === "broken frame",
+        });
       if (transient) {
-        await expect(run()).rejects.toThrow("validating_stored_audio");
+        if (status === "ready") {
+          await expect(run()).rejects.toThrow();
+        } else {
+          await expect(run()).rejects.toThrow("validating_stored_audio");
+        }
         expect(persisted).toMatchObject({
-          status: "failed",
+          status,
           spokenSummary: "Cached spoken summary",
           storageId: "edge-storage",
         });
         expect(speech).toHaveLength(0);
       }
+      const reusePublication = status === "ready" && !corrupt;
       await expect(run()).resolves.toMatchObject({
-        status: "created",
+        status: reusePublication ? "already_exists" : "created",
+        publication: { repairedExisting: status === "ready" && corrupt },
         brief: {
           storageId: corrupt ? "fresh-audio" : "edge-storage",
           artworkStorageId: corrupt ? "fresh-cover" : "artwork-storage",
+          ...(status === "ready" ? { updatedAt: 1_700_000_000_000 } : {}),
         },
       });
+      if (reusePublication) expect(fetchMutation).not.toHaveBeenCalled();
       expect(getTrendingOpenAIClient).not.toHaveBeenCalled();
       expect(reads).toBe(transient ? 2 : 1);
       expect(speech).toEqual(
         corrupt ? [expect.stringContaining("Cached spoken summary")] : [],
       );
-      if (condition !== "valid") return;
+      if (condition !== "valid" || reusePublication) return;
 
       const operationByFunction = {
         "trending:claimTrendingBriefJob": "claim-job",

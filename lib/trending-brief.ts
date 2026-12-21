@@ -1106,23 +1106,9 @@ const getReusableTrendingAssets = async (
   };
 };
 
-const reuseTrendingBrief = (
+type CheckPublishedBrief = (
   brief: TrendingBriefRecord | null,
-  source: TrendingBriefSyncResult["source"],
-  options: { force: boolean; regenArt: boolean },
-): TrendingBriefSyncResult | null => {
-  if (!shouldReuseExistingTrendingBrief(brief, options)) return null;
-  return {
-    status: "already_exists",
-    brief,
-    source,
-    publication: {
-      reusedExisting: true,
-      repairedExisting: false,
-      regeneratedArtwork: false,
-    },
-  };
-};
+) => Promise<TrendingBriefSyncResult | null>;
 
 const generateTrendingBriefRecord = async ({
   baseUrl,
@@ -1131,6 +1117,7 @@ const generateTrendingBriefRecord = async ({
   source,
   articles,
   artworkItems,
+  reuseTrendingBrief,
 }: {
   baseUrl: string;
   force: boolean;
@@ -1138,6 +1125,7 @@ const generateTrendingBriefRecord = async ({
   source: TrendingBriefSyncResult["source"];
   articles: TrendingArticle[];
   artworkItems: TrendingArtworkItem[];
+  reuseTrendingBrief: CheckPublishedBrief;
 }): Promise<TrendingBriefSyncResult> => {
   const { trendingDate: trendingDateIso, articleTitles } = source;
   const model = getTrendingBriefModel();
@@ -1160,10 +1148,8 @@ const generateTrendingBriefRecord = async ({
   );
 
   if (!claim.claimed) {
-    const latest = reuseTrendingBrief(
+    const latest = await reuseTrendingBrief(
       await getStoredTrendingBrief(trendingDateIso),
-      source,
-      { force, regenArt },
     );
     if (latest) return latest;
     throw new Error(
@@ -1222,7 +1208,7 @@ const generateTrendingBriefRecord = async ({
   try {
     // The previous worker may have published or saved validated prose just before handoff.
     const existing = await getStoredTrendingBrief(trendingDateIso);
-    const published = reuseTrendingBrief(existing, source, { force, regenArt });
+    const published = await reuseTrendingBrief(existing);
     if (published) {
       await finalizeReadyJob();
       return published;
@@ -1588,8 +1574,34 @@ export const syncDailyTrendingBrief = async ({
     trendingDate: trendingDateIso,
     articleTitles: articles.map((article) => article.title),
   };
+  // Storage IDs are immutable. Recheck a new publication after a lease
+  // handoff, without downloading the same damaged file twice in this sync.
+  let damagedStorageId: string | undefined;
+  const reuseTrendingBrief: CheckPublishedBrief = async (brief) => {
+    if (!shouldReuseExistingTrendingBrief(brief, { force, regenArt })) {
+      return null;
+    }
+    if (damagedStorageId && brief.storageId === damagedStorageId) return null;
+    if (!(await isPublishedAudioIntact(brief))) {
+      if (regenArt) {
+        throw new Error("Artwork refresh requires a playable recording.");
+      }
+      damagedStorageId = brief.storageId;
+      return null;
+    }
+    return {
+      status: "already_exists",
+      brief,
+      source,
+      publication: {
+        reusedExisting: true,
+        repairedExisting: false,
+        regeneratedArtwork: false,
+      },
+    };
+  };
   const initial = await getStoredTrendingBrief(trendingDateIso);
-  const current = reuseTrendingBrief(initial, source, { force, regenArt });
+  const current = await reuseTrendingBrief(initial);
   if (current) return current;
   const inFlight = inFlightTrendingBriefs.get(trendingDateIso);
   if (inFlight) return inFlight;
@@ -1604,6 +1616,7 @@ export const syncDailyTrendingBrief = async ({
     source,
     articles,
     artworkItems,
+    reuseTrendingBrief,
     baseUrl,
     force,
     regenArt,

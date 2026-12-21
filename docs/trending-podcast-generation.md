@@ -27,6 +27,8 @@ Each new recording opens with this disclosure.
 
 The job saves validated prose before rendering artwork or generating speech. If artwork, narration or upload fails, the next attempt can reuse the same writing and research. A changed voice or spoken disclosure does not trigger a replacement of an already published episode. Earlier recordings, including Marin episodes, keep their original media links and publication dates.
 
+Scheduled and manual sync check the stored MP3 before reusing a published episode. A missing file, a confirmed size mismatch or a damaged current Aria frame triggers repair under the publication lease. Repair reuses matching saved prose and preserves the original RSS date. A storage outage or interrupted transfer leaves the episode untouched until the next sync. Artwork-only requests require an intact recording and never start narration. Normal player and feed reads skip the storage check.
+
 The protected `GET /api/podcast/trending/cron` runs at 04:45 UTC and retries at 05:15 UTC. `POST /api/podcast/trending/sync` provides a manual trigger. Both require `CRON_SECRET`; trusted speech also requires matching `TTS_QUOTA_BYPASS_SECRET` values in the app and Convex. Episodes publish to `/api/podcast/trending.xml` after audio and artwork complete.
 
 Monitor failures by stage, writing repairs, web-search usage and estimated text cost, strict TTS failures, and successful reuse on retries. Listener feedback helps assess depth and pacing.
