@@ -8,7 +8,7 @@ import {
   syncPictureOfDayAudio,
 } from "./picture-of-day-audio";
 import type { WikipediaPictureOfDay } from "./featured-article";
-import { getTtsMetadata, getTtsProfile } from "./tts-profile";
+import { ariaMetadata } from "../test-utils/tts-metadata";
 import { edgeMp3, edgeSpeechResponse } from "../test-utils/edge-tts-audio";
 import {
   verifyPublicAudioWriteAttestation,
@@ -329,7 +329,7 @@ describe("picture of day audio", () => {
     vi.stubEnv("AI_COST_LEDGER_MODE", "observe");
     vi.stubEnv("TTS_QUOTA_BYPASS_SECRET", PUBLICATION_SECRET);
     vi.spyOn(console, "info").mockImplementation(() => undefined);
-    const edgeMetadata = getTtsMetadata(getTtsProfile("edge"));
+    const edgeMetadata = ariaMetadata;
     let persisted: Record<string, unknown> | null = null;
     const publicationOperations: PublicAudioWriteOperation[] = [];
     const { fetchMutation, fetchQuery } = await import("convex/nextjs");

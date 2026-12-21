@@ -43,8 +43,7 @@ import {
 import { createAudioCacheLedgerAssetKey } from "@/lib/audio-cache-ledger-key";
 import {
   doesTtsMetadataMatch,
-  DEFAULT_EDGE_TTS_VOICE,
-  getEdgeTtsProfile,
+  ARIA_TTS_METADATA,
   type TtsMetadata,
 } from "@/lib/tts-profile";
 
@@ -338,7 +337,7 @@ export const warmHomepageArticleSummaries = async ({
   const run = <T>(operation: () => Promise<T>) =>
     runWithAbortSignal(signal, operation);
   const collection = collectHomepageArticleRefs(snapshot, maxArticles);
-  const expected = getEdgeTtsProfile(DEFAULT_EDGE_TTS_VOICE);
+  const expected = ARIA_TTS_METADATA;
   const result: HomepageAudioWarmResult = {
     status: "completed",
     targets: collection.articles.length,

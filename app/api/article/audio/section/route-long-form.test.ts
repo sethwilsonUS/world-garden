@@ -2,7 +2,7 @@ import { getFunctionName } from "convex/server";
 import { NextRequest } from "next/server";
 import { afterEach, expect, it, vi } from "vitest";
 import { buildArticleNarrationTracks } from "@/lib/section-narration";
-import { getEdgeTtsProfile } from "@/lib/tts-profile";
+import { ariaMetadata } from "@/test-utils/tts-metadata";
 import { edgeMp3, edgeSpeechResponse } from "@/test-utils/edge-tts-audio";
 import { POST } from "./route";
 
@@ -76,7 +76,7 @@ const requestSectionWithBadMiddle = async (
         },
         metadata: {
           summary: { provider: "edge" },
-          [history.sectionKey]: getEdgeTtsProfile(),
+          [history.sectionKey]: ariaMetadata,
         },
       };
     }

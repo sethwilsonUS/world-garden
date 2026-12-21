@@ -5,9 +5,8 @@ import { getFunctionName } from "convex/server";
 import { buildArticleNarrationTracks } from "@/lib/section-narration";
 import {
   buildTtsMetadataHeaders,
-  getTtsMetadata,
-  getTtsProfile,
 } from "@/lib/tts-profile";
+import { ariaMetadata } from "@/test-utils/tts-metadata";
 import { createAudioCacheLedgerAssetKey } from "@/lib/audio-cache-ledger";
 
 const auth = vi.hoisted(() => vi.fn());
@@ -48,7 +47,7 @@ const article = {
   sections: [],
 };
 const summary = buildArticleNarrationTracks(article)[0];
-const edgeMetadata = getTtsMetadata(getTtsProfile("edge"));
+const edgeMetadata = ariaMetadata;
 const brokenLedgerAssetKey = "00000000-0000-4000-8000-000000000001";
 
 const request = (

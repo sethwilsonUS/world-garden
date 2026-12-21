@@ -34,9 +34,7 @@ import {
 } from "@/lib/section-narration";
 import {
   doesTtsMetadataMatch,
-  DEFAULT_EDGE_TTS_VOICE,
-  getEdgeTtsProfile,
-  getTtsMetadata,
+  ARIA_TTS_METADATA,
   type TtsMetadata,
 } from "@/lib/tts-profile";
 import {
@@ -325,7 +323,7 @@ export const syncFeaturedPodcastEpisode = async ({
     throw new Error(`Featured podcast sync already running for ${feedDateIso}`);
   }
 
-  const aria = getTtsMetadata(getEdgeTtsProfile(DEFAULT_EDGE_TTS_VOICE));
+  const aria = ARIA_TTS_METADATA;
   const episodeDetails = {
     featuredDate: feedDateIso,
     articleId,

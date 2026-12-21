@@ -1,7 +1,6 @@
 import {
-  DEFAULT_EDGE_TTS_VOICE,
+  ARIA_TTS_METADATA,
   doesTtsMetadataMatch,
-  getEdgeTtsProfile,
   parseTtsMetadataFromHeaders,
   type TtsMetadata,
 } from "./tts-profile";
@@ -68,10 +67,7 @@ export const validateEdgeSectionAudio = (
   const metadata = parseTtsMetadataFromHeaders(headers);
   if (
     !metadata ||
-    !doesTtsMetadataMatch(
-      metadata,
-      getEdgeTtsProfile(DEFAULT_EDGE_TTS_VOICE),
-    ) ||
+    !doesTtsMetadataMatch(metadata, ARIA_TTS_METADATA) ||
     headers.get("Content-Type")?.split(";")[0].trim().toLowerCase() !==
       "audio/mpeg" ||
     headers.get("X-Curio-TTS-Audio-Bytes") !== String(audio.length) ||

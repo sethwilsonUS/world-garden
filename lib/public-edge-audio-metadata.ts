@@ -1,15 +1,11 @@
-import { DEFAULT_EDGE_TTS_VOICE, getEdgeTtsProfile } from "./tts-profile";
+import {
+  ARIA_TTS_METADATA,
+  doesTtsMetadataMatch,
+  type StoredTtsMetadata,
+  type TtsMetadata,
+} from "./tts-profile";
 
-const aria = getEdgeTtsProfile(DEFAULT_EDGE_TTS_VOICE);
-
-export type PublicEdgeAudioMetadata = {
-  provider?: string;
-  model?: string;
-  voiceId?: string;
-  promptVersion?: string;
-  ttsNormVersion?: string;
-  ttsCacheKey?: string;
-};
+export type PublicEdgeAudioMetadata = StoredTtsMetadata;
 
 export const hasPublicAudioMetadata = (
   metadata: PublicEdgeAudioMetadata,
@@ -23,21 +19,12 @@ export const hasPublicAudioMetadata = (
 
 export const isExactCurrentEdgeAudioMetadata = (
   metadata: PublicEdgeAudioMetadata | null | undefined,
-  expectedCacheKey = aria.ttsCacheKey,
-): boolean => {
-  const expected = {
-    ...aria,
+  expectedCacheKey = ARIA_TTS_METADATA.ttsCacheKey,
+): metadata is TtsMetadata =>
+  doesTtsMetadataMatch(metadata, {
+    ...ARIA_TTS_METADATA,
     ttsCacheKey: expectedCacheKey,
-  };
-  return (
-    metadata?.provider === expected.provider &&
-    metadata.model === expected.model &&
-    metadata.voiceId === expected.voiceId &&
-    metadata.promptVersion === expected.promptVersion &&
-    metadata.ttsNormVersion === expected.ttsNormVersion &&
-    metadata.ttsCacheKey === expected.ttsCacheKey
-  );
-};
+  });
 
 export const assertExactCurrentEdgeAudioMetadata = (
   metadata: PublicEdgeAudioMetadata,

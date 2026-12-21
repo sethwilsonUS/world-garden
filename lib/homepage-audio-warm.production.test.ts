@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { edgeMp3, edgeSpeechResponse } from "@/test-utils/edge-tts-audio";
 import type { TodayWikipediaData } from "./today-snapshot";
-import { getTtsMetadata, getTtsProfile } from "./tts-profile";
+import { ariaMetadata } from "../test-utils/tts-metadata";
 
 const mocks = vi.hoisted(() => ({
   fetchAction: vi.fn(),
@@ -46,7 +46,7 @@ vi.mock("@/lib/audio-cache-ledger-key", () => ({
 
 import { warmHomepageArticleSummaries } from "./homepage-audio-warm";
 
-const edgeMetadata = getTtsMetadata(getTtsProfile("edge"));
+const edgeMetadata = ariaMetadata;
 const snapshot: TodayWikipediaData = {
   tfa: {
     title: "Legacy",

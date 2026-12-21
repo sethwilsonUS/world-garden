@@ -33,8 +33,7 @@ import {
 import {
   buildTtsMetadataHeaders,
   doesTtsMetadataMatch,
-  DEFAULT_EDGE_TTS_VOICE,
-  getEdgeTtsProfile,
+  ARIA_TTS_METADATA,
   type TtsMetadata,
 } from "@/lib/tts-profile";
 
@@ -237,7 +236,7 @@ export const POST = async (req: NextRequest) => {
       );
     }
 
-    const expectedMetadata = getEdgeTtsProfile(DEFAULT_EDGE_TTS_VOICE);
+    const expectedMetadata = ARIA_TTS_METADATA;
     // Older tabs sent a voice preference. Let compatible ones keep playing,
     // and decline incompatible requests before doing any work or charging.
     if (

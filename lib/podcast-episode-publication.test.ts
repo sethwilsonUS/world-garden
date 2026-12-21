@@ -5,7 +5,7 @@ import {
   ARTICLE_SECTION_NARRATION_VERSION,
   buildArticleNarrationHash,
 } from "./section-narration";
-import { getTtsMetadata, getTtsProfile } from "./tts-profile";
+import { ariaMetadata, jennyMetadata } from "../test-utils/tts-metadata";
 import { verifyPublicAudioWriteAttestation } from "./public-audio-write-attestation";
 
 const mocks = vi.hoisted(() => ({
@@ -84,7 +84,7 @@ const article = {
   sections: [],
 } satisfies FetchAndCacheResult;
 
-const edgeMetadata = getTtsMetadata(getTtsProfile("edge"));
+const edgeMetadata = ariaMetadata;
 const owner = "11111111-1111-4111-8111-111111111111";
 
 const getAttestedWriteArgs = async (
@@ -266,7 +266,7 @@ describe("syncFeaturedPodcastEpisode publication attestations", () => {
       .mockResolvedValueOnce("pending-episode")
       .mockResolvedValueOnce({
         urls: { summary: "https://cache.example.test/other.mp3" },
-        metadata: { summary: getTtsProfile("edge", "en-US-JennyNeural") },
+        metadata: { summary: jennyMetadata },
         storageIds: { summary: "unrelated" },
       })
       .mockResolvedValueOnce("https://upload.example.test/section")

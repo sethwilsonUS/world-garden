@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { createPublicAudioWriteAttestation } from "../lib/public-audio-write-attestation";
-import { getTtsMetadata, getTtsProfile } from "../lib/tts-profile";
+import { ariaMetadata } from "../test-utils/tts-metadata";
 import {
   claimFeaturedEpisodeJob,
   finalizeFeaturedEpisodeJob,
@@ -19,7 +19,7 @@ const getHandler = (registeredFunction: unknown) =>
     }
   )._handler;
 
-const edgeMetadata = getTtsMetadata(getTtsProfile("edge"));
+const edgeMetadata = ariaMetadata;
 
 const createContext = (
   existing:

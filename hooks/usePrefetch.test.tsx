@@ -12,7 +12,7 @@ import { useArticleAudioController } from "./useArticleAudioController";
 import { createTestSection } from "@/lib/test-section-narration";
 import { ArticleLink } from "@/components/ArticleLink";
 import { DataContext, type DataContextValue } from "@/lib/data-context";
-import { getTtsMetadata, getTtsProfile } from "@/lib/tts-profile";
+import { ariaMetadata } from "@/test-utils/tts-metadata";
 import { edgeSpeechHeaders } from "@/test-utils/edge-tts-audio";
 
 Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
@@ -20,7 +20,7 @@ Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
 const sample = readFileSync(
   "public/audio/curio-garden-listening-sample-edge-v1.mp3",
 );
-const metadata = getTtsMetadata(getTtsProfile("edge"));
+const metadata = ariaMetadata;
 const cacheMiss = { urls: {}, metadata: {}, durations: {}, byteLengths: {} };
 const respondWithAudio = async () =>
   new Response(sample, { headers: edgeSpeechHeaders(sample.byteLength) });
@@ -496,7 +496,7 @@ describe("article audio prefetch", () => {
     for (const [reference, args] of query.mock.calls) {
       expect(getFunctionName(reference)).toBe("audio:getAllSectionAudio");
       expect(args).toMatchObject({
-        ttsCacheKey: getTtsProfile("edge").ttsCacheKey,
+        ttsCacheKey: ariaMetadata.ttsCacheKey,
         sourceHashes: [
           { sectionKey: "summary", sourceHash: expect.any(String) },
         ],

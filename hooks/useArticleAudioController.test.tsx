@@ -6,10 +6,9 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { Article } from "@/lib/data-context";
 import type { TtsAudioUrlResult } from "@/lib/tts-client";
 import {
-  getTtsMetadata,
-  getTtsProfile,
   type TtsProvider,
 } from "@/lib/tts-profile";
+import { ariaMetadata, marinMetadata } from "@/test-utils/tts-metadata";
 import {
   buildArticleNarrationHash,
   buildArticleNarrationTracks,
@@ -136,7 +135,7 @@ const audioResult = (
   provider: TtsProvider = "edge",
 ): TtsAudioUrlResult => ({
   url,
-  metadata: getTtsMetadata(getTtsProfile(provider)),
+  metadata: provider === "openai" ? marinMetadata : ariaMetadata,
 });
 
 const article: TestArticle = {
@@ -482,8 +481,7 @@ describe("useArticleAudioController", () => {
   it("offers a compatible recording with current narration even when listening uses a different profile", async () => {
     const articleWithId = { ...article, _id: "article-1" };
     const narrationHash = buildArticleNarrationHash(articleWithId);
-    const activeTtsProfile = getTtsProfile("openai");
-    const ttsCacheKey = getTtsMetadata(activeTtsProfile).ttsCacheKey;
+    const ttsCacheKey = marinMetadata.ttsCacheKey;
     mocks.exportJobs.push({
       _id: "current-export",
       articleId: "article-1",
@@ -493,7 +491,7 @@ describe("useArticleAudioController", () => {
       completedSectionCount: 4,
       narrationHash,
       ttsCacheKey,
-      ttsProvider: activeTtsProfile.provider,
+      ttsProvider: marinMetadata.provider,
       matchesCurrentRequest: true,
       createdAt: 1,
       updatedAt: 1,
@@ -522,7 +520,7 @@ describe("useArticleAudioController", () => {
     });
     expect(mocks.sectionAudioQuery.mock.calls.at(-1)?.[1]).toMatchObject({
       articleId: "article-1",
-      ttsCacheKey: getTtsProfile("edge").ttsCacheKey,
+      ttsCacheKey: ariaMetadata.ttsCacheKey,
     });
 
     mocks.auth.isSignedIn = true;
@@ -535,7 +533,7 @@ describe("useArticleAudioController", () => {
 
     expect(mocks.sectionAudioQuery.mock.calls.at(-1)?.[1]).toMatchObject({
       articleId: "article-1",
-      ttsCacheKey: getTtsProfile("edge").ttsCacheKey,
+      ttsCacheKey: ariaMetadata.ttsCacheKey,
     });
   });
 
@@ -635,9 +633,9 @@ describe("useArticleAudioController", () => {
         sectionCount: 4,
         completedSectionCount: 4,
         narrationHash: buildArticleNarrationHash(articleWithId),
-        ttsCacheKey: getTtsProfile("openai").ttsCacheKey,
+        ttsCacheKey: marinMetadata.ttsCacheKey,
         ttsProvider: "openai",
-        producedTtsCacheKey: getTtsProfile("edge").ttsCacheKey,
+        producedTtsCacheKey: ariaMetadata.ttsCacheKey,
         matchesCurrentRequest: false,
         createdAt: 1,
         updatedAt: 1,

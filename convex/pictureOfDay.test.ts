@@ -9,7 +9,7 @@ import {
   savePictureOfDayAudio,
 } from "./pictureOfDay";
 import { createPublicAudioWriteAttestation } from "../lib/public-audio-write-attestation";
-import { getTtsMetadata, getTtsProfile } from "../lib/tts-profile";
+import { ariaMetadata } from "../test-utils/tts-metadata";
 
 const getHandler = (registeredFunction: unknown) =>
   (
@@ -131,7 +131,7 @@ describe("Picture of the Day audio publication writes", () => {
 
   it("rejects a save whose signed status was changed, then accepts the exact payload", async () => {
     vi.stubEnv("TTS_QUOTA_BYPASS_SECRET", "publication-secret");
-    const edge = getTtsMetadata(getTtsProfile("edge"));
+    const edge = ariaMetadata;
     const writeArgs = {
       feedDate: "2026-07-26",
       pictureKey: "File:Bunny.jpg",
@@ -256,7 +256,7 @@ describe("Picture of the Day audio publication writes", () => {
         status: "ready",
         storageId: "replacement",
         byteLength: 1024,
-        ...getTtsMetadata(getTtsProfile("edge")),
+        ...ariaMetadata,
       };
       const attestation = await createPublicAudioWriteAttestation({
         pipeline: "picture-of-day",
@@ -303,7 +303,7 @@ describe("Picture of the Day audio publication writes", () => {
       owner: "stale-worker",
       status: "ready" as const,
       storageId: "storage-1",
-      ...getTtsMetadata(getTtsProfile("edge")),
+      ...ariaMetadata,
     };
     const attestation = await createPublicAudioWriteAttestation({
       pipeline: "picture-of-day",
@@ -335,7 +335,7 @@ describe("Picture of the Day audio publication writes", () => {
   it("schedules an external generation cohort after generated narration is saved", async () => {
     vi.stubEnv("AI_COST_LEDGER_MODE", "observe");
     vi.stubEnv("TTS_QUOTA_BYPASS_SECRET", "publication-secret");
-    const edge = getTtsMetadata(getTtsProfile("edge"));
+    const edge = ariaMetadata;
     const writeArgs = {
       feedDate: "2026-07-26",
       pictureKey: "File:Bunny.jpg",

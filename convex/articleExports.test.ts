@@ -45,9 +45,8 @@ import { ACCOUNT_DELETION_IN_PROGRESS } from "./lib/accountDeletionState";
 import { createAccountDeletionQueryChain } from "../test-utils/account-deletion-stubs";
 import {
   buildTtsCacheKey,
-  getTtsMetadata,
-  getTtsProfile,
 } from "../lib/tts-profile";
+import { ariaMetadata, marinMetadata } from "../test-utils/tts-metadata";
 import { TTS_NORM_VERSION } from "../lib/tts-normalize";
 import {
   ARTICLE_SECTION_NARRATION_VERSION,
@@ -399,7 +398,7 @@ describe("startArticleAudioExport access expectation", () => {
         summary: "Enough narration to make this export reusable.",
         sections: [],
       };
-      const metadata = getTtsMetadata(getTtsProfile("edge"));
+      const metadata = ariaMetadata;
       const existing = {
         _id: "export-1",
         clientId: "client-1",
@@ -554,7 +553,7 @@ describe("article audio export account deletion barriers", () => {
 
 describe("article audio export worker leases", () => {
   const now = 1_000_000;
-  const edgeMetadata = getTtsMetadata(getTtsProfile("edge"));
+  const edgeMetadata = ariaMetadata;
 
   const getHandler = (registeredFunction: unknown) =>
     (
@@ -969,7 +968,7 @@ describe("article audio export worker leases", () => {
         exportId: "export-1",
         owner: "current-worker",
         sectionCount: 1,
-        ttsMetadata: getTtsMetadata(getTtsProfile("openai")),
+        ttsMetadata: marinMetadata,
       }),
     ).resolves.toEqual({ claimed: false });
     await expect(
@@ -1116,7 +1115,7 @@ describe("article audio export worker leases", () => {
   it("registers owned combined audio before publishing the export as ready", async () => {
     vi.spyOn(Date, "now").mockReturnValue(now);
     const viewerTokenIdentifier = "https://clerk.example|active-user";
-    const metadata = getTtsMetadata(getTtsProfile("openai"));
+    const metadata = marinMetadata;
     const article = {
       title: "Test article",
       summary: "A short test article.",

@@ -3,7 +3,7 @@ import {
   buildCachedTtsResult,
   createIdleAudioPlayback,
 } from "./article-audio-playback";
-import { getTtsMetadata, getTtsProfile } from "./tts-profile";
+import { ariaMetadata, marinMetadata } from "../test-utils/tts-metadata";
 import { edgeMp3 } from "../test-utils/edge-tts-audio";
 
 afterEach(() => {
@@ -29,7 +29,7 @@ describe("createIdleAudioPlayback", () => {
 });
 
 describe("buildCachedTtsResult", () => {
-  const metadata = getTtsMetadata(getTtsProfile("edge"));
+  const metadata = ariaMetadata;
   const url = "https://storage.example/summary.mp3";
 
   it("never fetches a clip with missing, blank, contradictory or protected metadata", async () => {
@@ -42,7 +42,7 @@ describe("buildCachedTtsResult", () => {
       { ...metadata, promptVersion: " " },
       { ...metadata, ttsNormVersion: "ttsNorm:2" },
       { ...metadata, ttsCacheKey: "other" },
-      getTtsMetadata(getTtsProfile("openai")),
+      marinMetadata,
     ]) {
       expect(await buildCachedTtsResult(url, row, "source")).toBeNull();
     }

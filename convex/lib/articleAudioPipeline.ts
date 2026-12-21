@@ -22,17 +22,13 @@ import {
   type SectionNarration,
 } from "../../lib/section-narration";
 import {
-  DEFAULT_EDGE_TTS_VOICE,
+  ARIA_TTS_METADATA,
   doesTtsMetadataMatch,
-  getEdgeTtsProfile,
-  getTtsMetadata,
   type TtsMetadata,
 } from "../../lib/tts-profile";
 
 const TTS_WORDS_PER_SECOND = 2.5;
-export const ARTICLE_AUDIO_TTS_METADATA = getTtsMetadata(
-  getEdgeTtsProfile(DEFAULT_EDGE_TTS_VOICE),
-);
+export const ARTICLE_AUDIO_TTS_METADATA = ARIA_TTS_METADATA;
 
 export type ArticleAudioSource = {
   _id: Id<"articles">;

@@ -4,10 +4,10 @@ import {
   hasPublicAudioMetadata,
   isExactCurrentEdgeAudioMetadata,
 } from "./public-edge-audio-metadata";
-import { getTtsMetadata, getTtsProfile } from "./tts-profile";
+import { ariaMetadata } from "../test-utils/tts-metadata";
 
 describe("public Edge audio metadata", () => {
-  const edge = getTtsMetadata(getTtsProfile("edge"));
+  const edge = ariaMetadata;
 
   it("accepts only the complete current Edge profile", () => {
     expect(isExactCurrentEdgeAudioMetadata(edge)).toBe(true);

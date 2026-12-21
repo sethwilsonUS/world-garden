@@ -8,7 +8,7 @@ import {
 import { buildArticleNarrationHash } from "../../lib/section-narration";
 import {
   doesTtsMetadataMatch,
-  isTtsMetadataValid,
+  buildTtsCacheKey,
   type TtsMetadata,
 } from "../../lib/tts-profile";
 import { isAccountOwnedAudioStorageContentType } from "../../lib/account-owned-audio-storage";
@@ -855,6 +855,20 @@ export const isReservedPlaylistUploadForCtx = async (
   );
 };
 
+// Only a worker with an unexpired lease from before the cutover can submit
+// legacy metadata. Check its shape and key without recreating a voice selector.
+const isLegacyPlaylistRecording = (record: TtsMetadata) =>
+  record.ttsNormVersion === ARTICLE_AUDIO_TTS_METADATA.ttsNormVersion &&
+  [record.model, record.voiceId, record.promptVersion].every(
+    (value) => value.trim().length > 0 && value.length <= 200,
+  ) &&
+  (record.provider === "edge"
+    ? /^[a-z]{2,3}-[A-Z]{2}(?:-[A-Za-z]+)+(?:Neural|:DragonHD(?:Omni)?(?:Latest)?Neural)$/.test(
+        record.voiceId,
+      )
+    : /^[a-z]+$/.test(record.voiceId)) &&
+  record.ttsCacheKey === buildTtsCacheKey(record);
+
 export const completeViewerPlaylistEpisodeForCtx = async (
   ctx: PersonalPlaylistMutationCtx,
   args: {
@@ -918,7 +932,7 @@ export const completeViewerPlaylistEpisodeForCtx = async (
         episode.requestedTtsMetadata,
         ARTICLE_AUDIO_TTS_METADATA,
       ) && doesTtsMetadataMatch(args, ARTICLE_AUDIO_TTS_METADATA)
-    : isTtsMetadataValid(args) &&
+    : isLegacyPlaylistRecording(args) &&
       (!episode.requestedTtsMetadata ||
         doesTtsMetadataMatch(args, episode.requestedTtsMetadata) ||
         args.provider === "edge");

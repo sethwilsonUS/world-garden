@@ -23,7 +23,7 @@ import {
   syncDailyTrendingBrief,
   TRENDING_BRIEF_OPENAI_REQUEST_TIMEOUT_MS,
 } from "./trending-brief";
-import { getTrendingTtsProfile } from "./trending-audio-profile";
+import { ariaMetadata as trendingTtsProfile } from "../test-utils/tts-metadata";
 import { renderTrendingPodcastArtworkPng } from "./trending-podcast-artwork";
 import { verifyPublicAudioWriteAttestation } from "./public-audio-write-attestation";
 import {
@@ -82,7 +82,6 @@ const originalAiGatewayApiKey = process.env.AI_GATEWAY_API_KEY;
 const originalConvexUrl = process.env.NEXT_PUBLIC_CONVEX_URL;
 const originalLocalMode = process.env.NEXT_PUBLIC_LOCAL_MODE;
 const originalTrendingBriefModel = process.env.TRENDING_BRIEF_MODEL;
-const trendingTtsProfile = getTrendingTtsProfile();
 const currentTrendingContentMetadata = {
   model: getTrendingBriefModel(),
   briefPromptVersion: getTrendingBriefPromptVersion(),

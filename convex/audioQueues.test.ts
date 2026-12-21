@@ -2,7 +2,7 @@ import { getFunctionName } from "convex/server";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createTestConvex } from "../test-utils/convex";
 import { ARTICLE_SECTION_NARRATION_VERSION } from "../lib/section-narration";
-import { getTtsMetadata, getTtsProfile } from "../lib/tts-profile";
+import { ariaMetadata, marinMetadata } from "../test-utils/tts-metadata";
 import { createTestSection } from "../lib/test-section-narration";
 import type { Id } from "./_generated/dataModel";
 import { api, internal } from "./_generated/api";
@@ -107,7 +107,7 @@ const setup = async () => {
       byteLength: fault === "short upload" ? 6 : 5,
       producedTtsCacheKey:
         fault === "wrong voice"
-          ? getTtsProfile("openai").ttsCacheKey
+          ? marinMetadata.ttsCacheKey
           : job.ttsCacheKey,
       narrationHash: job.narrationHash,
     });
@@ -184,9 +184,7 @@ const setup = async () => {
             : episode.viewerTokenIdentifier,
         byteLength: fault === "short upload" ? 6 : 5,
         durationSeconds: 1,
-        ...getTtsMetadata(
-          getTtsProfile(fault === "wrong voice" ? "openai" : "edge"),
-        ),
+        ...(fault === "wrong voice" ? marinMetadata : ariaMetadata),
         narrationHash: episode.narrationHash,
       },
     );
@@ -232,7 +230,7 @@ afterEach(() => {
 });
 
 const legacyExportLease = (provider: "edge" | "openai" = "openai") => {
-  const metadata = getTtsMetadata(getTtsProfile(provider));
+  const metadata = provider === "openai" ? marinMetadata : ariaMetadata;
   return {
     access: undefined,
     ttsProvider: provider,
@@ -274,7 +272,7 @@ describe("Article Export queues", () => {
       const { t, start, account, claimExport } = await setup();
       const request = (index: number) => start(index, "browser-a", "owner-a");
       const { exportId } = await request(0);
-      const marin = getTtsMetadata(getTtsProfile("openai"));
+      const marin = marinMetadata;
       await t.run((ctx) =>
         ctx.db.patch(exportId, {
           status,
@@ -336,7 +334,7 @@ describe("Article Export queues", () => {
         exportId,
         owner: "previous-deployment",
         sectionCount: 1,
-        ttsMetadata: getTtsMetadata(getTtsProfile("openai")),
+        ttsMetadata: marinMetadata,
       }),
     ).resolves.toEqual({ claimed: false });
     await expect(claimExport(exportId)).resolves.toMatchObject({
@@ -366,7 +364,7 @@ describe("Article Export queues", () => {
           requestedTtsMetadata: undefined,
           ttsCacheKey:
             ttsProvider === "openai"
-              ? getTtsProfile("openai").ttsCacheKey
+              ? marinMetadata.ttsCacheKey
               : undefined,
         }),
       );
@@ -569,7 +567,7 @@ describe("Article Export queues", () => {
           storageId,
           expectedViewerTokenIdentifier: "issuer|owner-a",
           byteLength: 5,
-          producedTtsCacheKey: getTtsProfile("edge").ttsCacheKey,
+          producedTtsCacheKey: ariaMetadata.ttsCacheKey,
           narrationHash: job!.narrationHash!,
         }),
       ).toEqual({ completed: true });
@@ -681,7 +679,7 @@ describe("Article Export queues", () => {
       );
       const producedTtsCacheKey =
         outcome === "fallback"
-          ? getTtsProfile("edge").ttsCacheKey
+          ? ariaMetadata.ttsCacheKey
           : metadata.ttsCacheKey;
       const completion = {
         exportId,
@@ -919,7 +917,7 @@ describe("Personal Playlist queues", () => {
   it("rejects a stale voice request with a refresh instruction and pins new and retried episodes to Aria", async () => {
     const { t, account, articles, add, retry, immediateWorkers } =
       await setup();
-    const ttsMetadata = getTtsMetadata(getTtsProfile("openai"));
+    const ttsMetadata = marinMetadata;
     await expect(
       account().action(api.personalPlaylist.addViewerPlaylistEpisodeBySlug, {
         slug: articles[0].slug,
@@ -974,7 +972,7 @@ describe("Personal Playlist queues", () => {
         stage: "packaging",
         leaseOwner: "abandoned",
         leaseExpiresAt: Date.now(),
-        requestedTtsMetadata: getTtsMetadata(getTtsProfile("openai")),
+        requestedTtsMetadata: marinMetadata,
         completedSectionCount: 14,
         sectionCount: 14,
         narrationHash: "old",
