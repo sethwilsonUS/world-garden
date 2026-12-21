@@ -127,6 +127,59 @@ describe("TableOfContents interactions", () => {
     vi.restoreAllMocks();
   });
 
+  it.each(["Download", "Play"])(
+    "preserves focus on %s when an article download request is declined",
+    (focusTarget) => {
+      const onDownloadAll = vi.fn();
+      const onPlayAll = vi.fn();
+      const renderControls = (downloading: boolean) =>
+        act(() => {
+          root.render(
+            <ArticleListeningControls
+              identity={{
+                title: "Bree",
+                revisionId: "1",
+                narrationVersion: ARTICLE_SECTION_NARRATION_VERSION,
+              }}
+              summaryText="A village east of the Shire."
+              sections={[]}
+              playback={idlePlayback}
+              downloading={downloading}
+              onDownloadAll={onDownloadAll}
+              onPlayAll={onPlayAll}
+              onStopPlayAll={vi.fn()}
+            />,
+          );
+        });
+
+      renderControls(false);
+      const download = container.querySelector<HTMLButtonElement>(
+        'button[aria-label="Download summary as audio file"]',
+      )!;
+      const play = container.querySelector<HTMLButtonElement>(
+        'button[aria-label^="Play summary,"]',
+      )!;
+      download.focus();
+      download.click();
+      renderControls(true);
+      expect(download.disabled).toBe(false);
+      expect(download.getAttribute("aria-disabled")).toBe("true");
+      expect(document.activeElement).toBe(download);
+      download.click();
+      expect(onDownloadAll).toHaveBeenCalledOnce();
+
+      if (focusTarget === "Play") play.focus();
+      renderControls(false);
+      expect(document.activeElement).toBe(
+        focusTarget === "Play" ? play : download,
+      );
+      expect(download.hasAttribute("aria-disabled")).toBe(false);
+      expect(onPlayAll).not.toHaveBeenCalled();
+      download.click();
+      expect(onDownloadAll).toHaveBeenCalledTimes(2);
+    },
+  );
+
   it("steps and announces playback speed with controlled state", async () => {
     const value = dataValue();
     await act(async () =>
