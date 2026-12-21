@@ -178,12 +178,79 @@ afterEach(() => {
 });
 
 describe("syncFeaturedPodcastEpisode publication attestations", () => {
+  it.each([false, true])(
+    "uses the Featured recording published during lease handoff (regenArt=%s)",
+    async (regenArt) => {
+      const published = {
+        _id: "episode-1",
+        status: "ready",
+        wikiPageId: article.wikiPageId,
+        title: article.title,
+        narrationHash: buildArticleNarrationHash(article),
+        audioUrl: "https://cache.example.test/original.mp3",
+        storageId: "published",
+        artworkVersion: 2,
+        voiceId: "marin",
+      };
+      const before = regenArt
+        ? { ...published, artworkVersion: 1, storageId: "previous" }
+        : null;
+      vi.stubGlobal("fetch", vi.fn());
+      mocks.fetchQuery.mockResolvedValue(before);
+      mocks.fetchMutation
+        .mockImplementationOnce(async () => {
+          mocks.fetchQuery.mockResolvedValue(published);
+          return { claimed: true, attempts: 2 };
+        })
+        .mockResolvedValue({ updated: true });
+
+      await expect(
+        syncFeaturedPodcastEpisode({
+          baseUrl: "https://curio.example.test",
+          regenArt,
+        }),
+      ).resolves.toMatchObject({
+        status: "already_exists",
+        episode: published,
+      });
+      expect(mocks.fetchMutation).toHaveBeenCalledTimes(2);
+      await expect(
+        getAttestedWriteArgs(1, "finalize-job"),
+      ).resolves.toMatchObject({ status: "ready", owner });
+      expect(mocks.renderFeaturedPodcastArtworkPng).not.toHaveBeenCalled();
+      expect(mocks.generateTtsAudioWithMetadata).not.toHaveBeenCalled();
+    },
+  );
+
+  it("releases the Featured lease if the new recording cannot be checked", async () => {
+    mocks.fetchQuery
+      .mockResolvedValueOnce(null)
+      .mockRejectedValueOnce(new Error("read failed"));
+    mocks.fetchMutation
+      .mockResolvedValueOnce({ claimed: true })
+      .mockResolvedValueOnce({ updated: true });
+    await expect(
+      syncFeaturedPodcastEpisode({
+        baseUrl: "https://curio.example.test",
+      }),
+    ).rejects.toThrow("read failed");
+    expect(mocks.fetchMutation).toHaveBeenCalledTimes(2);
+    await expect(
+      getAttestedWriteArgs(1, "finalize-job"),
+    ).resolves.toMatchObject({
+      owner,
+      status: "failed",
+      lastError: expect.stringContaining("read failed"),
+    });
+  });
+
   it("uses destination-scoped Edge headers for generated section audio", async () => {
     const baseUrl = "https://curio.example.test";
     const generationHeaders = {
       "x-vercel-protection-bypass": "preview-secret",
     };
     mocks.fetchQuery
+      .mockResolvedValueOnce(null)
       .mockResolvedValueOnce(null)
       .mockResolvedValueOnce({ _id: "episode-1", status: "ready" });
     mocks.fetchMutation
@@ -236,6 +303,7 @@ describe("syncFeaturedPodcastEpisode publication attestations", () => {
 
   it("attests every claim, upload, save, and finalize write on a new episode", async () => {
     mocks.fetchQuery
+      .mockResolvedValueOnce(null)
       .mockResolvedValueOnce(null)
       .mockResolvedValueOnce({ _id: "episode-1", status: "ready" });
     mocks.fetchMutation
@@ -321,7 +389,7 @@ describe("syncFeaturedPodcastEpisode publication attestations", () => {
   });
 
   it("attests failed finalization and the failed episode record", async () => {
-    mocks.fetchQuery.mockResolvedValueOnce(null);
+    mocks.fetchQuery.mockResolvedValue(null);
     mocks.fetchMutation
       .mockResolvedValueOnce({ claimed: true, attempts: 1 })
       .mockResolvedValueOnce("pending-episode")
@@ -362,6 +430,27 @@ describe("syncFeaturedPodcastEpisode publication attestations", () => {
     });
   });
 
+  it("leaves current artwork alone even when the published article has older narration", async () => {
+    const published = {
+      _id: "episode-1",
+      status: "ready",
+      wikiPageId: article.wikiPageId,
+      title: article.title,
+      narrationHash: "earlier-text",
+      audioUrl: "https://cache.example.test/original.mp3",
+      artworkVersion: 2,
+    };
+    mocks.fetchQuery.mockResolvedValue(published);
+    await expect(
+      syncFeaturedPodcastEpisode({
+        baseUrl: "https://curio.example.test",
+        regenArt: true,
+      }),
+    ).resolves.toMatchObject({ status: "already_exists", episode: published });
+    expect(mocks.fetchMutation).not.toHaveBeenCalled();
+    expect(mocks.renderFeaturedPodcastArtworkPng).not.toHaveBeenCalled();
+  });
+
   it("never starts narration when an artwork-only request cannot read the original", async () => {
     mocks.fetchQuery.mockResolvedValue({ status: "ready", audioUrl: null });
     await expect(
@@ -390,6 +479,7 @@ describe("syncFeaturedPodcastEpisode publication attestations", () => {
       ttsNormVersion: "ttsNorm:1",
     };
     mocks.fetchQuery
+      .mockResolvedValueOnce(existingEpisode)
       .mockResolvedValueOnce(existingEpisode)
       .mockResolvedValueOnce({ ...existingEpisode, artworkVersion: 2 });
     mocks.fetchMutation
@@ -458,7 +548,7 @@ describe("syncFeaturedPodcastEpisode publication attestations", () => {
       durationSeconds: 24,
       ...edgeMetadata,
     };
-    mocks.fetchQuery.mockResolvedValueOnce(existingEpisode);
+    mocks.fetchQuery.mockResolvedValue(existingEpisode);
     mocks.fetchMutation
       .mockResolvedValueOnce({ claimed: true, attempts: 1 })
       .mockResolvedValueOnce("https://upload.example.test/assets")
@@ -501,7 +591,7 @@ describe("syncFeaturedPodcastEpisode publication attestations", () => {
       durationSeconds: 24,
       ...edgeMetadata,
     };
-    mocks.fetchQuery.mockResolvedValueOnce(existingEpisode);
+    mocks.fetchQuery.mockResolvedValue(existingEpisode);
     mocks.fetchMutation
       .mockResolvedValueOnce({ claimed: true, attempts: 1 })
       .mockResolvedValueOnce({ updated: true });
@@ -545,6 +635,7 @@ describe("syncFeaturedPodcastEpisode publication attestations", () => {
       voiceId: "marin",
     };
     mocks.fetchQuery
+      .mockResolvedValueOnce(existingEpisode)
       .mockResolvedValueOnce(existingEpisode)
       .mockResolvedValueOnce({
         ...existingEpisode,
@@ -619,7 +710,7 @@ describe("syncFeaturedPodcastEpisode publication attestations", () => {
         ...edgeMetadata,
         ...incompatibleFields,
       };
-      mocks.fetchQuery.mockResolvedValueOnce(existingEpisode);
+      mocks.fetchQuery.mockResolvedValue(existingEpisode);
       mocks.fetchMutation
         .mockResolvedValueOnce({ claimed: true, attempts: 1 })
         .mockResolvedValueOnce({

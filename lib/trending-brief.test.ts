@@ -518,6 +518,176 @@ describe("cached trending brief reuse", () => {
     ).resolves.toEqual([true, true]);
   });
 
+  it.each([false, true])(
+    "uses Marin published during lease handoff (regenArt=%s)",
+    async (regenArt) => {
+      const { fetchMutation, fetchQuery } = await import("convex/nextjs");
+      vi.stubEnv("TTS_QUOTA_BYPASS_SECRET", "server-secret");
+      vi.stubEnv("OPENAI_API_KEY", "test-key");
+      vi.stubGlobal("fetch", vi.fn());
+      vi.spyOn(console, "info").mockImplementation(() => undefined);
+      vi.spyOn(console, "error").mockImplementation(() => undefined);
+      vi.mocked(getTrendingOpenAIClient).mockImplementation(() => {
+        throw new Error("Unexpected research");
+      });
+      vi.mocked(renderTrendingPodcastArtworkPng).mockRejectedValue(
+        new Error("Unexpected artwork"),
+      );
+      const published = {
+        _id: "brief-1",
+        status: "ready",
+        trendingDate: "2026-03-11",
+        ...currentTrendingContentMetadata,
+        voiceId: "marin",
+        audioUrl: "https://cache.example.test/marin.mp3",
+        storageId: "published",
+        artworkVersion: 2,
+      };
+      const before = regenArt
+        ? { ...published, artworkVersion: 1, storageId: "previous" }
+        : { status: "pending", audioUrl: null };
+      vi.mocked(fetchQuery).mockResolvedValue(before);
+      vi.mocked(fetchMutation)
+        .mockImplementationOnce(async () => {
+          vi.mocked(fetchQuery).mockResolvedValue(published);
+          return { claimed: true, attempts: 2 };
+        })
+        .mockResolvedValue({ updated: true });
+      await expect(
+        syncDailyTrendingBrief({
+          baseUrl: "https://curio.example.test",
+          regenArt,
+        }),
+      ).resolves.toMatchObject({ status: "already_exists", brief: published });
+      expect(
+        vi
+          .mocked(fetchMutation)
+          .mock.calls.map(([ref]) => getFunctionName(ref)),
+      ).toEqual([
+        "trending:claimTrendingBriefJob",
+        "trending:finalizeTrendingBriefJob",
+      ]);
+      expect(vi.mocked(fetchMutation).mock.calls[1]?.[1]).toMatchObject({
+        status: "ready",
+      });
+      expect(getTrendingOpenAIClient).not.toHaveBeenCalled();
+      expect(renderTrendingPodcastArtworkPng).not.toHaveBeenCalled();
+      expect(fetch).not.toHaveBeenCalled();
+    },
+  );
+
+  it("keeps prose saved during lease handoff in the next attempt's pending and failure records", async () => {
+    vi.stubEnv("TTS_QUOTA_BYPASS_SECRET", "server-secret");
+    vi.stubEnv("OPENAI_API_KEY", "test-key");
+    vi.spyOn(console, "info").mockImplementation(() => undefined);
+    vi.spyOn(console, "error").mockImplementation(() => undefined);
+    const { fetchMutation, fetchQuery } = await import("convex/nextjs");
+    const prose = {
+      ...currentTrendingContentMetadata,
+      headline: "Saved headline",
+      summary: "Saved summary",
+      podcastDescription: "Saved description",
+      spokenSummary: "Saved narration.",
+      keyPoints: ["One", "Two", "Three"],
+      sources: [{ title: "Source", url: "https://news.example/story" }],
+    };
+    vi.mocked(fetchQuery).mockResolvedValue({
+      status: "pending",
+      audioUrl: null,
+    });
+    vi.mocked(fetchMutation)
+      .mockImplementationOnce(async () => {
+        vi.mocked(fetchQuery).mockResolvedValue({
+          status: "failed",
+          audioUrl: null,
+          ...prose,
+        });
+        return { claimed: true, attempts: 2 };
+      })
+      .mockResolvedValue({ updated: true });
+    vi.mocked(renderTrendingPodcastArtworkPng).mockRejectedValue(
+      new Error("artwork offline"),
+    );
+    vi.mocked(getTrendingOpenAIClient).mockImplementation(() => {
+      throw new Error("Unexpected research");
+    });
+    await expect(
+      syncDailyTrendingBrief({ baseUrl: "https://curio.example.test" }),
+    ).rejects.toThrow("artwork offline");
+    expect(getTrendingOpenAIClient).not.toHaveBeenCalled();
+    const saves = vi
+      .mocked(fetchMutation)
+      .mock.calls.filter(
+        ([ref]) => getFunctionName(ref) === "trending:saveTrendingBrief",
+      )
+      .map(([, args]) => args);
+    expect(saves).toMatchObject([
+      { status: "pending", ...prose },
+      { status: "failed", ...prose },
+    ]);
+  });
+
+  it.each(["read", "pending save"])(
+    "releases the lease after a failed post-claim %s without writing stale content",
+    async (failure) => {
+      vi.stubEnv("TTS_QUOTA_BYPASS_SECRET", "server-secret");
+      vi.stubEnv("OPENAI_API_KEY", "test-key");
+      vi.spyOn(console, "error").mockImplementation(() => undefined);
+      const { fetchMutation, fetchQuery } = await import("convex/nextjs");
+      vi.mocked(fetchQuery).mockResolvedValue({
+        status: "pending",
+        audioUrl: null,
+      });
+      vi.mocked(fetchMutation).mockImplementation(async (...call) => {
+        const name = getFunctionName(call[0]);
+        if (name === "trending:claimTrendingBriefJob") {
+          if (failure === "read")
+            vi.mocked(fetchQuery).mockRejectedValueOnce(
+              new Error("read failed"),
+            );
+          return { claimed: true };
+        }
+        if (name === "trending:saveTrendingBrief")
+          throw new Error("pending save failed");
+        return { updated: true };
+      });
+      await expect(
+        syncDailyTrendingBrief({ baseUrl: "https://curio.example.test" }),
+      ).rejects.toThrow(`${failure} failed`);
+      const writes = vi.mocked(fetchMutation).mock.calls;
+      expect(writes.map(([ref]) => getFunctionName(ref))).toEqual([
+        "trending:claimTrendingBriefJob",
+        ...(failure === "pending save" ? ["trending:saveTrendingBrief"] : []),
+        "trending:finalizeTrendingBriefJob",
+      ]);
+      expect(writes.at(-1)?.[1]).toMatchObject({
+        status: "failed",
+        lastError: expect.stringContaining(`${failure} failed`),
+      });
+    },
+  );
+
+  it("leaves current artwork alone even when the published brief uses an older writing prompt", async () => {
+    const { fetchMutation, fetchQuery } = await import("convex/nextjs");
+    const published = {
+      _id: "brief-1",
+      status: "ready",
+      trendingDate: "2026-03-11",
+      briefPromptVersion: "older-prompt",
+      audioUrl: "https://cache.example.test/marin.mp3",
+      artworkVersion: 2,
+    };
+    vi.mocked(fetchQuery).mockResolvedValue(published);
+    await expect(
+      syncDailyTrendingBrief({
+        baseUrl: "https://curio.example.test",
+        regenArt: true,
+      }),
+    ).resolves.toMatchObject({ status: "already_exists", brief: published });
+    expect(fetchMutation).not.toHaveBeenCalled();
+    expect(renderTrendingPodcastArtworkPng).not.toHaveBeenCalled();
+  });
+
   it("never starts narration when an artwork-only request cannot read the original", async () => {
     const { fetchMutation, fetchQuery } = await import("convex/nextjs");
     vi.stubEnv("OPENAI_API_KEY", "");
