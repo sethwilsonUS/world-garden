@@ -9,6 +9,18 @@ export const TRENDING_AUDIO_SCRIPT_VERSION = "ai-disclosure-v2";
 
 export type TrendingAudioMetadata = StoredTtsMetadata;
 
+// Trending stores the writer in model and the narrator in ttsModel.
+export const getTrendingEpisodeAudioMetadata = (
+  record: StoredTtsMetadata & { ttsModel?: string },
+): TrendingAudioMetadata => ({
+  provider: record.provider,
+  model: record.ttsModel,
+  voiceId: record.voiceId,
+  promptVersion: record.promptVersion,
+  ttsNormVersion: record.ttsNormVersion,
+  ttsCacheKey: record.ttsCacheKey,
+});
+
 export const getTrendingAudioCacheKey = (): string =>
   `${ARIA_TTS_METADATA.ttsCacheKey}:trending-script:${TRENDING_AUDIO_SCRIPT_VERSION}`;
 

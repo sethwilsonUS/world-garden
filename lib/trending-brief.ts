@@ -4,12 +4,8 @@ import { fetchMutation, fetchQuery } from "convex/nextjs";
 import { zodTextFormat } from "openai/helpers/zod";
 import { z } from "zod";
 import type { Id } from "@/convex/_generated/dataModel";
-import { addMp3MetadataToBlob, stripLeadingId3Tag } from "@/lib/audio-metadata";
-import {
-  hasExpectedTransportLength,
-  InvalidEdgeAudioError,
-  isEdgeMp3,
-} from "@/lib/edge-tts-audio";
+import { addMp3MetadataToBlob } from "@/lib/audio-metadata";
+import { isPublishedAudioIntact } from "@/lib/published-audio";
 import { refreshPublishedEpisodeArtwork } from "@/lib/podcast-episode-artwork";
 import {
   TRENDING_AI_AUDIO_DISCLOSURE,
@@ -42,6 +38,7 @@ import {
 import {
   assertExactCurrentTrendingAudioMetadata,
   getTrendingAudioCacheKey,
+  getTrendingEpisodeAudioMetadata,
   isExactCurrentTrendingAudioMetadata,
 } from "@/lib/trending-audio-profile";
 import {
@@ -1093,34 +1090,10 @@ const getReusableTrendingAssets = async (
   ) {
     return null;
   }
-  const metadata = {
-    provider: record.provider,
-    model: record.ttsModel,
-    voiceId: record.voiceId,
-    promptVersion: record.promptVersion,
-    ttsNormVersion: record.ttsNormVersion,
-    ttsCacheKey: record.ttsCacheKey,
-  };
-  if (!isExactCurrentTrendingAudioMetadata(metadata, "episode")) return null;
-
-  const response = await fetch(record.audioUrl, {
-    cache: "no-store",
-    signal: AbortSignal.timeout(30_000),
-  });
-  if (response.status !== 200) {
-    void response.body?.cancel().catch(() => {});
-    if (response.status === 404 || response.status === 410) return null;
-    throw new Error(
-      `Fetching stored Trending audio failed: ${response.status}`,
-    );
-  }
-  const bytes = new Uint8Array(await response.arrayBuffer());
-  if (!hasExpectedTransportLength(response.headers, bytes.length)) {
-    throw new InvalidEdgeAudioError();
-  }
+  const metadata = getTrendingEpisodeAudioMetadata(record);
   if (
-    bytes.length !== record.byteLength ||
-    !isEdgeMp3(stripLeadingId3Tag(bytes))
+    !isExactCurrentTrendingAudioMetadata(metadata, "episode") ||
+    !(await isPublishedAudioIntact(record))
   ) {
     return null;
   }

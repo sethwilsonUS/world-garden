@@ -8,10 +8,15 @@ import {
   isExactCurrentEdgeAudioMetadata,
   type PublicEdgeAudioMetadata,
 } from "./public-edge-audio-metadata";
+import {
+  getTrendingEpisodeAudioMetadata,
+  isExactCurrentTrendingAudioMetadata,
+} from "./trending-audio-profile";
 
-type PublishedAudio = PublicEdgeAudioMetadata & {
+export type PublishedAudio = PublicEdgeAudioMetadata & {
   audioUrl: string | null;
   byteLength?: number;
+  ttsModel?: string;
 };
 
 /** Sync checks the entire recording without adding a download on page reads.
@@ -45,7 +50,15 @@ export const readPublishedAudio = async (recording: PublishedAudio) => {
   if (isEdgeMp3(frames)) {
     return { bytes: frames, sourceByteLength: bytes.length, rawEdge: true };
   }
-  if (isExactCurrentEdgeAudioMetadata(recording)) return null;
+  if (
+    isExactCurrentEdgeAudioMetadata(recording) ||
+    isExactCurrentTrendingAudioMetadata(
+      getTrendingEpisodeAudioMetadata(recording),
+      "episode",
+    )
+  ) {
+    return null;
+  }
   return { bytes, sourceByteLength: bytes.length, rawEdge: false };
 };
 

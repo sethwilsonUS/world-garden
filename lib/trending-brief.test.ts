@@ -2,7 +2,11 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { readFile } from "node:fs/promises";
 import { edgeMp3, edgeSpeechResponse } from "@/test-utils/edge-tts-audio";
 import { readTtsRequest } from "./tts-request-attestation";
-import { addMp3MetadataToBlob, stripAllId3Tags } from "./audio-metadata";
+import {
+  addMp3Metadata,
+  addMp3MetadataToBlob,
+  stripAllId3Tags,
+} from "./audio-metadata";
 import { getFunctionName } from "convex/server";
 import {
   buildTrendingBriefPrompt,
@@ -696,7 +700,74 @@ describe("cached trending brief reuse", () => {
     expect(getTrendingOpenAIClient).not.toHaveBeenCalled();
   });
 
-  it("retags the original Trending speech without research, narration, or a new publication", async () => {
+  it("refuses a forced artwork refresh if a published Aria frame is damaged at the original length", async () => {
+    vi.stubEnv("TTS_QUOTA_BYPASS_SECRET", "server-secret");
+    vi.spyOn(console, "error").mockImplementation(() => undefined);
+    vi.mocked(renderTrendingPodcastArtworkPng).mockResolvedValue({
+      data: Uint8Array.of(1, 2, 3),
+      mimeType: "image/png",
+    });
+    const original = await addMp3MetadataToBlob(
+      new Blob([edgeMp3()], { type: "audio/mpeg" }),
+      { title: "Published episode" },
+    );
+    const damaged = new Uint8Array(await original.arrayBuffer());
+    damaged[damaged.length - 144] = 0;
+    const episode = {
+      _id: "brief-1",
+      status: "ready",
+      trendingDate: "2026-03-11",
+      audioUrl: "https://cdn.example/published.mp3",
+      storageId: "published-audio",
+      byteLength: original.size,
+      artworkVersion: 2,
+      ...currentTrendingAudioMetadata,
+    };
+    const { fetchMutation, fetchQuery } = await import("convex/nextjs");
+    vi.mocked(fetchQuery).mockResolvedValue(episode);
+    vi.mocked(fetchMutation).mockImplementation(async (...[ref]) => {
+      switch (getFunctionName(ref)) {
+        case "trending:claimTrendingBriefJob":
+          return { claimed: true };
+        case "trending:finalizeTrendingBriefJob":
+          return { updated: true };
+        default:
+          throw new Error(`Unexpected write: ${getFunctionName(ref)}`);
+      }
+    });
+    vi.stubGlobal("fetch", vi.fn(async () => new Response(damaged)));
+
+    await expect(
+      syncDailyTrendingBrief({
+        baseUrl: "https://curiogarden.org",
+        regenArt: true,
+        force: true,
+      }),
+    ).rejects.toThrow("Incomplete published recording");
+    expect(
+      vi.mocked(fetchMutation).mock.calls.map(([ref]) => getFunctionName(ref)),
+    ).toEqual([
+      "trending:claimTrendingBriefJob",
+      "trending:finalizeTrendingBriefJob",
+    ]);
+    await expect(
+      syncDailyTrendingBrief({ baseUrl: "https://curiogarden.org" }),
+    ).resolves.toMatchObject({ status: "already_exists", brief: episode });
+  });
+
+  it.each([
+    currentTrendingAudioMetadata,
+    {
+      ...currentTrendingContentMetadata,
+      provider: "openai",
+      ttsModel: "gpt-4o-mini-tts",
+      voiceId: "marin",
+      promptVersion: "curio-warm-narrator-v1",
+      ttsNormVersion: "ttsNorm:3",
+      ttsCacheKey:
+        "tts:openai:gpt-4o-mini-tts:marin:curio-warm-narrator-v1:ttsNorm:3:trending-script:ai-disclosure-v1",
+    },
+  ])("retags the original $voiceId speech without research, narration, or a new publication", async (identity) => {
     vi.stubEnv("OPENAI_API_KEY", "");
     vi.stubEnv("TTS_QUOTA_BYPASS_SECRET", "server-secret");
     vi.spyOn(console, "info").mockImplementation(() => undefined);
@@ -704,9 +775,14 @@ describe("cached trending brief reuse", () => {
       data: Uint8Array.of(1, 2, 3),
       mimeType: "image/jpeg",
     });
-    const original = await readFile(
+    const sample = await readFile(
       "public/audio/curio-garden-listening-sample-edge-v1.mp3",
     );
+    // Historical files can contain another tag between sections.
+    const original =
+      identity.provider === "edge"
+        ? sample
+        : Buffer.concat([sample, addMp3Metadata(edgeMp3(), { title: "End" })]);
     const episode = {
       _id: "brief-1",
       status: "ready",
@@ -716,9 +792,8 @@ describe("cached trending brief reuse", () => {
       byteLength: original.length,
       artworkVersion: 1,
       headline: "Original headline",
+      ...identity,
       briefPromptVersion: "older-prose",
-      provider: "edge",
-      voiceId: "en-US-AriaNeural",
       updatedAt: 1_000,
       durationSeconds: 18,
       draftBrief: { headline: "A repair in progress" },
@@ -798,7 +873,7 @@ describe("cached trending brief reuse", () => {
         storageId: "retagged",
         updatedAt: 1_000,
         durationSeconds: 18,
-        voiceId: "en-US-AriaNeural",
+        voiceId: identity.voiceId,
       },
       publication: { regeneratedArtwork: true },
     });
