@@ -377,6 +377,15 @@ describe("PersonalPlaylistProvider", () => {
     },
   );
 
+  it("offers a manual retry and the queue limit without guessing why a concurrent add failed", async () => {
+    mocks.addEpisode.mockRejectedValueOnce(new Error("Server conflict details"));
+    await act(async () => playlist.addBySlug({ slug: "mars", title: "Mars" }));
+    expect(container.querySelector('[role="alert"]')?.textContent).toBe(
+      "Could not add Mars to your playlist. Up to 5 episodes can be queued or running. Check your queue and try again.",
+    );
+    expect(mocks.addEpisode).toHaveBeenCalledOnce();
+  });
+
   it("does not display network or storage details even inside a Convex error payload", async () => {
     const error = new ConvexError(
       "[CONVEX] GET https://example.test/storage?token=secret failed.",
@@ -384,7 +393,7 @@ describe("PersonalPlaylistProvider", () => {
     mocks.addEpisode.mockRejectedValueOnce(error);
     await act(async () => playlist.addBySlug({ slug: "mars", title: "Mars" }));
     expect(container.querySelector('[role="alert"]')?.textContent).toBe(
-      "Could not add Mars to your playlist.",
+      "Could not add Mars to your playlist. Up to 5 episodes can be queued or running. Check your queue and try again.",
     );
     mocks.retryEpisode.mockRejectedValueOnce(error);
     await act(async () => playlist.retry("episode-1", "Mars"));

@@ -13,6 +13,7 @@ import {
 import { useAction, useConvexAuth, useMutation, useQuery } from "convex/react";
 import {
   PLAYLIST_FEED_FAILURES,
+  playlistAddFailure,
   playlistErrorMessage,
 } from "@/lib/personal-playlist-messages";
 import { api } from "@/convex/_generated/api";
@@ -226,10 +227,7 @@ export const PersonalPlaylistProvider = ({
       } catch (error) {
         updateActivity({
           alert: {
-            message: playlistErrorMessage(
-              error,
-              `Could not add ${title} to your playlist.`,
-            ),
+            message: playlistErrorMessage(error, playlistAddFailure(title)),
             trigger,
           },
         });
