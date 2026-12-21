@@ -1833,7 +1833,9 @@ test("Play all pauses for keyboard Retry or Skip without moving reading progress
   const controls = page.locator("[data-article-listening-controls]");
   const player = page.getByRole("region", { name: "Now playing" });
   const failure = page
-    .getByRole("alert")
+    .locator(
+      '[aria-live="assertive"], [aria-live="polite"], [role="alert"], [role="status"]',
+    )
     .filter({ hasText: "Audio unavailable." });
   const savedSection = () =>
     page.evaluate(() => {
@@ -1846,22 +1848,39 @@ test("Play all pauses for keyboard Retry or Skip without moving reading progress
 
   const playAll = controls.getByRole("button", { name: /^Play all/ });
   await expect(playAll).toBeVisible();
-  const liveRegions = await page.evaluateHandle(() =>
-    Array.from(document.querySelectorAll('[role="alert"][aria-atomic="true"]')),
-  );
+  // Orca needs a live section already in the document before the first failure.
+  const announcements = await page.evaluateHandle(() => {
+    const messages: string[] = [];
+    const observer = new MutationObserver((changes) => {
+      for (const { target } of changes) {
+        const message = target.textContent;
+        if (message?.startsWith("Play all paused at ")) messages.push(message);
+      }
+    });
+    for (const region of document.querySelectorAll(
+      'div[aria-live="assertive"][aria-atomic="true"]',
+    )) {
+      observer.observe(region, {
+        childList: true,
+        characterData: true,
+        subtree: true,
+      });
+    }
+    return { messages, observer };
+  });
+  const messageCount = () =>
+    announcements.evaluate(({ messages }) => messages.length);
   await playAll.press("Enter");
   await expect(failure).toHaveCount(1);
   await expect(failure).toContainText("Play all paused at Summary.");
-  expect(
-    await failure.evaluate(
-      (node, regions) => regions.includes(node),
-      liveRegions,
-    ),
-  ).toBe(true);
+  expect(await messageCount()).toBe(1);
   await expect(
     page.locator('[id^="toc-listen-"] [aria-live="polite"]'),
   ).toHaveCount(0);
   const retry = controls.getByRole("button", { name: "Retry Summary" });
+  await expect(retry).toBeFocused();
+  await page.keyboard.press("Enter");
+  await expect.poll(messageCount).toBe(2);
   await expect(retry).toBeFocused();
   expect(await savedSection()).toBeUndefined();
   summaryReady = true;
@@ -1875,6 +1894,7 @@ test("Play all pauses for keyboard Retry or Skip without moving reading progress
   await page.locator("audio").dispatchEvent("ended");
   await expect(failure).toHaveCount(1);
   await expect(failure).toContainText("Play all paused at Early life.");
+  expect(await messageCount()).toBe(3);
   await expect(
     controls.getByRole("button", { name: "Retry Early life" }),
   ).toBeFocused();
@@ -1884,6 +1904,7 @@ test("Play all pauses for keyboard Retry or Skip without moving reading progress
   ).toBeFocused();
   await page.keyboard.press("Enter");
   await expect(failure).toContainText("Play all paused at Recognition.");
+  expect(await messageCount()).toBe(4);
   await expect(
     controls.getByRole("button", { name: "Retry Recognition" }),
   ).toBeFocused();
@@ -1899,7 +1920,9 @@ test("Play all pauses for keyboard Retry or Skip without moving reading progress
   await expect(failure).toHaveCount(0);
   await expect(playAll).toBeFocused();
   expect(await savedSection()).toBe("summary");
-  await liveRegions.dispose();
+  expect(await messageCount()).toBe(4);
+  await announcements.evaluate(({ observer }) => observer.disconnect());
+  await announcements.dispose();
 });
 
 test("Play all hands focus to Retry and restores the position after a media error", async ({

@@ -125,10 +125,10 @@ function PlaybackSession({
 
   return (
     <>
-      {/* Mount before Play all starts, including for an immediate first failure. */}
-      <p role="alert" aria-atomic="true" className="sr-only">
+      {/* Orca needs a live section mounted before even the first request. */}
+      <div aria-live="assertive" aria-atomic="true" className="sr-only">
         {playAllFailure}
-      </p>
+      </div>
       <audio
         ref={audioRef}
         src={audioSrc ?? undefined}

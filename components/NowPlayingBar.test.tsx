@@ -175,7 +175,9 @@ describe("NowPlayingBar", () => {
     expect(props.onStop).toHaveBeenCalledOnce();
   });
 
-  it("keeps Retry and Skip accessible when minimized without repeating the Play All alert", () => {
+  it("keeps Retry and Skip accessible when minimized without repeating the Play All announcement", () => {
+    const duplicateAnnouncement = () =>
+      container.querySelector('[role="alert"], [aria-live="assertive"]');
     const props = makeProps({
       isPlayingArticlePage: false,
       playback: playback({ mode: "play_all" }),
@@ -193,16 +195,16 @@ describe("NowPlayingBar", () => {
     };
     act(() => root.render(<NowPlayingBar {...failed} />));
     expect(container.textContent).toContain(failed.error);
-    expect(container.querySelector("[role='alert']")).toBeNull();
+    expect(duplicateAnnouncement()).toBeNull();
     expect(container.querySelector("[role='status']")?.textContent).toBe("");
     expect(document.activeElement).toBe(button(container, "Retry History"));
     act(() => primary.click());
     expect(props.onRetry).toHaveBeenCalledOnce();
     expect(props.onTogglePlayback).not.toHaveBeenCalled();
 
-    // Returning to the article with the same failure does not create an alert.
+    // Returning to the article with the same failure stays quiet.
     act(() => root.render(<NowPlayingBar {...failed} isPlayingArticlePage />));
-    expect(container.querySelector("[role='alert']")).toBeNull();
+    expect(duplicateAnnouncement()).toBeNull();
     const skip = button(container, "Skip History");
     expect(skip.closest("[hidden]")).toBeNull();
     skip.focus();
@@ -210,7 +212,7 @@ describe("NowPlayingBar", () => {
     expect(props.onNextSection).toHaveBeenCalledOnce();
     act(() => root.render(<NowPlayingBar {...props} sectionTitle="Legacy" />));
     expect(document.activeElement).toBe(button(container, "Pause Legacy"));
-    expect(container.querySelector("[role='alert']")).toBeNull();
+    expect(duplicateAnnouncement()).toBeNull();
   });
 
   it("focuses the current page's main content after Stop away from the article", () => {
