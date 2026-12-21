@@ -18,7 +18,7 @@ vi.mock("@/lib/article-audio-export-attestation", () => ({
   createArticleAudioExportReadAttestation: mocks.createAttestation,
 }));
 
-import { GET } from "./route";
+import { GET, HEAD } from "./route";
 
 const EDGE_TTS_CACHE_KEY =
   "tts:edge:edge-tts:en-US-AriaNeural:edge-default:ttsNorm:3";
@@ -49,27 +49,33 @@ const mockReadyEdgeExport = () => {
       exportId: "export-1",
       ttsCacheKey: EDGE_TTS_CACHE_KEY,
       ttsProvider: "edge",
+      access: "guest",
     })
     .mockResolvedValueOnce({
       _id: "export-1",
       title: "An Unexpected Journey",
       status: "ready",
       ttsProvider: "edge",
+      access: "guest",
       audioUrl: "https://cdn.example.com/export-1.mp3",
     });
 };
 
-const mockReadyOpenAiExport = () => {
+const mockReadyPrivateExport = (provider: "openai" | "edge" = "openai") => {
   mocks.fetchQuery.mockResolvedValueOnce({
     exportId: "export-1",
-    ttsCacheKey: OPENAI_TTS_CACHE_KEY,
-    ttsProvider: "openai",
+    ttsCacheKey:
+      provider === "edge" ? EDGE_TTS_CACHE_KEY : OPENAI_TTS_CACHE_KEY,
+    ttsProvider: provider,
+    access: "owner",
+    ownerUserId: "user-1",
   });
   mocks.fetchMutation.mockResolvedValueOnce({
     _id: "export-1",
     title: "An Unexpected Journey",
     status: "ready",
-    ttsProvider: "openai",
+    ttsProvider: provider,
+    access: "owner",
     audioUrl: "https://storage.example.com/private-export.mp3",
   });
 };
@@ -117,7 +123,7 @@ describe("article audio export download route", () => {
       getToken: mocks.getToken,
     });
     mocks.getToken.mockResolvedValue("convex-jwt");
-    mockReadyOpenAiExport();
+    mockReadyPrivateExport();
     const fetchSpy = vi.spyOn(globalThis, "fetch").mockResolvedValue(
       new Response("private-audio", {
         status: 206,
@@ -182,7 +188,7 @@ describe("article audio export download route", () => {
       getToken: mocks.getToken,
     });
     mocks.getToken.mockResolvedValue("convex-jwt");
-    mockReadyOpenAiExport();
+    mockReadyPrivateExport();
     vi.spyOn(globalThis, "fetch").mockResolvedValue(
       new Response("private-audio", {
         headers: { "Content-Type": "audio/mpeg" },
@@ -204,6 +210,111 @@ describe("article audio export download route", () => {
     );
   });
 
+  it.each([
+    { method: "GET", attachment: false, ranged: false },
+    { method: "HEAD", attachment: false, ranged: false },
+    { method: "GET", attachment: true, ranged: true },
+    { method: "HEAD", attachment: true, ranged: true },
+  ])(
+    "privately proxies owned Edge $method with attachment=$attachment and range=$ranged",
+    async ({ method, attachment, ranged }) => {
+      mocks.auth.mockResolvedValue({
+        userId: "user-1",
+        getToken: mocks.getToken,
+      });
+      mocks.getToken.mockResolvedValue("convex-jwt");
+      mockReadyPrivateExport("edge");
+      const upstream = vi.spyOn(globalThis, "fetch").mockResolvedValue(
+        new Response(method === "HEAD" ? null : "audio", {
+          status: ranged ? 206 : 200,
+          headers: {
+            "Content-Type": "audio/mpeg",
+            Location: "https://storage.example.com/private-export.mp3",
+            ...(ranged ? { "Content-Range": "bytes 0-4/50" } : {}),
+          },
+        }),
+      );
+      const handler = method === "HEAD" ? HEAD : GET;
+      const response = await handler(
+        request(attachment ? "export-1?download=1" : "export-1", {
+          method,
+          headers: ranged ? { Range: "bytes=0-4" } : {},
+        }),
+        context(),
+      );
+      expect(response.status).toBe(ranged ? 206 : 200);
+      expect(response.headers.get("cache-control")).toBe("private, no-store");
+      expect(response.headers.has("content-disposition")).toBe(attachment);
+      expect(response.headers.has("location")).toBe(false);
+      expect(JSON.stringify([...response.headers])).not.toContain(
+        "private-export",
+      );
+      expect(await response.text()).toBe(method === "HEAD" ? "" : "audio");
+      expect(upstream.mock.calls[0]?.[1]).toMatchObject({
+        method,
+        cache: "no-store",
+      });
+      expect(mocks.fetchMutation.mock.calls[0]?.slice(1)).toEqual([
+        {
+          exportId: "export-1",
+          ttsCacheKey: EDGE_TTS_CACHE_KEY,
+          attestation: ATTESTATION,
+        },
+        { token: "convex-jwt" },
+      ]);
+    },
+  );
+
+  it("keeps the private storage error body out of rejected range responses", async () => {
+    mocks.auth.mockResolvedValue({
+      userId: "user-1",
+      getToken: mocks.getToken,
+    });
+    mocks.getToken.mockResolvedValue("convex-jwt");
+    mockReadyPrivateExport("edge");
+    vi.spyOn(globalThis, "fetch").mockResolvedValue(
+      new Response(
+        "Unsatisfiable range for https://storage.example.com/private-export.mp3",
+        {
+          status: 416,
+          headers: { "Content-Range": "bytes */50", "Content-Length": "70" },
+        },
+      ),
+    );
+    const response = await GET(
+      request("export-1", { headers: { Range: "bytes=100-" } }),
+      context(),
+    );
+    expect(response.status).toBe(416);
+    expect(response.headers.get("cache-control")).toBe("private, no-store");
+    expect(response.headers.get("content-range")).toBe("bytes */50");
+    expect(await response.text()).toBe("");
+    expect(response.headers.get("content-length")).toBeNull();
+  });
+
+  it("does not expose Edge media from a server with no explicit access classification", async () => {
+    mocks.fetchQuery.mockResolvedValueOnce({
+      exportId: "export-1",
+      ttsCacheKey: EDGE_TTS_CACHE_KEY,
+      ttsProvider: "edge",
+    });
+    expect((await GET(request(), context())).status).toBe(404);
+    expect(mocks.fetchQuery).toHaveBeenCalledOnce();
+    expect(mocks.fetchMutation).not.toHaveBeenCalled();
+  });
+
+  it("does not sign a private read if Clerk and Convex disagree on the owner", async () => {
+    mocks.auth.mockResolvedValue({
+      userId: "user-2",
+      getToken: mocks.getToken,
+    });
+    mocks.getToken.mockResolvedValue("stale-token");
+    mockReadyPrivateExport("edge");
+    expect((await GET(request(), context())).status).toBe(404);
+    expect(mocks.fetchQuery).toHaveBeenCalledOnce();
+    expect(mocks.createAttestation).not.toHaveBeenCalled();
+  });
+
   it("fails closed when Convex token resolution fails for a signed-in user", async () => {
     const warning = vi.spyOn(console, "warn").mockImplementation(() => {});
     mocks.auth.mockResolvedValue({
@@ -223,7 +334,7 @@ describe("article audio export download route", () => {
     expect(mocks.fetchMutation).not.toHaveBeenCalled();
     expect(warning).toHaveBeenCalledWith(
       "[article-audio-export] Convex auth token unavailable",
-      "Convex token unavailable",
+      "Error",
     );
   });
 
@@ -232,6 +343,8 @@ describe("article audio export download route", () => {
       exportId: "export-1",
       ttsCacheKey: OPENAI_TTS_CACHE_KEY,
       ttsProvider: "openai",
+      access: "owner",
+      ownerUserId: "user-1",
     });
 
     const response = await GET(request(), context());
@@ -262,6 +375,7 @@ describe("article audio export download route", () => {
   });
 
   it("returns a safe no-store error without leaking backend details", async () => {
+    const warning = vi.spyOn(console, "warn").mockImplementation(() => {});
     mocks.fetchQuery.mockRejectedValueOnce(
       new Error("Secret Convex deployment details"),
     );
@@ -271,6 +385,10 @@ describe("article audio export download route", () => {
       context("backend-failure"),
     );
 
+    expect(warning).toHaveBeenCalledOnce();
+    expect(JSON.stringify(warning.mock.calls)).not.toContain(
+      "Secret Convex deployment details",
+    );
     expect(response.status).toBe(500);
     expect(response.headers.get("cache-control")).toBe("no-store");
     await expect(response.json()).resolves.toEqual({

@@ -1,5 +1,7 @@
 "use client";
 
+import { useState } from "react";
+
 export type TrayJob = {
   _id: string;
   title: string;
@@ -12,6 +14,7 @@ export type TrayJob = {
   articleId?: string;
   lastError?: string;
   downloadHref?: string;
+  producedTtsCacheKey?: string;
   statusLabelOverride?: string;
   progressLabelOverride?: string;
   kind: "export" | "download";
@@ -27,8 +30,48 @@ const statusLabel = (job: TrayJob): string => {
   return "Preparing article audio";
 };
 
-const progressLabel = (job: TrayJob): string => {
+// A historical request for Marin may actually have produced Aria.
+const recordedVoice = (job: TrayJob): string | undefined => {
+  if (job.status !== "ready") return undefined;
+  const key = job.producedTtsCacheKey;
+  if (key?.startsWith("tts:edge:edge-tts:en-US-AriaNeural:")) return "Aria";
+  if (key?.startsWith("tts:openai:gpt-4o-mini-tts:marin:")) return "Marin";
+  return undefined;
+};
+
+const describeRecording = (job: TrayJob, jobs: TrayJob[]) => {
+  const title = job.title;
+  if (job.kind !== "export" || job.status !== "ready") return { title };
+  const voice = recordedVoice(job);
+  if (voice) {
+    return {
+      title: `${title}, narrated by ${voice}`,
+      detail: `Narrated by ${voice}.`,
+    };
+  }
+
+  // Reusing a file can change its position in the tray, but not its creation order.
+  const recordings = jobs
+    .filter(
+      (other) =>
+        other.kind === "export" &&
+        other.status === "ready" &&
+        other.title === title,
+    )
+    .toSorted(
+      (a, b) => a.createdAt - b.createdAt || a._id.localeCompare(b._id),
+    );
+  if (recordings.length < 2) return { title };
+  const position = `${recordings.indexOf(job) + 1} of ${recordings.length}`;
+  return {
+    title: `${title}, recording ${position}`,
+    detail: `Recording ${position}.`,
+  };
+};
+
+const progressLabel = (job: TrayJob, detail?: string): string => {
   if (job.progressLabelOverride) return job.progressLabelOverride;
+  if (detail) return detail;
   if (job.status === "ready") return "Your article audio file is ready.";
   if (job.status === "failed") {
     return (
@@ -134,11 +177,33 @@ export const ArticleAudioExportTray = ({
   assertiveAnnouncement,
 }: {
   jobs: TrayJob[];
-  onDismiss: (exportId: string) => void;
-  onRetry: (articleId: string) => void;
+  onDismiss: (exportId: string) => void | Promise<void>;
+  onRetry: (articleId: string, title: string) => void | Promise<unknown>;
   politeAnnouncement: string;
   assertiveAnnouncement: string;
 }) => {
+  const [actionError, setActionError] = useState<{
+    exportId: string;
+    message: string;
+  } | null>(null);
+  const runAction = async (
+    exportId: string,
+    action: () => void | Promise<unknown>,
+  ) => {
+    setActionError(null);
+    try {
+      await action();
+    } catch (error) {
+      setActionError({
+        exportId,
+        message:
+          error instanceof Error
+            ? error.message
+            : "Could not update this download. Refresh the page and try again.",
+      });
+    }
+  };
+
   if (jobs.length === 0) {
     return (
       <>
@@ -178,6 +243,7 @@ export const ArticleAudioExportTray = ({
       >
         <div className="pointer-events-auto flex max-h-[calc(100dvh_-_32px_-_var(--now-playing-height,0px)_-_env(safe-area-inset-bottom))] w-full max-w-[26rem] flex-col gap-[12px] overflow-y-auto overscroll-contain pr-[2px]">
           {jobs.map((job) => {
+            const recording = describeRecording(job, jobs);
             const progressPercent =
               job.sectionCount > 0
                 ? Math.max(
@@ -219,15 +285,17 @@ export const ArticleAudioExportTray = ({
                         {job.title}
                       </h2>
                       <p className="mt-2 text-sm leading-[1.6] text-foreground-2">
-                        {progressLabel(job)}
+                        {progressLabel(job, recording.detail)}
                       </p>
                     </div>
 
                     <button
                       type="button"
-                      onClick={() => onDismiss(job._id)}
+                      onClick={() =>
+                        void runAction(job._id, () => onDismiss(job._id))
+                      }
                       className="inline-flex min-h-[44px] min-w-[44px] items-center justify-center rounded-xl border border-border bg-surface-2 text-muted transition-colors duration-200 hover:bg-surface-3 hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent focus-visible:ring-offset-2 focus-visible:ring-offset-background"
-                      aria-label={`Dismiss audio download status for ${job.title}`}
+                      aria-label={`Dismiss audio download status for ${recording.title}`}
                     >
                       <svg
                         viewBox="0 0 24 24"
@@ -245,6 +313,12 @@ export const ArticleAudioExportTray = ({
                       </svg>
                     </button>
                   </div>
+
+                  {actionError?.exportId === job._id && (
+                    <p className="mt-2 text-sm text-serious" role="alert">
+                      {actionError.message}
+                    </p>
+                  )}
 
                   {job.status === "running" && (
                     <div
@@ -271,7 +345,7 @@ export const ArticleAudioExportTray = ({
                           `/api/article/audio-export/${job._id}?download=1`
                         }
                         className="btn-primary min-h-[44px] max-w-full flex-wrap px-[16px] py-[8px] text-center text-sm no-underline"
-                        aria-label={`Download audio for ${job.title}`}
+                        aria-label={`Download audio for ${recording.title}`}
                         download
                       >
                         {job.kind === "download"
@@ -281,7 +355,11 @@ export const ArticleAudioExportTray = ({
                     ) : job.status === "failed" && job.articleId ? (
                       <button
                         type="button"
-                        onClick={() => onRetry(job.articleId!)}
+                        onClick={() =>
+                          void runAction(job._id, () =>
+                            onRetry(job.articleId!, job.title),
+                          )
+                        }
                         className="btn-primary min-h-[44px] max-w-full flex-wrap px-[16px] py-[8px] text-center text-sm"
                       >
                         Retry export

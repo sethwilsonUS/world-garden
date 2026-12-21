@@ -375,6 +375,7 @@ export const POST = async (req: NextRequest) => {
       });
     }
 
+    req.signal.throwIfAborted();
     if (!isLocalSpeechMode()) {
       const limited = await enforceRouteQuota({
         req,
@@ -398,6 +399,7 @@ export const POST = async (req: NextRequest) => {
           : await getTrustedTtsGenerationHeaders(apiBaseUrl, "interactive_article"),
       },
     );
+    req.signal.throwIfAborted();
     const fallbackReason =
       providerAccess.fallbackReason ?? generated.fallbackReason;
 
@@ -424,7 +426,12 @@ export const POST = async (req: NextRequest) => {
 
     return audioResponse(generated.blob, generated.metadata, fallbackReason);
   } catch (error) {
-    void error;
+    if (
+      req.signal.aborted ||
+      (error instanceof DOMException && error.name === "AbortError")
+    ) {
+      return new NextResponse(null, { status: 499 });
+    }
     console.error("[/api/article/audio/section] request failed");
     return NextResponse.json(
       { error: "Article audio generation failed." },

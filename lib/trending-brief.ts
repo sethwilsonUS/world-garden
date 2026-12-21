@@ -6,6 +6,7 @@ import { zodTextFormat } from "openai/helpers/zod";
 import { z } from "zod";
 import type { Id } from "@/convex/_generated/dataModel";
 import { addMp3MetadataToBlob } from "@/lib/audio-metadata";
+import { refreshPublishedEpisodeArtwork } from "@/lib/podcast-episode-artwork";
 import {
   TRENDING_AI_AUDIO_DISCLOSURE,
   TRENDING_PODCAST_TITLE,
@@ -170,10 +171,15 @@ export type TrendingBriefRecord = {
   updatedAt: number;
 };
 
-type ReusableTrendingBriefRecord = TrendingBriefRecord & {
+type PlayableTrendingBriefRecord = TrendingBriefRecord & {
   status: "ready";
   audioUrl: string;
 };
+
+const isPlayableTrendingBrief = (
+  record: TrendingBriefRecord | null,
+): record is PlayableTrendingBriefRecord =>
+  record?.status === "ready" && Boolean(record.audioUrl?.trim());
 
 export type TrendingBriefSyncResult = {
   status: "created" | "already_exists";
@@ -299,34 +305,16 @@ export const shouldReuseExistingTrendingBrief = (
     model?: string;
     briefPromptVersion?: string;
   },
-): record is ReusableTrendingBriefRecord =>
-  Boolean(
-    record?.status === "ready" &&
-    record.audioUrl &&
+): record is PlayableTrendingBriefRecord => {
+  if (!isPlayableTrendingBrief(record)) return false;
+  if (options?.regenArt) {
+    return !options.force && hasCurrentTrendingArtworkVersion(record);
+  }
+  return (
     record.model === (options?.model ?? getTrendingBriefModel()) &&
     record.briefPromptVersion ===
-      (options?.briefPromptVersion ?? getTrendingBriefPromptVersion()) &&
-    isExactCurrentTrendingAudioMetadata(
-      {
-        provider: record.provider,
-        model: record.ttsModel,
-        voiceId: record.voiceId,
-        promptVersion: record.promptVersion,
-        ttsNormVersion: record.ttsNormVersion,
-        ttsCacheKey: record.ttsCacheKey,
-      },
-      getTrendingAudioCacheKey(),
-    ) &&
-    !(options?.force && options?.regenArt) &&
-    (!options?.regenArt || hasCurrentTrendingArtworkVersion(record)),
+      (options?.briefPromptVersion ?? getTrendingBriefPromptVersion())
   );
-
-const fetchBlobFromUrl = async (url: string): Promise<Blob> => {
-  const response = await fetch(url, { cache: "no-store" });
-  if (!response.ok) {
-    throw new Error(`Fetching cached audio failed: ${response.status}`);
-  }
-  return await response.blob();
 };
 
 const estimateDurationSeconds = (text: string): number =>
@@ -1075,85 +1063,55 @@ const canReadTrendingBriefsFromConvex = (): boolean =>
   process.env.NEXT_PUBLIC_LOCAL_MODE !== "true" &&
   Boolean(process.env.NEXT_PUBLIC_CONVEX_URL?.trim());
 
+const getStoredTrendingBrief = async (trendingDate: string) =>
+  (await fetchQuery(anyApi.trending.getTrendingBriefByDate, {
+    trendingDate,
+  })) as TrendingBriefRecord | null;
+
+const reuseTrendingBrief = (
+  brief: TrendingBriefRecord | null,
+  source: TrendingBriefSyncResult["source"],
+  options: { force: boolean; regenArt: boolean },
+): TrendingBriefSyncResult | null => {
+  if (!shouldReuseExistingTrendingBrief(brief, options)) return null;
+  return {
+    status: "already_exists",
+    brief,
+    source,
+    publication: {
+      reusedExisting: true,
+      repairedExisting: false,
+      regeneratedArtwork: false,
+    },
+  };
+};
+
 const generateTrendingBriefRecord = async ({
   baseUrl,
-  force = false,
-  regenArt = false,
+  force,
+  regenArt,
+  source,
+  articles,
+  artworkItems,
 }: {
   baseUrl: string;
-  force?: boolean;
-  regenArt?: boolean;
+  force: boolean;
+  regenArt: boolean;
+  source: TrendingBriefSyncResult["source"];
+  articles: TrendingArticle[];
+  artworkItems: TrendingArtworkItem[];
 }): Promise<TrendingBriefSyncResult> => {
-  const { trendingDateIso, articles, artworkItems } =
-    await getCurrentTrendingBriefSource();
-
-  if (articles.length === 0) {
-    throw new Error("No safe trending articles available for the daily brief");
-  }
-
+  const { trendingDate: trendingDateIso, articleTitles } = source;
   const model = getTrendingBriefModel();
   const briefPromptVersion = getTrendingBriefPromptVersion();
-
-  const existing = (await fetchQuery(anyApi.trending.getTrendingBriefByDate, {
-    trendingDate: trendingDateIso,
-  })) as TrendingBriefRecord | null;
-  const existingContentMatchesCurrent = Boolean(
-    existing?.model === model &&
-    existing?.briefPromptVersion === briefPromptVersion,
-  );
-  const existingAudioMatchesCurrentTrending =
-    isExactCurrentTrendingAudioMetadata(
-      {
-        provider: existing?.provider,
-        model: existing?.ttsModel,
-        voiceId: existing?.voiceId,
-        promptVersion: existing?.promptVersion,
-        ttsNormVersion: existing?.ttsNormVersion,
-        ttsCacheKey: existing?.ttsCacheKey,
-      },
-      getTrendingAudioCacheKey(),
-    );
-  const existingReadyBrief = shouldReuseExistingTrendingBrief(existing, {
-    force,
-    regenArt,
-  })
-    ? existing
-    : null;
-  const previousReadyBrief =
-    existing?.status === "ready" &&
-    existing.audioUrl &&
-    existingAudioMatchesCurrentTrending
-      ? existing
-      : null;
   const owner = randomUUID();
   const runId = owner.slice(0, 8);
   const imageUrls = artworkItems.map((item) => item.imageUrl);
-  const articleTitles = articles.map((article) => article.title);
-  let stage = "initializing";
+  let stage = "checking_publication";
   let generatedLedgerAssetKey: string | undefined;
   let generatedLedgerGeneratedAt: number | undefined;
   let generatedAudioReady = false;
   let generatedAudioProvider: TtsMetadata["provider"] | undefined;
-
-  if (existingReadyBrief) {
-    return {
-      status: "already_exists",
-      brief: existingReadyBrief,
-      source: {
-        trendingDate: trendingDateIso,
-        articleTitles,
-      },
-      publication: {
-        reusedExisting: true,
-        repairedExisting: false,
-        regeneratedArtwork: false,
-      },
-    };
-  }
-
-  if (!isTrendingBriefEnabled()) {
-    throw new Error("AI trend briefing is not configured.");
-  }
 
   const claim = await fetchMutation(
     anyApi.trending.claimTrendingBriefJob,
@@ -1165,66 +1123,137 @@ const generateTrendingBriefRecord = async ({
   );
 
   if (!claim.claimed) {
-    const latest = (await fetchQuery(anyApi.trending.getTrendingBriefByDate, {
-      trendingDate: trendingDateIso,
-    })) as TrendingBriefRecord | null;
-
-    if (shouldReuseExistingTrendingBrief(latest, { force, regenArt })) {
-      return {
-        status: "already_exists",
-        brief: latest,
-        source: {
-          trendingDate: trendingDateIso,
-          articleTitles,
-        },
-        publication: {
-          reusedExisting: true,
-          repairedExisting: false,
-          regeneratedArtwork: false,
-        },
-      };
-    }
-
+    const latest = reuseTrendingBrief(
+      await getStoredTrendingBrief(trendingDateIso),
+      source,
+      { force, regenArt },
+    );
+    if (latest) return latest;
     throw new Error(
       `Trending brief sync already running for ${trendingDateIso}`,
     );
   }
 
-  const currentContentIdentity = { model, briefPromptVersion };
-  const cachedBriefContent =
-    getCachedTrendingBriefContent(existing, currentContentIdentity) ??
-    getCachedTrendingBriefDraftContent(existing, currentContentIdentity);
-  const cachedBriefResearch = getCachedTrendingBriefResearch(existing, {
-    ...currentContentIdentity,
-    articleTitles,
-  });
-
-  if (!previousReadyBrief) {
-    await fetchMutation(
-      anyApi.trending.saveTrendingBrief,
-      await withTrendingWriteAttestation("save-record", {
-        trendingDate: trendingDateIso,
-        owner,
-        status: "pending",
-        headline: cachedBriefContent?.headline,
-        summary: cachedBriefContent?.summary,
-        podcastDescription: cachedBriefContent?.podcastDescription,
-        spokenSummary: cachedBriefContent?.spokenSummary,
-        keyPoints: cachedBriefContent?.keyPoints,
-        articleTitles,
-        imageUrls,
-        artworkItems,
-        sources: cachedBriefContent?.sources,
-        model,
-        briefPromptVersion,
-      }),
-    );
-  }
-
-  let briefContentForRetry = cachedBriefContent;
+  let firstPublication = false;
+  let briefContentForRetry: GeneratedTrendingBrief | null = null;
   let committedReady = false;
 
+  const finalizeReadyJob = async () => {
+    stage = "finalizing_job";
+    const finalization = await fetchMutation(
+      anyApi.trending.finalizeTrendingBriefJob,
+      await withTrendingWriteAttestation("finalize-job", {
+        trendingDate: trendingDateIso,
+        owner,
+        status: "ready",
+      }),
+    );
+    if (!finalization.updated) {
+      throw new Error("Trending audio publication lease was lost.");
+    }
+  };
+
+  const finishPublication = async (
+    reusedAssets: boolean,
+    repairedExisting: boolean,
+  ): Promise<TrendingBriefSyncResult> => {
+    stage = "reloading_saved_brief";
+    const saved = await getStoredTrendingBrief(trendingDateIso);
+
+    if (!saved || saved.status !== "ready" || !saved.audioUrl) {
+      throw new Error("Trending brief was saved but could not be reloaded");
+    }
+
+    await finalizeReadyJob();
+
+    console.info(
+      `[podcast:trending ${trendingDateIso} run=${runId}] success reusedAssets=${reusedAssets} sources=${saved.sources?.length ?? 0}`,
+    );
+
+    return {
+      status: "created",
+      brief: saved,
+      source,
+      publication: {
+        reusedExisting: false,
+        repairedExisting,
+        regeneratedArtwork: regenArt,
+      },
+    };
+  };
+
   try {
+    // The previous worker may have published or saved validated prose just before handoff.
+    const existing = await getStoredTrendingBrief(trendingDateIso);
+    const published = reuseTrendingBrief(existing, source, { force, regenArt });
+    if (published) {
+      await finalizeReadyJob();
+      return published;
+    }
+    const previousReadyBrief = existing?.status === "ready" ? existing : null;
+    if (regenArt) {
+      if (!isPlayableTrendingBrief(existing)) {
+        throw new Error("Artwork refresh requires a playable recording.");
+      }
+      const artworkEpisode = existing;
+      stage = "rendering_artwork";
+      const artwork = await renderTrendingPodcastArtworkPng({
+        trendingDate: trendingDateIso,
+        headline: artworkEpisode.headline,
+        artworkItems: artworkEpisode.artworkItems ?? artworkItems,
+        articleTitles: artworkEpisode.articleTitles ?? articleTitles,
+        imageUrls: artworkEpisode.imageUrls ?? imageUrls,
+      });
+      stage = "refreshing_artwork";
+      await refreshPublishedEpisodeArtwork({
+        pipeline: "trending",
+        date: trendingDateIso,
+        owner,
+        episode: artworkEpisode,
+        title:
+          artworkEpisode.headline ||
+          `Wikipedia Trending Brief: ${trendingDateIso}`,
+        artwork,
+        artworkVersion: TRENDING_EPISODE_ARTWORK_VERSION,
+      });
+      committedReady = true;
+      return await finishPublication(true, false);
+    }
+
+    const currentContentIdentity = { model, briefPromptVersion };
+    const cachedBriefContent =
+      getCachedTrendingBriefContent(existing, currentContentIdentity) ??
+      getCachedTrendingBriefDraftContent(existing, currentContentIdentity);
+    const cachedBriefResearch = getCachedTrendingBriefResearch(existing, {
+      ...currentContentIdentity,
+      articleTitles,
+    });
+
+    briefContentForRetry = cachedBriefContent;
+    if (!previousReadyBrief) {
+      stage = "saving_pending_brief";
+      await fetchMutation(
+        anyApi.trending.saveTrendingBrief,
+        await withTrendingWriteAttestation("save-record", {
+          trendingDate: trendingDateIso,
+          owner,
+          status: "pending",
+          headline: cachedBriefContent?.headline,
+          summary: cachedBriefContent?.summary,
+          podcastDescription: cachedBriefContent?.podcastDescription,
+          spokenSummary: cachedBriefContent?.spokenSummary,
+          keyPoints: cachedBriefContent?.keyPoints,
+          articleTitles,
+          imageUrls,
+          artworkItems,
+          sources: cachedBriefContent?.sources,
+          model,
+          briefPromptVersion,
+        }),
+      );
+      firstPublication = true;
+    }
+
     console.info(
       `[podcast:trending ${trendingDateIso} run=${runId}] start force=${force} regenArt=${regenArt} existingStatus=${existing?.status ?? "missing"} cachedBrief=${Boolean(cachedBriefContent)} cachedResearch=${Boolean(cachedBriefResearch)}`,
     );
@@ -1303,18 +1332,28 @@ const generateTrendingBriefRecord = async ({
       );
     }
 
+    const existingContentMatchesCurrent = Boolean(
+      existing?.model === model &&
+      existing?.briefPromptVersion === briefPromptVersion,
+    );
+    const existingAudioMatchesCurrentTrending =
+      isExactCurrentTrendingAudioMetadata(
+        {
+          provider: existing?.provider,
+          model: existing?.ttsModel,
+          voiceId: existing?.voiceId,
+          promptVersion: existing?.promptVersion,
+          ttsNormVersion: existing?.ttsNormVersion,
+          ttsCacheKey: existing?.ttsCacheKey,
+        },
+        getTrendingAudioCacheKey(),
+      );
     const canReuseStoredAssets = Boolean(
-      !regenArt &&
+      !previousReadyBrief &&
       existing?.storageId &&
       existing?.artworkStorageId &&
       existing?.durationSeconds != null &&
       existing?.byteLength != null &&
-      existingContentMatchesCurrent &&
-      existingAudioMatchesCurrentTrending,
-    );
-    const canReuseExistingAudioForArtwork = Boolean(
-      regenArt &&
-      existing?.audioUrl &&
       existingContentMatchesCurrent &&
       existingAudioMatchesCurrentTrending,
     );
@@ -1339,66 +1378,55 @@ const generateTrendingBriefRecord = async ({
             articleTitles,
             imageUrls,
           });
-          stage = canReuseExistingAudioForArtwork
-            ? "reusing_existing_audio"
-            : "generating_tts_audio";
+          stage = "generating_tts_audio";
           const audioScript = getTrendingAudioScript(brief.spokenSummary);
-          let ttsMetadata: TtsMetadata | null = null;
-          const existingAudioUrl =
-            canReuseExistingAudioForArtwork && existing?.audioUrl
-              ? existing.audioUrl
-              : null;
-          const sourceAudioBlob = existingAudioUrl
-            ? await fetchBlobFromUrl(existingAudioUrl)
-            : await (async () => {
-                generatedLedgerAssetKey = createAudioCacheLedgerAssetKey();
-                const trendingTtsProfile = getTrendingTtsProfile();
-                const generatedAudio = await generateTtsAudioWithMetadata(
-                  {
-                    text: audioScript,
-                    provider: trendingTtsProfile.provider,
-                    voiceId: trendingTtsProfile.voiceId,
-                    fallbackPolicy: "forbid",
-                    expectedTtsCacheKey: trendingTtsProfile.ttsCacheKey,
-                  },
-                  {
-                    apiBaseUrl: baseUrl,
-                    signRequest: signTtsRequest,
-                    headers: await getTrustedTtsGenerationHeaders(
-                      baseUrl,
-                      "trending_podcast",
-                      { bypassOpenAiQuota: true },
-                    ),
-                  },
-                );
-                if (
-                  !isExactCurrentTrendingAudioMetadata(generatedAudio.metadata)
-                ) {
-                  throw new Error(
-                    "Trending narration returned a non-Mini TTS profile.",
-                  );
-                }
-                ttsMetadata = generatedAudio.metadata;
-                generatedAudioProvider = generatedAudio.metadata.provider;
-                generatedLedgerGeneratedAt = Date.now();
-                generatedAudioReady = true;
-                return generatedAudio.blob;
-              })();
+          generatedLedgerAssetKey = createAudioCacheLedgerAssetKey();
+          const trendingTtsProfile = getTrendingTtsProfile();
+          const generatedAudio = await generateTtsAudioWithMetadata(
+            {
+              text: audioScript,
+              provider: trendingTtsProfile.provider,
+              voiceId: trendingTtsProfile.voiceId,
+              fallbackPolicy: "forbid",
+              expectedTtsCacheKey: trendingTtsProfile.ttsCacheKey,
+            },
+            {
+              apiBaseUrl: baseUrl,
+              signRequest: signTtsRequest,
+              headers: await getTrustedTtsGenerationHeaders(
+                baseUrl,
+                "trending_podcast",
+                { bypassOpenAiQuota: true },
+              ),
+            },
+          );
+          if (!isExactCurrentTrendingAudioMetadata(generatedAudio.metadata)) {
+            throw new Error(
+              "Trending narration returned a non-Mini TTS profile.",
+            );
+          }
+          generatedAudioProvider = generatedAudio.metadata.provider;
+          generatedLedgerGeneratedAt = Date.now();
+          generatedAudioReady = true;
           const metadata = {
-            ...(ttsMetadata ?? getTrendingTtsMetadata()),
+            ...generatedAudio.metadata,
             ttsCacheKey: getTrendingAudioCacheKey(),
           };
           const artworkBlob = new Blob([Buffer.from(artwork.data)], {
             type: artwork.mimeType,
           });
           stage = "tagging_audio";
-          const taggedAudioBlob = await addMp3MetadataToBlob(sourceAudioBlob, {
-            title:
-              brief.headline || `Wikipedia Trending Brief: ${trendingDateIso}`,
-            artist: "Curio Garden",
-            album: TRENDING_PODCAST_TITLE,
-            artwork,
-          });
+          const taggedAudioBlob = await addMp3MetadataToBlob(
+            generatedAudio.blob,
+            {
+              title:
+                brief.headline ||
+                `Wikipedia Trending Brief: ${trendingDateIso}`,
+              artist: "Curio Garden",
+              album: TRENDING_PODCAST_TITLE,
+              artwork,
+            },
+          );
           stage = "requesting_upload_urls";
           const [audioUploadUrl, artworkUploadUrl] = await Promise.all([
             fetchMutation(
@@ -1464,45 +1492,10 @@ const generateTrendingBriefRecord = async ({
     );
     committedReady = true;
 
-    stage = "reloading_saved_brief";
-    const saved = (await fetchQuery(anyApi.trending.getTrendingBriefByDate, {
-      trendingDate: trendingDateIso,
-    })) as TrendingBriefRecord | null;
-
-    if (!saved || saved.status !== "ready" || !saved.audioUrl) {
-      throw new Error("Trending brief was saved but could not be reloaded");
-    }
-
-    stage = "finalizing_job";
-    const finalization = await fetchMutation(
-      anyApi.trending.finalizeTrendingBriefJob,
-      await withTrendingWriteAttestation("finalize-job", {
-        trendingDate: trendingDateIso,
-        owner,
-        status: "ready",
-      }),
+    return await finishPublication(
+      canReuseStoredAssets,
+      Boolean(previousReadyBrief),
     );
-    if (!finalization.updated) {
-      throw new Error("Trending audio publication lease was lost.");
-    }
-
-    console.info(
-      `[podcast:trending ${trendingDateIso} run=${runId}] success reusedAssets=${canReuseStoredAssets} sources=${brief.sources.length}`,
-    );
-
-    return {
-      status: "created",
-      brief: saved,
-      source: {
-        trendingDate: trendingDateIso,
-        articleTitles,
-      },
-      publication: {
-        reusedExisting: false,
-        repairedExisting: false,
-        regeneratedArtwork: regenArt,
-      },
-    };
   } catch (error) {
     const message = getErrorMessage(error);
     const detailedMessage = `[${stage}] ${message}`;
@@ -1520,7 +1513,7 @@ const generateTrendingBriefRecord = async ({
       });
     }
 
-    if (!previousReadyBrief && !committedReady) {
+    if (firstPublication && !committedReady) {
       try {
         await fetchMutation(
           anyApi.trending.saveTrendingBrief,
@@ -1584,43 +1577,32 @@ export const syncDailyTrendingBrief = async ({
   force?: boolean;
   regenArt?: boolean;
 }): Promise<TrendingBriefSyncResult> => {
-  const { trendingDateIso, articles } = await getCurrentTrendingBriefSource();
-
+  const { trendingDateIso, articles, artworkItems } =
+    await getCurrentTrendingBriefSource();
   if (articles.length === 0) {
     throw new Error("No safe trending articles available for the daily brief");
   }
 
-  const existing = (await fetchQuery(anyApi.trending.getTrendingBriefByDate, {
+  const source = {
     trendingDate: trendingDateIso,
-  })) as TrendingBriefRecord | null;
-  const existingReadyBrief = shouldReuseExistingTrendingBrief(existing, {
-    force,
-    regenArt,
-  })
-    ? existing
-    : null;
-
-  if (existingReadyBrief) {
-    return {
-      status: "already_exists",
-      brief: existingReadyBrief,
-      source: {
-        trendingDate: trendingDateIso,
-        articleTitles: articles.map((article) => article.title),
-      },
-      publication: {
-        reusedExisting: true,
-        repairedExisting: false,
-        regeneratedArtwork: false,
-      },
-    };
-  }
-
+    articleTitles: articles.map((article) => article.title),
+  };
+  const initial = await getStoredTrendingBrief(trendingDateIso);
+  const current = reuseTrendingBrief(initial, source, { force, regenArt });
+  if (current) return current;
   const inFlight = inFlightTrendingBriefs.get(trendingDateIso);
-  if (inFlight) {
-    return inFlight;
+  if (inFlight) return inFlight;
+  if (regenArt && !isPlayableTrendingBrief(initial)) {
+    throw new Error("Artwork refresh requires a playable recording.");
   }
+  if (!regenArt && !isTrendingBriefEnabled()) {
+    throw new Error("AI trend briefing is not configured.");
+  }
+
   const generationPromise = generateTrendingBriefRecord({
+    source,
+    articles,
+    artworkItems,
     baseUrl,
     force,
     regenArt,
@@ -1637,22 +1619,11 @@ export const getDailyTrendingBriefState =
     const { trendingDateIso, sourceIsStale, articles } =
       await getCurrentTrendingBriefSource();
 
-    if (!isTrendingBriefEnabled() || !canReadTrendingBriefsFromConvex()) {
-      return {
-        enabled: false,
-        status: "disabled",
-        trendingDate: trendingDateIso,
-        sourceIsStale,
-        articleTitles: articles.map((article) => article.title),
-        brief: null,
-      };
-    }
-
-    const brief = (await fetchQuery(anyApi.trending.getTrendingBriefByDate, {
-      trendingDate: trendingDateIso,
-    })) as TrendingBriefRecord | null;
-
-    if (shouldReuseExistingTrendingBrief(brief)) {
+    const canRead = canReadTrendingBriefsFromConvex();
+    const brief = canRead
+      ? await getStoredTrendingBrief(trendingDateIso)
+      : null;
+    if (isPlayableTrendingBrief(brief)) {
       return {
         enabled: true,
         status: "ready",
@@ -1660,6 +1631,17 @@ export const getDailyTrendingBriefState =
         sourceIsStale,
         articleTitles: articles.map((article) => article.title),
         brief,
+      };
+    }
+
+    if (!canRead || !isTrendingBriefEnabled()) {
+      return {
+        enabled: false,
+        status: "disabled",
+        trendingDate: trendingDateIso,
+        sourceIsStale,
+        articleTitles: articles.map((article) => article.title),
+        brief: null,
       };
     }
 

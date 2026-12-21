@@ -88,6 +88,13 @@ const createPodcastMediaProxyResponse = async ({
     if (value) headers.set(name, value);
   }
 
+  if (isRangeNotSatisfiable) {
+    // Keep the byte-range metadata, but never proxy a storage error document.
+    await upstream.body?.cancel();
+    headers.delete("Content-Length");
+    return new NextResponse(null, { status: 416, headers });
+  }
+
   return new NextResponse(method === "HEAD" ? null : upstream.body, {
     status: upstream.status,
     headers,

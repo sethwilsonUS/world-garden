@@ -1,6 +1,7 @@
-import { v } from "convex/values";
+import { ConvexError, v, type Infer } from "convex/values";
+import type { UserIdentity } from "convex/server";
 import { internal } from "./_generated/api";
-import { type Id } from "./_generated/dataModel";
+import { type Doc, type Id } from "./_generated/dataModel";
 import {
   internalAction,
   internalMutation,
@@ -20,6 +21,7 @@ import {
   uploadStreamToConvexStorage,
 } from "./lib/storageUpload";
 import {
+  buildTtsCacheKey,
   getTtsMetadata,
   getTtsProfile,
   isTtsMetadataValid,
@@ -69,6 +71,24 @@ const ttsMetadataValidator = v.object({
   ttsNormVersion: v.string(),
   ttsCacheKey: v.string(),
 });
+
+const expectedAccessValidator = v.union(
+  v.object({ kind: v.literal("guest") }),
+  v.object({ kind: v.literal("owner"), userId: v.string() }),
+);
+const ACCESS_CHANGED =
+  "Your account connection changed. Refresh the page and try the export again.";
+
+const matchesExpectedAccess = (
+  identity: UserIdentity | null,
+  expected: Infer<typeof expectedAccessValidator> | undefined,
+): boolean =>
+  identity === null
+    ? expected?.kind === "guest"
+    : expected?.kind === "owner" &&
+      Boolean(identity.tokenIdentifier.trim()) &&
+      Boolean(identity.subject) &&
+      identity.subject === expected.userId;
 
 const serverAttestationValidator = v.object({
   issuedAt: v.number(),
@@ -190,12 +210,9 @@ export const evaluateArticleAudioExportAllowance = ({
 
 export const getArticleAudioExportQueueKey = ({
   clientId,
-  ttsProvider,
   ownerTokenIdentifier,
 }: ArticleAudioExportQueueRecord): string =>
-  ttsProvider === "openai" && ownerTokenIdentifier
-    ? `owner:${ownerTokenIdentifier}`
-    : `client:${clientId}`;
+  ownerTokenIdentifier ? `owner:${ownerTokenIdentifier}` : `client:${clientId}`;
 
 export const resolveArticleAudioExportBaseUrl = (
   configuredBaseUrl: string,
@@ -205,11 +222,21 @@ export const resolveArticleAudioExportBaseUrl = (
   return configuredBaseUrl;
 };
 
-type ArticleAudioExportAccessRecord = {
-  ttsProvider?: string;
-  ttsCacheKey?: string;
-  ownerTokenIdentifier?: string;
-};
+type ArticleAudioExportAccessRecord = Partial<
+  Pick<
+    Doc<"articleAudioExports">,
+    | "access"
+    | "status"
+    | "storageId"
+    | "clientId"
+    | "queueKey"
+    | "ttsProvider"
+    | "ttsCacheKey"
+    | "requestedTtsMetadata"
+    | "producedTtsCacheKey"
+    | "ownerTokenIdentifier"
+  >
+>;
 
 export const getArticleAudioExportProvider = (
   isAuthenticated: boolean,
@@ -220,20 +247,54 @@ export const normalizeArticleAudioExportProvider = (
 ): TtsProvider | null =>
   provider === "edge" ? "edge" : provider === "openai" ? "openai" : null;
 
+// An earlier export can have a requested provider and a different produced
+// voice. Neither gives a reader access to someone else's recording.
+const authorizedExportAccess = (
+  record: ArticleAudioExportAccessRecord,
+  viewerTokenIdentifier: string | null,
+): "guest" | "owner" | null => {
+  const provider = normalizeArticleAudioExportProvider(record.ttsProvider);
+  const requested = record.requestedTtsMetadata;
+  const produced = record.producedTtsCacheKey;
+  const owner = record.ownerTokenIdentifier;
+  if (
+    !provider ||
+    (record.status === "ready" && !record.storageId) ||
+    !record.ttsCacheKey?.startsWith(`tts:${provider}:`) ||
+    (requested &&
+      (requested.provider !== provider ||
+        requested.ttsCacheKey !== record.ttsCacheKey ||
+        buildTtsCacheKey(requested) !== record.ttsCacheKey)) ||
+    (produced !== undefined &&
+      !produced.startsWith("tts:edge:") &&
+      !produced.startsWith("tts:openai:"))
+  ) {
+    return null;
+  }
+
+  if (owner !== undefined) {
+    return record.access !== "guest" &&
+      owner.trim() &&
+      owner === viewerTokenIdentifier &&
+      (record.queueKey === undefined || record.queueKey === `owner:${owner}`)
+      ? "owner"
+      : null;
+  }
+
+  // Only the documented, ownerless Edge path ever created legacy guest files.
+  return record.access !== "owner" &&
+    provider === "edge" &&
+    (produced === undefined || produced.startsWith("tts:edge:")) &&
+    (record.queueKey === undefined ||
+      record.queueKey === `client:${record.clientId}`)
+    ? "guest"
+    : null;
+};
+
 export const canAccessArticleAudioExport = (
   record: ArticleAudioExportAccessRecord,
   viewerTokenIdentifier: string | null,
-): boolean => {
-  if (record.ttsProvider === "edge") return true;
-  if (
-    record.ttsProvider !== "openai" ||
-    !viewerTokenIdentifier ||
-    !record.ownerTokenIdentifier
-  ) {
-    return false;
-  }
-  return record.ownerTokenIdentifier === viewerTokenIdentifier;
-};
+): boolean => authorizedExportAccess(record, viewerTokenIdentifier) !== null;
 
 export const selectAccessibleArticleAudioExportCandidates = <
   TRecord extends ArticleAudioExportAccessRecord & {
@@ -249,6 +310,7 @@ export const selectAccessibleArticleAudioExportCandidates = <
     .filter(
       (record) =>
         record.dismissedAt == null &&
+        record.ownerTokenIdentifier === (viewerTokenIdentifier ?? undefined) &&
         canAccessArticleAudioExport(record, viewerTokenIdentifier),
     )
     .sort((a, b) => b.updatedAt - a.updatedAt)
@@ -282,9 +344,10 @@ export const isArticleAudioExportReusable = (
   ttsCacheKey: string,
   narrationHash: string,
 ): boolean =>
-  isArticleAudioExportCompatible(record, ttsCacheKey, narrationHash) &&
-  (record.status !== "ready" ||
-    (record.producedTtsCacheKey ?? record.ttsCacheKey) === ttsCacheKey);
+  record.narrationHash === narrationHash &&
+  (record.status === "ready"
+    ? (record.producedTtsCacheKey ?? record.ttsCacheKey)
+    : record.ttsCacheKey) === ttsCacheKey;
 
 export const findReusableArticleAudioExport = <
   TRecord extends ReusableArticleAudioExport,
@@ -304,111 +367,85 @@ export const findReusableArticleAudioExport = <
     )
     .sort((a, b) => b.updatedAt - a.updatedAt)[0];
 
-const withStorageUrl = async <
-  T extends {
-    storageId?: Id<"_storage">;
-  },
->(
-  ctx: {
-    storage: {
-      getUrl(storageId: Id<"_storage">): Promise<string | null>;
-    };
-  },
-  record: T,
-) => {
-  const audioUrl = record.storageId
-    ? await ctx.storage.getUrl(record.storageId)
-    : null;
-  return { ...record, audioUrl };
-};
-
-const withPublicStorageUrl = async <
-  T extends {
-    storageId?: Id<"_storage">;
-    ttsProvider?: string;
-  },
->(
-  ctx: {
-    storage: {
-      getUrl(storageId: Id<"_storage">): Promise<string | null>;
-    };
-  },
-  record: T,
-) => {
-  if (record.ttsProvider === "edge") {
-    return await withStorageUrl(ctx, record);
-  }
-
-  const { storageId, ...safeRecord } = record;
-  void storageId;
-  return { ...safeRecord, audioUrl: null };
-};
+// Deliberately omit queue and storage identifiers, lease details, and raw
+// worker errors. Packaging errors can include a storage URL.
+const exportStatus = (
+  record: Doc<"articleAudioExports">,
+  access: "guest" | "owner",
+) => ({
+  _id: record._id,
+  articleId: record.articleId,
+  title: record.title,
+  status: record.status,
+  stage: record.stage,
+  sectionCount: record.sectionCount,
+  completedSectionCount: record.completedSectionCount,
+  narrationHash: record.narrationHash,
+  access,
+  ttsProvider: record.ttsProvider,
+  ttsCacheKey: record.ttsCacheKey,
+  requestedTtsMetadata: record.requestedTtsMetadata,
+  producedTtsCacheKey: record.producedTtsCacheKey,
+  createdAt: record.createdAt,
+  updatedAt: record.updatedAt,
+});
 
 export const getRecentArticleAudioExports = query({
   args: {
     clientId: v.string(),
     limit: v.optional(v.number()),
+    expectedAccess: v.optional(expectedAccessValidator),
+    // Accept old subscriptions without filtering history by the current voice.
     ttsCacheKey: v.optional(v.string()),
   },
   async handler(ctx, args) {
-    const limit = normalizeRecentArticleAudioExportLimit(args.limit);
     const identity = await ctx.auth.getUserIdentity();
-    const viewerTokenIdentifier = identity?.tokenIdentifier ?? null;
-    if (viewerTokenIdentifier) {
-      await assertViewerAccountActiveForCtx(ctx, viewerTokenIdentifier);
-    }
-    const records = await ctx.db
-      .query("articleAudioExports")
-      .withIndex("by_clientId_updatedAt", (q) =>
-        q.eq("clientId", args.clientId),
-      )
+    if (!matchesExpectedAccess(identity, args.expectedAccess)) return [];
+    const viewer = identity?.tokenIdentifier ?? null;
+    if (viewer) await assertViewerAccountActiveForCtx(ctx, viewer);
+
+    const exports = ctx.db.query("articleAudioExports");
+    const scoped = viewer
+      ? exports.withIndex("by_ownerTokenIdentifier_updatedAt", (q) =>
+          q.eq("ownerTokenIdentifier", viewer),
+        )
+      : exports
+          .withIndex("by_clientId_updatedAt", (q) =>
+            q.eq("clientId", args.clientId),
+          )
+          .filter((q) => q.eq(q.field("ownerTokenIdentifier"), undefined));
+    const records = await scoped
       .filter((q) => q.eq(q.field("dismissedAt"), undefined))
-      .filter((q) =>
-        viewerTokenIdentifier
-          ? q.or(
-              q.eq(q.field("ttsProvider"), "edge"),
-              q.and(
-                q.eq(q.field("ttsProvider"), "openai"),
-                q.eq(q.field("ownerTokenIdentifier"), viewerTokenIdentifier),
-              ),
-            )
-          : q.eq(q.field("ttsProvider"), "edge"),
-      )
       .order("desc")
       .take(MAX_RECENT_EXPORT_CANDIDATES);
     const accessibleRecords = selectAccessibleArticleAudioExportCandidates(
       records,
-      viewerTokenIdentifier,
+      viewer,
       MAX_RECENT_EXPORT_CANDIDATES,
     );
-    const compatibleRecords = [];
 
+    const limit = normalizeRecentArticleAudioExportLimit(args.limit);
+    const activeKey = getTtsProfile(
+      getArticleAudioExportProvider(!!identity),
+    ).ttsCacheKey;
+    const recent = [];
     for (const record of accessibleRecords) {
-      // Keep this guard even though the database filter normally removes the
-      // row. It prevents an expensive article read if a mocked or future
-      // query implementation returns a dismissed record.
-      if (record.dismissedAt != null) continue;
       const article = await ctx.db.get(record.articleId);
-      if (
-        article &&
-        (args.ttsCacheKey !== undefined
-          ? isArticleAudioExportCompatible(
-              record,
-              args.ttsCacheKey,
-              buildArticleNarrationHash(article),
-            )
-          : record.narrationHash === buildArticleNarrationHash(article))
-      ) {
-        compatibleRecords.push(record);
-        if (compatibleRecords.length >= limit) break;
-      }
+      if (!article) continue;
+      const narrationHash = buildArticleNarrationHash(article);
+      if (record.narrationHash !== narrationHash) continue;
+      recent.push({
+        ...exportStatus(record, identity ? "owner" : "guest"),
+        ownerUserId: identity?.subject,
+        matchesCurrentRequest: isArticleAudioExportReusable(
+          record,
+          activeKey,
+          narrationHash,
+        ),
+      });
+      if (recent.length >= limit) break;
     }
-
-    return await Promise.all(
-      compatibleRecords
-        .slice(0, limit)
-        .map((record) => withPublicStorageUrl(ctx, record)),
-    );
+    return recent;
   },
 });
 
@@ -426,9 +463,8 @@ export const getArticleAudioExportById = query({
 
     const record = await ctx.db.get(args.exportId);
     if (!record) return null;
-    if (!canAccessArticleAudioExport(record, viewerTokenIdentifier)) {
-      return null;
-    }
+    const access = authorizedExportAccess(record, viewerTokenIdentifier);
+    if (!access) return null;
     const article = await ctx.db.get(record.articleId);
     if (
       !article ||
@@ -440,7 +476,13 @@ export const getArticleAudioExportById = query({
     ) {
       return null;
     }
-    return await withPublicStorageUrl(ctx, record);
+    return {
+      ...exportStatus(record, access),
+      audioUrl:
+        access === "guest" && record.status === "ready" && record.storageId
+          ? await ctx.storage.getUrl(record.storageId)
+          : null,
+    };
   },
 });
 
@@ -451,16 +493,25 @@ export const getArticleAudioExportForServer = mutation({
     attestation: serverAttestationValidator,
   },
   async handler(ctx, args) {
-    const validAttestation = await verifyServerAttestation({
+    const read = {
       attestation: args.attestation,
-      scope: ARTICLE_AUDIO_EXPORT_READ_ATTESTATION_SCOPE,
-      payload: buildArticleAudioExportReadAttestationPayload({
-        exportId: args.exportId,
-        ttsCacheKey: args.ttsCacheKey,
-      }),
+      payload: buildArticleAudioExportReadAttestationPayload(args),
       secret: process.env.TTS_QUOTA_BYPASS_SECRET?.trim() || undefined,
+    };
+    const currentRead = await verifyServerAttestation({
+      ...read,
+      scope: ARTICLE_AUDIO_EXPORT_READ_ATTESTATION_SCOPE,
     });
-    if (!validAttestation) {
+    // During deployment, older Next.js instances privately proxy only OpenAI
+    // requests. Check both the signed key here and the stored request below.
+    const legacyRead =
+      !currentRead &&
+      args.ttsCacheKey.startsWith("tts:openai:") &&
+      (await verifyServerAttestation({
+        ...read,
+        scope: "article-audio-export:read",
+      }));
+    if (!currentRead && !legacyRead) {
       throw new Error(
         "A valid server attestation is required to read this audio export.",
       );
@@ -478,6 +529,8 @@ export const getArticleAudioExportForServer = mutation({
     );
     if (
       !record ||
+      (legacyRead &&
+        (record.access !== undefined || ttsProvider !== "openai")) ||
       !ttsProvider ||
       record.status !== "ready" ||
       !record.storageId
@@ -485,9 +538,8 @@ export const getArticleAudioExportForServer = mutation({
       return null;
     }
 
-    if (!canAccessArticleAudioExport(record, viewerTokenIdentifier)) {
-      return null;
-    }
+    const access = authorizedExportAccess(record, viewerTokenIdentifier);
+    if (access !== "owner") return null;
 
     const article = await ctx.db.get(record.articleId);
     if (
@@ -508,6 +560,7 @@ export const getArticleAudioExportForServer = mutation({
       _id: record._id,
       title: record.title,
       status: record.status,
+      access,
       ttsProvider,
       audioUrl,
     };
@@ -541,9 +594,8 @@ export const getArticleAudioExportDownloadIdentity = query({
     ) {
       return null;
     }
-    if (!canAccessArticleAudioExport(record, viewerTokenIdentifier)) {
-      return null;
-    }
+    const access = authorizedExportAccess(record, viewerTokenIdentifier);
+    if (!access) return null;
     const article = await ctx.db.get(record.articleId);
     if (
       !article ||
@@ -553,6 +605,8 @@ export const getArticleAudioExportDownloadIdentity = query({
     }
     return {
       exportId: record._id,
+      access,
+      ownerUserId: access === "owner" ? identity?.subject : undefined,
       ttsCacheKey: record.ttsCacheKey,
       ttsProvider,
     };
@@ -563,16 +617,22 @@ export const startArticleAudioExport = mutation({
   args: {
     clientId: v.string(),
     articleId: v.id("articles"),
+    // Validate older tabs too, so the mutation can return a refresh instruction.
+    expectedAccess: v.optional(expectedAccessValidator),
     expectedTtsProvider: v.optional(
       v.union(v.literal("openai"), v.literal("edge")),
     ),
   },
   async handler(ctx, args) {
     const identity = await ctx.auth.getUserIdentity();
+    if (!matchesExpectedAccess(identity, args.expectedAccess)) {
+      throw new ConvexError(ACCESS_CHANGED);
+    }
     if (identity) {
       await assertViewerAccountActiveForCtx(ctx, identity.tokenIdentifier);
     }
-    const ownerTokenIdentifier = identity?.tokenIdentifier.trim() || undefined;
+    const ownerTokenIdentifier = identity?.tokenIdentifier;
+    const access: "owner" | "guest" = identity ? "owner" : "guest";
 
     const article = await ctx.db.get(args.articleId);
     if (!article) {
@@ -586,7 +646,7 @@ export const startArticleAudioExport = mutation({
       args.expectedTtsProvider != null &&
       args.expectedTtsProvider !== ttsProvider
     ) {
-      throw new Error("Audio voice access changed. Refresh and try again.");
+      throw new ConvexError("Audio voice changed. Refresh and try again.");
     }
     const queueKey = getArticleAudioExportQueueKey({
       clientId: args.clientId,
@@ -597,26 +657,31 @@ export const startArticleAudioExport = mutation({
     const activeTtsCacheKey = requestedTtsMetadata.ttsCacheKey;
     const narrationHash = buildArticleNarrationHash(article);
     const now = Date.now();
-    const existing = findReusableArticleAudioExport(
-      await ctx.db
-        .query("articleAudioExports")
-        .withIndex("by_clientId_articleId", (q) =>
-          q.eq("clientId", args.clientId).eq("articleId", args.articleId),
+    const exports = ctx.db.query("articleAudioExports");
+    const candidates = ownerTokenIdentifier
+      ? exports.withIndex("by_ownerTokenIdentifier_articleId", (q) =>
+          q
+            .eq("ownerTokenIdentifier", ownerTokenIdentifier)
+            .eq("articleId", args.articleId),
         )
-        .collect()
-        .then((records) =>
-          records.filter(
-            (record) =>
-              record.ttsProvider === ttsProvider &&
-              canAccessArticleAudioExport(record, ownerTokenIdentifier ?? null),
-          ),
-        ),
+      : exports.withIndex("by_clientId_articleId", (q) =>
+          q.eq("clientId", args.clientId).eq("articleId", args.articleId),
+        );
+    const existing = findReusableArticleAudioExport(
+      (await candidates.collect()).filter(
+        (record) =>
+          record.ownerTokenIdentifier === ownerTokenIdentifier &&
+          canAccessArticleAudioExport(record, ownerTokenIdentifier ?? null),
+      ),
       activeTtsCacheKey,
       narrationHash,
     );
 
     if (existing) {
-      if (
+      if (existing.status === "ready") {
+        // A reused file may have fallen outside the tray's recent window.
+        await ctx.db.patch(existing._id, { updatedAt: now });
+      } else if (
         existing.status === "queued" ||
         (existing.status === "running" && (existing.leaseExpiresAt ?? 0) <= now)
       ) {
@@ -629,6 +694,7 @@ export const startArticleAudioExport = mutation({
       return {
         exportId: existing._id,
         status: existing.status,
+        access,
         ttsProvider,
         reused: true,
       };
@@ -694,6 +760,7 @@ export const startArticleAudioExport = mutation({
       narrationHash,
       requestedTtsMetadata,
       ttsCacheKey: activeTtsCacheKey,
+      access,
       ttsProvider,
       ownerTokenIdentifier,
       queueKey,
@@ -718,6 +785,7 @@ export const startArticleAudioExport = mutation({
     return {
       exportId,
       status: sectionCount > 0 ? "queued" : "failed",
+      access,
       ttsProvider,
       reused: false,
     };
@@ -728,6 +796,7 @@ export const dismissArticleAudioExport = mutation({
   args: {
     exportId: v.id("articleAudioExports"),
     clientId: v.string(),
+    expectedAccess: v.optional(expectedAccessValidator),
   },
   async handler(ctx, args) {
     const identity = await ctx.auth.getUserIdentity();
@@ -736,10 +805,14 @@ export const dismissArticleAudioExport = mutation({
       await assertViewerAccountActiveForCtx(ctx, viewerTokenIdentifier);
     }
 
+    if (!matchesExpectedAccess(identity, args.expectedAccess)) {
+      throw new ConvexError(ACCESS_CHANGED);
+    }
     const record = await ctx.db.get(args.exportId);
     if (
       !record ||
-      record.clientId !== args.clientId ||
+      record.ownerTokenIdentifier !== identity?.tokenIdentifier ||
+      (!identity && record.clientId !== args.clientId) ||
       !canAccessArticleAudioExport(record, viewerTokenIdentifier)
     ) {
       return { dismissed: false };

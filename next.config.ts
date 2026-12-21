@@ -74,13 +74,18 @@ const nextConfig: NextConfig = {
     "/on-this-day/[day]/opengraph-image": ["./app/fonts/**/*"],
     "/on-this-day/[day]/twitter-image": ["./app/fonts/**/*"],
   },
-  rewrites: process.env.USE_PYTHON_TTS
-    ? async () => [
-        {
-          source: "/api/tts/edge",
-          destination: `http://localhost:${ttsPort}/api/tts`,
-        },
-      ]
+  rewrites: process.env.USE_PYTHON_TTS === "true"
+    ? async () => ({
+        // The local subprocess route also exists on disk.
+        beforeFiles: [
+          {
+            source: "/api/tts/edge",
+            destination: `http://127.0.0.1:${ttsPort}/api/tts`,
+          },
+        ],
+        afterFiles: [],
+        fallback: [],
+      })
     : undefined,
 };
 
