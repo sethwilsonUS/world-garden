@@ -111,6 +111,9 @@ const createCtx = ({
       };
       return chain;
     }
+    if (tableName === "sectionAudio" || tableName === "articleAudioExports") {
+      return { withIndex: () => ({ first: async () => null }) };
+    }
     if (tableName === "accountOwnedStorage") {
       const chain = {
         withIndex: (

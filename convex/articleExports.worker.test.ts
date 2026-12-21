@@ -71,6 +71,7 @@ const setup = async () => {
     transfer?:
       | "interrupted"
       | "short"
+      | "corrupt"
       | "bad voice"
       | "truncated generation"
       | "upload failure";
@@ -123,6 +124,9 @@ const setup = async () => {
     const clip = stored.get(url);
     if (clip) {
       const bytes = new Uint8Array(await clip.arrayBuffer());
+      if (bytes[40] === 2 && faults.transfer === "corrupt") {
+        return new Response(bytes.slice(0, -1));
+      }
       if (bytes[40] === 2 && faults.transfer === "interrupted") {
         let sent = false;
         return new Response(
@@ -203,6 +207,33 @@ describe("Aria export worker", () => {
       expect.stringContaining("Hobbiton"),
       expect.stringContaining("Marish"),
     ]);
+  });
+
+  it("replaces a demonstrably corrupt middle clip and reuses the verified repair", async () => {
+    const { t, start, process, spoken, faults } = await setup();
+    const job = await start(guest);
+    await process(job.exportId);
+    faults.transfer = "corrupt";
+    const member = await start(owner);
+    await process(member.exportId);
+    const row = await t.query(
+      internal.articleExports.getArticleAudioExportInternal,
+      { exportId: member.exportId },
+    );
+    expect(row?.status).toBe("ready");
+    const file = await t.run(async (ctx) =>
+      (await ctx.storage.get(row!.storageId!))!.arrayBuffer(),
+    );
+    const bytes = new Uint8Array(file).slice(-864);
+    expect([bytes[40], bytes[328], bytes[616]]).toEqual([1, 4, 3]);
+    const other = await t.mutation(api.articleExports.startArticleAudioExport, {
+      clientId: "new-browser",
+      articleId: row!.articleId,
+      expectedAccess: guest,
+    });
+    await process(other.exportId);
+    expect(spoken).toHaveLength(4);
+    expect(spoken[3]).toBe(spoken[1]);
   });
 
   it("doesn't outpace a stopped upload or publish its ID3 tag alone", async () => {
@@ -340,6 +371,14 @@ describe("Aria export worker", () => {
       { exportId: member.exportId },
     );
     expect(ready?.status).toBe("ready");
+    // Even an incomplete historical ledger cannot make published audio orphaned.
+    await t.run(async (ctx) => {
+      const ledger = await ctx.db
+        .query("accountOwnedStorage")
+        .withIndex("by_storageId", (q) => q.eq("storageId", ready!.storageId!))
+        .unique();
+      await ctx.db.delete(ledger!._id);
+    });
     vi.setSystemTime(Date.now() + 3 * 60 * 60_000);
     await t.mutation(
       internal.accountOwnedStorage.sweepAccountOwnedStorageOrphans,
@@ -370,4 +409,33 @@ describe("Aria export worker", () => {
       await t.run((ctx) => ctx.db.system.query("_storage").collect()),
     ).toHaveLength(4);
   });
+
+  it.each(["personal_playlist_episode", "article_audio_export"] as const)(
+    "preserves the same account’s upload for another %s job",
+    async (kind) => {
+      const { t, start } = await setup();
+      const { exportId } = await start(owner);
+      const storageId = await t.run((ctx) =>
+        ctx.storage.store(
+          new Blob(["audio"], {
+            type: "application/vnd.curiogarden.account-audio",
+          }),
+        ),
+      );
+      await t.mutation(internal.accountDeletion.registerAccountOwnedStorage, {
+        kind,
+        viewerTokenIdentifier: "issuer|owner",
+        storageId,
+        parentId: "other-job",
+      });
+      await expect(
+        t.mutation(internal.articleExports.discardArticleAudioExportUpload, {
+          exportId,
+          storageId,
+          expectedViewerTokenIdentifier: "issuer|owner",
+        }),
+      ).resolves.toEqual({ discarded: false, referenced: true });
+      expect(await t.run((ctx) => ctx.storage.getUrl(storageId))).toBeTruthy();
+    },
+  );
 });

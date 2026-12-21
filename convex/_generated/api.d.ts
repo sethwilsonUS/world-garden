@@ -32,6 +32,7 @@ import type * as lib_accountQuotaKeys from "../lib/accountQuotaKeys.js";
 import type * as lib_aiCostLedger from "../lib/aiCostLedger.js";
 import type * as lib_aiCostPipelineInstrumentation from "../lib/aiCostPipelineInstrumentation.js";
 import type * as lib_articleAudioPipeline from "../lib/articleAudioPipeline.js";
+import type * as lib_articleAudioSectionCache from "../lib/articleAudioSectionCache.js";
 import type * as lib_functionReferenceFromExport from "../lib/functionReferenceFromExport.js";
 import type * as lib_personalPlaylistPersistence from "../lib/personalPlaylistPersistence.js";
 import type * as lib_personalPlaylistWorker from "../lib/personalPlaylistWorker.js";
@@ -82,6 +83,7 @@ declare const fullApi: ApiFromModules<{
   "lib/aiCostLedger": typeof lib_aiCostLedger;
   "lib/aiCostPipelineInstrumentation": typeof lib_aiCostPipelineInstrumentation;
   "lib/articleAudioPipeline": typeof lib_articleAudioPipeline;
+  "lib/articleAudioSectionCache": typeof lib_articleAudioSectionCache;
   "lib/functionReferenceFromExport": typeof lib_functionReferenceFromExport;
   "lib/personalPlaylistPersistence": typeof lib_personalPlaylistPersistence;
   "lib/personalPlaylistWorker": typeof lib_personalPlaylistWorker;

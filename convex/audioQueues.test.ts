@@ -458,6 +458,86 @@ describe("Article Export queues", () => {
     await expect(claimExport(exportId)).resolves.toEqual({ claimed: false });
   });
 
+  it.each(["marin", "fallback", "incomplete", "changed"] as const)(
+    "preserves a live pre-switch lease and validates its %s completion",
+    async (outcome) => {
+      const { t, account, start, claimExport } = await setup();
+      const { exportId } = await start(0, "browser-a", "owner-a");
+      const metadata = getTtsMetadata(getTtsProfile("openai"));
+      const owner = "old-live-worker";
+      const storageId = await t.run(async (ctx) => {
+        await ctx.db.patch(exportId, {
+          access: undefined,
+          ttsProvider: metadata.provider,
+          ttsCacheKey: metadata.ttsCacheKey,
+          requestedTtsMetadata: metadata,
+          leaseOwner: owner,
+          leaseExpiresAt: Date.now() + 60_000,
+          status: "running",
+          stage: outcome === "incomplete" ? "rendering_audio" : "packaging",
+          completedSectionCount: outcome === "incomplete" ? 0 : 1,
+        });
+        return ctx.storage.store(
+          new Blob(["audio"], {
+            type: "application/vnd.curiogarden.account-audio",
+          }),
+        );
+      });
+      await expect(claimExport(exportId)).resolves.toEqual({ claimed: false });
+      const job = await t.query(
+        internal.articleExports.getArticleAudioExportInternal,
+        { exportId },
+      );
+      const producedTtsCacheKey =
+        outcome === "fallback"
+          ? getTtsProfile("edge").ttsCacheKey
+          : metadata.ttsCacheKey;
+      const completion = {
+        exportId,
+        owner,
+        storageId,
+        expectedViewerTokenIdentifier: "issuer|owner-a",
+        byteLength: 5,
+        producedTtsCacheKey,
+        narrationHash: job!.narrationHash!,
+      };
+      if (outcome === "changed") {
+        await t.run((ctx) =>
+          ctx.db.patch(job!.articleId, { summary: "New text" }),
+        );
+      }
+      const result = await t.mutation(
+        internal.articleExports.completeArticleAudioExport,
+        completion,
+      );
+      if (outcome === "incomplete" || outcome === "changed") {
+        expect(result.completed).toBe(false);
+        return;
+      }
+      expect(result.completed).toBe(true);
+      expect(
+        await account().query(api.articleExports.getArticleAudioExportById, {
+          exportId,
+          ttsCacheKey: metadata.ttsCacheKey,
+        }),
+      ).toMatchObject({
+        access: "owner",
+        status: "ready",
+        audioUrl: null,
+        producedTtsCacheKey,
+      });
+      expect(
+        await t.mutation(
+          internal.articleExports.completeArticleAudioExport,
+          completion,
+        ),
+      ).toEqual({ completed: true });
+      expect((await start(0, "browser-b", "owner-a")).reused).toBe(
+        outcome === "fallback",
+      );
+    },
+  );
+
   it("admits only one concurrent request for the fifth slot, then reuses a duplicate", async () => {
     const { start } = await setup();
     const first = await start(0);

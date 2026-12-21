@@ -112,8 +112,7 @@ export const sweepAccountOwnedStorageOrphansForCtx = async (
     // publishing it. The ledger alone cannot establish that it became ready.
     if (
       (ledger && ledger.kind !== "article_audio_export") ||
-      ((guestExport || ledger) &&
-        (await isPublishedArticleAudioForCtx(ctx, file._id)))
+      (await isPublishedArticleAudioForCtx(ctx, file._id))
     ) {
       preserved += 1;
       continue;

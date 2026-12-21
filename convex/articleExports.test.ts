@@ -1108,6 +1108,12 @@ describe("article audio export worker leases", () => {
   it("registers owned combined audio before publishing the export as ready", async () => {
     vi.spyOn(Date, "now").mockReturnValue(now);
     const viewerTokenIdentifier = "https://clerk.example|active-user";
+    const metadata = getTtsMetadata(getTtsProfile("openai"));
+    const article = {
+      title: "Test article",
+      summary: "A short test article.",
+      sections: [],
+    };
     const patch = vi.fn();
     const insert = vi.fn(async () => "ledger-1");
     const deleteStorage = vi.fn();
@@ -1135,14 +1141,28 @@ describe("article audio export worker leases", () => {
       getHandler(completeArticleAudioExport)(
         {
           db: {
-            get: vi.fn(async () => ({
-              ...queuedRecord,
-              status: "running",
-              ttsProvider: "openai",
-              ownerTokenIdentifier: viewerTokenIdentifier,
-              leaseOwner: "current-worker",
-              leaseExpiresAt: now + ARTICLE_EXPORT_LEASE_MS,
-            })),
+            system: {
+              get: async () => ({
+                size: 10,
+                contentType: "application/vnd.curiogarden.account-audio",
+              }),
+            },
+            get: vi.fn(async (id: string) =>
+              id === "article-1"
+                ? article
+                : {
+                    ...queuedRecord,
+                    status: "running",
+                    stage: "packaging",
+                    completedSectionCount: 1,
+                    queueKey: undefined,
+                    ttsProvider: "openai",
+                    ttsCacheKey: metadata.ttsCacheKey,
+                    ownerTokenIdentifier: viewerTokenIdentifier,
+                    leaseOwner: "current-worker",
+                    leaseExpiresAt: now + ARTICLE_EXPORT_LEASE_MS,
+                  },
+            ),
             query,
             patch,
             insert,
@@ -1155,8 +1175,9 @@ describe("article audio export worker leases", () => {
           owner: "current-worker",
           storageId: "owned-storage",
           byteLength: 10,
-          producedTtsCacheKey: "tts-openai",
-          narrationHash: "narration-1",
+          expectedViewerTokenIdentifier: viewerTokenIdentifier,
+          producedTtsCacheKey: metadata.ttsCacheKey,
+          narrationHash: buildArticleNarrationHash(article),
         },
       ),
     ).resolves.toEqual({ completed: true });
