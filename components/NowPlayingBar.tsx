@@ -269,10 +269,11 @@ export const NowPlayingBar = ({
       // in the playing article, including Listen buttons in its section list.
       if (focusFrame) cancelAnimationFrame(focusFrame);
       const focused = document.activeElement;
-      const article = returnFocusRef?.current?.closest("article");
-      if (!focused || !article?.contains(focused)) return;
+      if (!focused) return;
       focusFrame = requestAnimationFrame(() => {
         if (focused !== document.activeElement) return;
+        const article = returnFocusRef?.current?.closest("article");
+        if (!article?.contains(focused)) return;
         const { top, bottom } = bar.getBoundingClientRect();
         const bounds = focused.getBoundingClientRect();
         if (bounds.bottom > top && bounds.top < bottom) {

@@ -315,6 +315,39 @@ describe("NowPlayingBar", () => {
     expect(document.body.style.paddingBottom).toBe("");
   });
 
+  it.each(["cleared", "reassigned"])(
+    "leaves focus in place when the playing article ref is %s before the next frame",
+    (change) => {
+      vi.useFakeTimers();
+      const returnFocusRef: BarProps["returnFocusRef"] = { current: null };
+      act(() =>
+        root.render(
+          <>
+            <article>
+              <button ref={returnFocusRef}>Listen</button>
+            </article>
+            <article>
+              <button>Elsewhere</button>
+            </article>
+            <NowPlayingBar {...makeProps({ returnFocusRef })} />
+          </>,
+        ),
+      );
+      const listen = button(container, "Listen");
+      listen.scrollIntoView = vi.fn();
+      listen.focus();
+      vi.mocked(HTMLElement.prototype.getBoundingClientRect).mockReturnValue(
+        new DOMRect(0, 200, 200, 96),
+      );
+      resizeCallbacks[0]([], {} as ResizeObserver);
+      returnFocusRef.current =
+        change === "cleared" ? null : button(container, "Elsewhere");
+      vi.advanceTimersToNextFrame();
+      expect(document.activeElement).toBe(listen);
+      expect(listen.scrollIntoView).not.toHaveBeenCalled();
+    },
+  );
+
   it("returns focus to the article control only when playback removes a focused player", () => {
     const returnFocusRef: BarProps["returnFocusRef"] = { current: null };
     const renderPlayback = (state: AudioPlaybackState) =>
