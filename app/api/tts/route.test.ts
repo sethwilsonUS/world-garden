@@ -46,6 +46,43 @@ vi.mock("next/server", async () => {
   };
 });
 
+// Signing runs outside the fake clock. Start timing each request only when
+// its fetch has actually been dispatched, including the signed Edge fallback.
+const mockSpeechTimeout = (edgeTimesOut = false) => {
+  const openAi = Promise.withResolvers<AbortSignal>();
+  const edge = Promise.withResolvers<AbortSignal>();
+  vi.stubGlobal(
+    "fetch",
+    vi.fn<typeof fetch>(async (input, init) => {
+      const signal = init?.signal;
+      if (!signal) throw new Error("Speech request has no abort signal.");
+      const url = String(input);
+      if (url === "https://api.openai.com/v1/audio/speech") {
+        openAi.resolve(signal);
+      } else if (url === "https://curiogarden.org/api/tts/edge") {
+        edge.resolve(signal);
+        if (!edgeTimesOut) return edgeSpeechResponse();
+      } else {
+        throw new Error(`Unexpected fetch: ${url}`);
+      }
+      return new Promise<Response>((_resolve, reject) => {
+        signal.addEventListener("abort", () => reject(signal.reason), {
+          once: true,
+        });
+      });
+    }),
+  );
+  return { openAi: openAi.promise, edge: edge.promise };
+};
+
+const expectSpeechTimeout = async (dispatched: Promise<AbortSignal>) => {
+  const signal = await dispatched;
+  await vi.advanceTimersByTimeAsync(24);
+  expect(signal.aborted).toBe(false);
+  await vi.advanceTimersByTimeAsync(1);
+  expect(signal.aborted).toBe(true);
+};
+
 describe("POST /api/tts", () => {
   beforeEach(() => {
     vi.useRealTimers();
@@ -1200,36 +1237,7 @@ describe("POST /api/tts", () => {
     vi.useFakeTimers();
     vi.stubEnv("OPENAI_API_KEY", "test-openai-key");
     vi.stubEnv("TTS_UPSTREAM_TIMEOUT_MS", "25");
-    vi.stubGlobal(
-      "fetch",
-      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
-        const url = String(input);
-        if (url === "https://api.openai.com/v1/audio/speech") {
-          const signal = init?.signal as AbortSignal | undefined;
-          return new Promise<Response>((resolve, reject) => {
-            signal?.addEventListener("abort", () => {
-              reject(
-                new DOMException("The operation was aborted.", "AbortError"),
-              );
-            });
-            setTimeout(() => {
-              resolve(
-                new Response(new Uint8Array([0xff, 0xfb, 0x90]), {
-                  status: 200,
-                  headers: { "Content-Type": "audio/mpeg" },
-                }),
-              );
-            }, 100);
-          });
-        }
-
-        if (url === "https://curiogarden.org/api/tts/edge") {
-          return edgeSpeechResponse();
-        }
-
-        throw new Error(`Unexpected fetch: ${url}`);
-      }),
-    );
+    const { openAi, edge } = mockSpeechTimeout();
 
     const { POST } = await import("./route");
     const responsePromise = POST(
@@ -1241,9 +1249,10 @@ describe("POST /api/tts", () => {
       }),
     );
 
-    await vi.waitFor(() => expect(fetch).toHaveBeenCalled());
-    await vi.advanceTimersByTimeAsync(100);
+    await expectSpeechTimeout(openAi);
+    expect((await edge).aborted).toBe(false);
     const response = await responsePromise;
+    expect(fetch).toHaveBeenCalledTimes(2);
     const bytes = new Uint8Array(await response.arrayBuffer());
 
     expect(response.status).toBe(200);
@@ -1280,39 +1289,8 @@ describe("POST /api/tts", () => {
     vi.stubEnv("OPENAI_API_KEY", "test-openai-key");
     vi.stubEnv("TTS_UPSTREAM_TIMEOUT_MS", "1000");
     vi.stubEnv("TTS_OPENAI_INTERACTIVE_FALLBACK_MS", "25");
-    let openAiAborted = false;
 
-    vi.stubGlobal(
-      "fetch",
-      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
-        const url = String(input);
-        if (url === "https://api.openai.com/v1/audio/speech") {
-          const signal = init?.signal as AbortSignal | undefined;
-          return new Promise<Response>((resolve, reject) => {
-            signal?.addEventListener("abort", () => {
-              openAiAborted = true;
-              reject(
-                new DOMException("The operation was aborted.", "AbortError"),
-              );
-            });
-            setTimeout(() => {
-              resolve(
-                new Response(new Uint8Array([0xff, 0xfb, 0x90]), {
-                  status: 200,
-                  headers: { "Content-Type": "audio/mpeg" },
-                }),
-              );
-            }, 500);
-          });
-        }
-
-        if (url === "https://curiogarden.org/api/tts/edge") {
-          return edgeSpeechResponse();
-        }
-
-        throw new Error(`Unexpected fetch: ${url}`);
-      }),
-    );
+    const { openAi, edge } = mockSpeechTimeout();
 
     const { POST } = await import("./route");
     const responsePromise = POST(
@@ -1324,22 +1302,11 @@ describe("POST /api/tts", () => {
       }),
     );
 
-    await vi.waitFor(() => expect(fetch).toHaveBeenCalled());
-    await vi.advanceTimersByTimeAsync(25);
-    const sentinel = Symbol("pending");
-    const resultPromise = Promise.race([
-      responsePromise,
-      new Promise<typeof sentinel>((resolve) =>
-        setTimeout(() => resolve(sentinel), 1),
-      ),
-    ]);
-    await vi.advanceTimersByTimeAsync(1);
-    const result = await resultPromise;
-
-    expect(result).not.toBe(sentinel);
-    const response = result as Response;
+    await expectSpeechTimeout(openAi);
+    expect((await edge).aborted).toBe(false);
+    const response = await responsePromise;
+    expect(fetch).toHaveBeenCalledTimes(2);
     expect(response.status).toBe(200);
-    expect(openAiAborted).toBe(true);
     expect(response.headers.get("X-Curio-TTS-Provider")).toBe("edge");
     expect(response.headers.get("X-Curio-TTS-Fallback")).toBe("true");
     expect(response.headers.get("X-Curio-TTS-Fallback-Reason")).toBe(
@@ -1368,32 +1335,7 @@ describe("POST /api/tts", () => {
       .spyOn(console, "error")
       .mockImplementation(() => undefined);
 
-    vi.stubGlobal(
-      "fetch",
-      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
-        const url = String(input);
-        if (url === "https://api.openai.com/v1/audio/speech") {
-          const signal = init?.signal as AbortSignal | undefined;
-          return new Promise<Response>((resolve, reject) => {
-            signal?.addEventListener("abort", () => {
-              reject(
-                new DOMException("The operation was aborted.", "AbortError"),
-              );
-            });
-            setTimeout(() => {
-              resolve(
-                new Response(new Uint8Array([0xff, 0xfb, 0x90]), {
-                  status: 200,
-                  headers: { "Content-Type": "audio/mpeg" },
-                }),
-              );
-            }, 500);
-          });
-        }
-
-        throw new Error(`Unexpected fetch: ${url}`);
-      }),
-    );
+    const { openAi } = mockSpeechTimeout();
 
     const { POST } = await import("./route");
     const responsePromise = POST(
@@ -1405,9 +1347,9 @@ describe("POST /api/tts", () => {
       }),
     );
 
-    await vi.waitFor(() => expect(fetch).toHaveBeenCalled());
-    await vi.advanceTimersByTimeAsync(25);
+    await expectSpeechTimeout(openAi);
     const response = await responsePromise;
+    expect(fetch).toHaveBeenCalledOnce();
 
     expect(response.status).toBe(500);
     await expect(response.json()).resolves.toEqual({
@@ -1479,34 +1421,7 @@ describe("POST /api/tts", () => {
     const consoleError = vi
       .spyOn(console, "error")
       .mockImplementation(() => undefined);
-    vi.stubGlobal(
-      "fetch",
-      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
-        const url = String(input);
-        if (
-          url === "https://api.openai.com/v1/audio/speech" ||
-          url === "https://curiogarden.org/api/tts/edge"
-        ) {
-          const signal = init?.signal as AbortSignal | undefined;
-          return new Promise<Response>((resolve, reject) => {
-            signal?.addEventListener("abort", () => {
-              reject(
-                new DOMException("The operation was aborted.", "AbortError"),
-              );
-            });
-            setTimeout(() => {
-              if (url === "https://api.openai.com/v1/audio/speech") {
-                reject(new Error("OpenAI eventually failed"));
-              } else {
-                resolve(edgeSpeechResponse());
-              }
-            }, 100);
-          });
-        }
-
-        throw new Error(`Unexpected fetch: ${url}`);
-      }),
-    );
+    const { openAi, edge } = mockSpeechTimeout(true);
 
     const { POST } = await import("./route");
     const responsePromise = POST(
@@ -1518,9 +1433,10 @@ describe("POST /api/tts", () => {
       }),
     );
 
-    await vi.waitFor(() => expect(fetch).toHaveBeenCalled());
-    await vi.advanceTimersByTimeAsync(200);
+    await expectSpeechTimeout(openAi);
+    await expectSpeechTimeout(edge);
     const response = await responsePromise;
+    expect(fetch).toHaveBeenCalledTimes(2);
 
     expect(response.status).toBe(504);
     await expect(response.json()).resolves.toEqual({
