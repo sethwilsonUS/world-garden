@@ -79,26 +79,73 @@ const buildFeedUrl = (feedToken: string | null): string | null => {
   return url.toString();
 };
 
+type PlaylistSession = {
+  userId: string | null | undefined;
+  sessionId: string | null | undefined;
+  canUseAccountApi: boolean;
+};
+
+type PlaylistActivity = {
+  addingSlugs: Set<string>;
+  isFeedUpdating: boolean;
+  politeMessage: string;
+  alert: string | { message: string; trigger: Element | null } | null;
+};
+
+const initialActivity = (
+  session: PlaylistSession,
+): PlaylistActivity & { session: PlaylistSession } => ({
+  session,
+  addingSlugs: new Set<string>(),
+  isFeedUpdating: false,
+  politeMessage: "",
+  alert: null,
+});
+
+const usePlaylistActivity = (account: PlaylistSession) => {
+  const [activity, setActivity] = useState(() => initialActivity(account));
+  const { session } = activity;
+  if (
+    session.userId !== account.userId ||
+    session.sessionId !== account.sessionId ||
+    session.canUseAccountApi !== account.canUseAccountApi
+  ) {
+    setActivity(initialActivity(account));
+  }
+
+  // Capture this session so late replies cannot update a later sign-in,
+  // even when the same reader returns without remounting the player.
+  const updateActivity = useCallback(
+    (
+      changes:
+        | Partial<PlaylistActivity>
+        | ((current: PlaylistActivity) => Partial<PlaylistActivity>),
+    ) =>
+      setActivity((current) => {
+        if (current.session !== session) return current;
+        const update =
+          typeof changes === "function" ? changes(current) : changes;
+        return { ...current, ...update };
+      }),
+    [session],
+  );
+  return { ...activity, updateActivity };
+};
+
 export const PersonalPlaylistProvider = ({
   children,
 }: {
   children: ReactNode;
 }) => {
-  const { isLoaded: isClerkLoaded, isSignedIn, userId } = useAuth();
+  const { isLoaded: isClerkLoaded, isSignedIn, userId, sessionId } = useAuth();
   const { isLoading: isConvexAuthLoading, isAuthenticated } = useConvexAuth();
   const canUseAccountApi = Boolean(isSignedIn && isAuthenticated);
 
-  const [addingSlugs, setAddingSlugs] = useState<Set<string>>(new Set());
-  const [isFeedUpdating, setIsFeedUpdating] = useState(false);
-  const [politeMessage, setPoliteMessage] = useState("");
-  const [alertMessage, setAlertMessage] = useState("");
-  const [queueAlert, setQueueAlert] = useState<{
-    message: string;
-    trigger: Element | null;
-    userId: typeof userId;
-  } | null>(null);
+  const { addingSlugs, isFeedUpdating, politeMessage, alert, updateActivity } =
+    usePlaylistActivity({ userId, sessionId, canUseAccountApi });
+  const alertMessage = typeof alert === "string" ? alert : "";
   const visibleAlert =
-    queueAlert?.userId === userId && canUseAccountApi ? queueAlert : null;
+    canUseAccountApi && typeof alert === "object" ? alert : null;
   const personalPlaylistTtsMetadata = useMemo(
     () => getTtsMetadata(getTtsProfile("openai")),
     [],
@@ -135,26 +182,30 @@ export const PersonalPlaylistProvider = ({
   useEffect(() => {
     if (!politeMessage && !alertMessage) return;
     const timeout = window.setTimeout(() => {
-      setPoliteMessage("");
-      setAlertMessage("");
+      updateActivity((current) => ({
+        politeMessage: "",
+        alert: typeof current.alert === "string" ? null : current.alert,
+      }));
     }, 2400);
     return () => window.clearTimeout(timeout);
-  }, [politeMessage, alertMessage]);
+  }, [politeMessage, alertMessage, updateActivity]);
 
   const addBySlug = useCallback(
     async ({ slug, title }: { slug: string; title: string }) => {
       if (!canUseAccountApi) {
-        setAlertMessage(
-          isSignedIn
+        updateActivity({
+          alert: isSignedIn
             ? "Playlist sync is still connecting to your account. Try again in a moment."
             : "Playlist is only available for signed-in users.",
-        );
+        });
         return;
       }
 
       const trigger = document.activeElement;
-      setQueueAlert(null);
-      setAddingSlugs((current) => new Set(current).add(slug));
+      updateActivity((current) => ({
+        alert: null,
+        addingSlugs: new Set(current.addingSlugs).add(slug),
+      }));
 
       try {
         const result = await addEpisodeBySlug({
@@ -162,25 +213,26 @@ export const PersonalPlaylistProvider = ({
           ttsMetadata: personalPlaylistTtsMetadata,
         });
 
-        setPoliteMessage(
-          result.added
+        updateActivity({
+          politeMessage: result.added
             ? `${title} added to your playlist. Episode generation started in the background.`
             : `${title} is already in your playlist.`,
-        );
+        });
       } catch (error) {
-        setQueueAlert({
-          message: queueErrorMessage(
-            error,
-            `Could not add ${title} to your playlist.`,
-          ),
-          trigger,
-          userId,
+        updateActivity({
+          alert: {
+            message: queueErrorMessage(
+              error,
+              `Could not add ${title} to your playlist.`,
+            ),
+            trigger,
+          },
         });
       } finally {
-        setAddingSlugs((current) => {
-          const next = new Set(current);
+        updateActivity((current) => {
+          const next = new Set(current.addingSlugs);
           next.delete(slug);
-          return next;
+          return { addingSlugs: next };
         });
       }
     },
@@ -188,20 +240,20 @@ export const PersonalPlaylistProvider = ({
       addEpisodeBySlug,
       canUseAccountApi,
       isSignedIn,
-      userId,
+      updateActivity,
       personalPlaylistTtsMetadata,
     ],
   );
 
   const remove = useCallback(
     async (episodeId: string, title: string) => {
-      setQueueAlert(null);
+      updateActivity({ alert: null });
       await removeEpisode({
         episodeId: episodeId as Id<"personalPlaylistEpisodes">,
       });
-      setPoliteMessage(`${title} removed from your playlist.`);
+      updateActivity({ politeMessage: `${title} removed from your playlist.` });
     },
-    [removeEpisode],
+    [removeEpisode, updateActivity],
   );
 
   const moveUp = useCallback(
@@ -211,10 +263,12 @@ export const PersonalPlaylistProvider = ({
         direction: "up",
       });
       if (result.moved) {
-        setPoliteMessage(`${title} moved earlier in your playlist.`);
+        updateActivity({
+          politeMessage: `${title} moved earlier in your playlist.`,
+        });
       }
     },
-    [moveEpisode],
+    [moveEpisode, updateActivity],
   );
 
   const moveDown = useCallback(
@@ -224,16 +278,18 @@ export const PersonalPlaylistProvider = ({
         direction: "down",
       });
       if (result.moved) {
-        setPoliteMessage(`${title} moved later in your playlist.`);
+        updateActivity({
+          politeMessage: `${title} moved later in your playlist.`,
+        });
       }
     },
-    [moveEpisode],
+    [moveEpisode, updateActivity],
   );
 
   const retry = useCallback(
     async (episodeId: string, title: string) => {
       const trigger = document.activeElement;
-      setQueueAlert(null);
+      updateActivity({ alert: null });
       try {
         const result = await retryEpisode({
           episodeId: episodeId as Id<"personalPlaylistEpisodes">,
@@ -241,23 +297,26 @@ export const PersonalPlaylistProvider = ({
         });
 
         if (result.queued) {
-          setPoliteMessage(`${title} is queued for regeneration.`);
+          updateActivity({
+            politeMessage: `${title} is queued for regeneration.`,
+          });
           return;
         }
 
-        setAlertMessage(`Could not retry ${title} right now.`);
+        updateActivity({ alert: `Could not retry ${title} right now.` });
       } catch (error) {
-        setQueueAlert({
-          message: queueErrorMessage(
-            error,
-            `Could not retry ${title} right now.`,
-          ),
-          trigger,
-          userId,
+        updateActivity({
+          alert: {
+            message: queueErrorMessage(
+              error,
+              `Could not retry ${title} right now.`,
+            ),
+            trigger,
+          },
         });
       }
     },
-    [personalPlaylistTtsMetadata, retryEpisode, userId],
+    [personalPlaylistTtsMetadata, retryEpisode, updateActivity],
   );
 
   const rotateFeed = useCallback(async () => {
@@ -265,50 +324,49 @@ export const PersonalPlaylistProvider = ({
       throw new Error("Private feeds are only available for signed-in users.");
     }
 
-    setQueueAlert(null);
-    setIsFeedUpdating(true);
+    updateActivity({ alert: null, isFeedUpdating: true });
     try {
       await rotateFeedToken({});
-      setPoliteMessage(
-        feedState?.status === "active"
-          ? "Your private feed URL was replaced. The old address no longer works. Copy the new address into your podcast app."
-          : "A new private feed URL is ready.",
-      );
+      updateActivity({
+        politeMessage:
+          feedState?.status === "active"
+            ? "Your private feed URL was replaced. The old address no longer works. Copy the new address into your podcast app."
+            : "A new private feed URL is ready.",
+      });
     } catch (error) {
       const message =
         error instanceof Error
           ? error.message
           : "Could not update your private feed URL.";
-      setAlertMessage(message);
+      updateActivity({ alert: message });
       throw error;
     } finally {
-      setIsFeedUpdating(false);
+      updateActivity({ isFeedUpdating: false });
     }
-  }, [canUseAccountApi, feedState, rotateFeedToken]);
+  }, [canUseAccountApi, feedState, rotateFeedToken, updateActivity]);
 
   const revokeFeed = useCallback(async () => {
     if (!canUseAccountApi) {
       throw new Error("Private feeds are only available for signed-in users.");
     }
 
-    setQueueAlert(null);
-    setIsFeedUpdating(true);
+    updateActivity({ alert: null, isFeedUpdating: true });
     try {
       await revokeFeedToken({});
-      setPoliteMessage(
-        "Your private feed is off. Your playlist is still here.",
-      );
+      updateActivity({
+        politeMessage: "Your private feed is off. Your playlist is still here.",
+      });
     } catch (error) {
       const message =
         error instanceof Error
           ? error.message
           : "Could not turn off your private feed.";
-      setAlertMessage(message);
+      updateActivity({ alert: message });
       throw error;
     } finally {
-      setIsFeedUpdating(false);
+      updateActivity({ isFeedUpdating: false });
     }
-  }, [canUseAccountApi, revokeFeedToken]);
+  }, [canUseAccountApi, revokeFeedToken, updateActivity]);
 
   const value = useMemo<PersonalPlaylistContextValue>(
     () => ({
@@ -385,7 +443,7 @@ export const PersonalPlaylistProvider = ({
             className="btn-secondary min-h-[44px] px-3 text-sm"
             aria-label="Dismiss playlist message"
             onClick={() => {
-              setQueueAlert(null);
+              updateActivity({ alert: null });
               if (
                 visibleAlert.trigger instanceof HTMLElement &&
                 visibleAlert.trigger.isConnected
