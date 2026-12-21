@@ -146,6 +146,7 @@ export const useArticleAudioController = ({
   const { showBadgeProgressToasts } = useBadgeProgressToasts();
   const {
     jobs: articleAudioExports,
+    exportSession,
     queueExport,
     isStartingArticle,
   } = useArticleAudioExports();
@@ -188,10 +189,18 @@ export const useArticleAudioController = ({
   );
 
   const [audioError, setAudioError] = useState<string | null>(null);
-  const [downloadError, setDownloadError] = useState<{
+  const [downloadAttempt, setDownloadAttempt] = useState<{
     articleId: string;
-    message: string;
+    exportSession: number;
+    error: string | null;
   } | null>(null);
+  if (
+    downloadAttempt &&
+    (downloadAttempt.articleId !== articleId ||
+      downloadAttempt.exportSession !== exportSession)
+  ) {
+    setDownloadAttempt(null);
+  }
   const [audioPlayback, setAudioPlayback] = useState<AudioPlaybackState>(
     createIdleAudioPlayback,
   );
@@ -1288,19 +1297,28 @@ export const useArticleAudioController = ({
     );
     analytics.downloadAll(summaryOnly ? "summary" : "full");
 
-    setDownloadError(null);
+    const attempt = { articleId, exportSession, error: null };
+    setDownloadAttempt(attempt);
     try {
       await queueExport({ articleId, title: article.title });
     } catch (error) {
-      setDownloadError({
-        articleId,
-        message:
-          error instanceof Error
-            ? error.message
-            : "Could not queue article download.",
-      });
+      const message =
+        error instanceof Error
+          ? error.message
+          : "Could not queue article download.";
+      // An account switch or a newer attempt may have superseded this request.
+      setDownloadAttempt((current) =>
+        current === attempt ? { ...attempt, error: message } : current,
+      );
     }
-  }, [article, articleId, downloading, narrationTracks, queueExport]);
+  }, [
+    article,
+    articleId,
+    downloading,
+    exportSession,
+    narrationTracks,
+    queueExport,
+  ]);
 
   const handleRetry = useCallback(() => {
     if (!article) return;
@@ -1382,11 +1400,8 @@ export const useArticleAudioController = ({
         : undefined,
       download: {
         error:
-          downloadError &&
-          downloadError.articleId === articleId &&
-          !downloading &&
-          !readyDownloadHref
-            ? downloadError.message
+          !downloading && !readyDownloadHref
+            ? (downloadAttempt?.error ?? null)
             : null,
         href: readyDownloadHref,
         downloading,

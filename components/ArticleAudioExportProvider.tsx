@@ -58,6 +58,7 @@ type DirectDownloadToast = {
 };
 
 type ArticleAudioExportContextValue = {
+  exportSession: number;
   jobs: ArticleAudioExportJob[];
   queueExport: (args: {
     articleId: string;
@@ -117,7 +118,7 @@ export const ArticleAudioExportProvider = ({
 }: {
   children: ReactNode;
 }) => {
-  const { isLoaded, isSignedIn, userId } = useAuth();
+  const { isLoaded, isSignedIn, userId, sessionId } = useAuth();
   const { isLoading, isAuthenticated } = useConvexAuth();
   const isAuthBridgePending = !isLoaded || isLoading;
   const expectedAccess = useMemo(() => {
@@ -141,21 +142,28 @@ export const ArticleAudioExportProvider = ({
     assertive: "",
   });
   const previousStatusesRef = useRef<Record<string, string>>({});
-  const scope =
-    expectedAccess?.kind === "owner"
-      ? `owner:${expectedAccess.userId}`
-      : expectedAccess?.kind;
-  const [previousScope, setPreviousScope] = useState(scope);
-  // Clear the old reader's state before commit, without remounting playback.
-  if (previousScope !== scope) {
-    setPreviousScope(scope);
+  const access = expectedAccess?.kind;
+  const [session, setSession] = useState({
+    access,
+    userId,
+    sessionId,
+    version: 0,
+  });
+  // Only the tray remounts. The controller uses this local version to discard
+  // late replies, including after the same reader signs back in.
+  if (
+    session.access !== access ||
+    session.userId !== userId ||
+    session.sessionId !== sessionId
+  ) {
+    setSession({ access, userId, sessionId, version: session.version + 1 });
     setStartingJobs([]);
     setDirectDownloads([]);
     setAnnouncements({ polite: "", assertive: "" });
   }
   useEffect(() => {
     previousStatusesRef.current = {};
-  }, [scope]);
+  }, [session]);
 
   useEffect(() => {
     let cancelled = false;
@@ -412,6 +420,7 @@ export const ArticleAudioExportProvider = ({
 
   const value = useMemo<ArticleAudioExportContextValue>(
     () => ({
+      exportSession: session.version,
       jobs: mergedJobs,
       queueExport,
       dismissExport,
@@ -419,6 +428,7 @@ export const ArticleAudioExportProvider = ({
       registerDirectDownload,
     }),
     [
+      session.version,
       mergedJobs,
       queueExport,
       dismissExport,
@@ -432,7 +442,7 @@ export const ArticleAudioExportProvider = ({
       {children}
       {hasMounted ? (
         <ArticleAudioExportTray
-          key={scope}
+          key={session.version}
           jobs={trayJobs}
           onDismiss={(exportId) => {
             if (exportId.startsWith("download-")) {
@@ -466,6 +476,7 @@ export const ArticleAudioExportFallbackProvider = ({
 }) => {
   const value = useMemo<ArticleAudioExportContextValue>(
     () => ({
+      exportSession: 0,
       jobs: [],
       queueExport: async () => {
         throw new Error("Article audio exports are unavailable in local mode.");
