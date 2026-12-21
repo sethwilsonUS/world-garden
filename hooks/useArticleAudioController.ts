@@ -101,12 +101,6 @@ const shouldBypassAudioCacheForStress = (): boolean =>
   typeof window !== "undefined" &&
   new URLSearchParams(window.location.search).get("ttsStress") === "1";
 
-const shouldDisableViewportWarmForStress = (): boolean =>
-  process.env.NODE_ENV !== "production" &&
-  typeof window !== "undefined" &&
-  new URLSearchParams(window.location.search).get("ttsStress") === "1" &&
-  new URLSearchParams(window.location.search).get("ttsViewportWarm") !== "1";
-
 type NavigatorConnectionLike = {
   saveData?: boolean;
   effectiveType?: string;
@@ -734,7 +728,6 @@ export const useArticleAudioController = ({
 
   useEffect(() => {
     if (!article) return;
-    if (shouldDisableViewportWarmForStress()) return;
     if (!canUseViewportAudioWarm()) return;
     const viewportWarmKey = `${activeTtsCacheKey}::${slug}`;
     if (!warmRegion || typeof IntersectionObserver === "undefined") return;
