@@ -1,8 +1,8 @@
 import { NextRequest, NextResponse } from "next/server";
 import { normalizeStoredAudioContentType } from "@/lib/account-owned-audio-storage";
 
-export const PODCAST_MEDIA_CACHE_CONTROL =
-  "public, max-age=300, s-maxage=300, stale-while-revalidate=900";
+// An episode keeps its enclosure URL when repair replaces the underlying file.
+export const PODCAST_MEDIA_CACHE_CONTROL = "no-store";
 
 const sanitizeFilenamePart = (value: string): string =>
   value
