@@ -1,3 +1,4 @@
+import { signTtsRequest } from "@/lib/tts-request-attestation";
 import { randomUUID } from "node:crypto";
 import { anyApi } from "convex/server";
 import { fetchMutation, fetchQuery } from "convex/nextjs";
@@ -1362,6 +1363,7 @@ const generateTrendingBriefRecord = async ({
                   },
                   {
                     apiBaseUrl: baseUrl,
+                    signRequest: signTtsRequest,
                     headers: await getTrustedTtsGenerationHeaders(
                       baseUrl,
                       "trending_podcast",

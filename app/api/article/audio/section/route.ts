@@ -3,17 +3,18 @@ import { anyApi } from "convex/server";
 import { fetchMutation, fetchQuery } from "convex/nextjs";
 import { after, NextRequest, NextResponse } from "next/server";
 import type { Id } from "@/convex/_generated/dataModel";
-import { buildCachedTtsResult } from "@/lib/article-audio-playback";
 import { estimateAudioDurationSeconds } from "@/lib/article-audio-duration";
 import { resolveCanonicalArticleNarrationTrack } from "@/lib/article-section-audio";
 import { fetchArticleByTitle, slugToTitle } from "@/convex/lib/wikipedia";
 import {
   createAudioCacheReadAttestation,
+  getTrustedTtsGenerationHeaders,
   createAudioCacheSaveAttestation,
   createAudioCacheUploadAttestation,
 } from "@/lib/tts-quota-bypass";
 import { getRequestAudioGenerationBaseUrl } from "@/lib/audio-generation-url";
-import { isLocalMode } from "@/lib/runtime-mode";
+import { enforceRouteQuota } from "@/lib/route-rate-limit";
+import { isLocalSpeechMode, signTtsRequest } from "@/lib/tts-request-attestation";
 import { generateTtsAudioWithMetadata } from "@/lib/tts-client";
 import { resolveTtsProviderAccess } from "@/lib/tts-access-policy";
 import {
@@ -24,6 +25,7 @@ import {
 } from "@/lib/audio-cache-ledger";
 import {
   buildTtsMetadataHeaders,
+  doesTtsMetadataMatch,
   getTtsMetadata,
   getTtsProfile,
   normalizeTtsProvider,
@@ -76,7 +78,7 @@ const recordInteractiveCacheReadAfterResponse = (
 const getCanonicalArticle = async (
   slug: string,
 ): Promise<StoredArticle | null> => {
-  if (isLocalMode()) {
+  if (isLocalSpeechMode()) {
     return await fetchArticleByTitle(slugToTitle(slug));
   }
   return (await fetchQuery(anyApi.articles.getBySlug, {
@@ -88,7 +90,7 @@ const getSession = async (): Promise<{
   userId: string | null;
   convexToken?: string;
 }> => {
-  if (isLocalMode()) return { userId: null };
+  if (isLocalSpeechMode()) return { userId: null };
 
   try {
     const session = await auth();
@@ -107,28 +109,6 @@ const getSession = async (): Promise<{
     );
     return { userId: null };
   }
-};
-
-const getForwardedTtsHeaders = (req: NextRequest): Record<string, string> => {
-  const headers: Record<string, string> = {};
-  for (const name of [
-    "authorization",
-    "cookie",
-    "cf-connecting-ip",
-    "user-agent",
-    "x-forwarded-for",
-    "x-real-ip",
-    "x-vercel-forwarded-for",
-  ]) {
-    const value = req.headers.get(name);
-    if (value) headers[name] = value;
-  }
-
-  const protectionBypass = process.env.VERCEL_AUTOMATION_BYPASS_SECRET?.trim();
-  if (protectionBypass) {
-    headers["x-vercel-protection-bypass"] = protectionBypass;
-  }
-  return headers;
 };
 
 const fetchWithTimeout = async (
@@ -327,7 +307,7 @@ export const POST = async (req: NextRequest) => {
     const providerAccess = resolveTtsProviderAccess({
       audience: session.userId ? "authenticated" : "public",
       requestedProvider,
-      localMode: isLocalMode(),
+      localMode: isLocalSpeechMode(),
     });
     const expectedMetadata = getTtsMetadata(
       getTtsProfile(providerAccess.provider),
@@ -355,13 +335,12 @@ export const POST = async (req: NextRequest) => {
         )) as CachedSectionAudio;
         expectedExistingLedgerAssetKey =
           cached.ledgerAssetKeys?.[track.sectionKey];
-        const cachedResult = buildCachedTtsResult(
-          cached.urls[track.sectionKey],
-          cached.metadata[track.sectionKey],
-          expectedMetadata,
-        );
-        if (cachedResult) {
-          const cachedBlob = await fetchCachedAudioBlob(cachedResult.url);
+        const url = cached.urls[track.sectionKey];
+        if (
+          url &&
+          doesTtsMetadataMatch(cached.metadata[track.sectionKey], expectedMetadata)
+        ) {
+          const cachedBlob = await fetchCachedAudioBlob(url);
           if (cachedBlob) {
             const cachedDurationSeconds = cached.durations?.[track.sectionKey];
             recordInteractiveCacheReadAfterResponse({
@@ -377,7 +356,7 @@ export const POST = async (req: NextRequest) => {
             });
             return audioResponse(
               cachedBlob,
-              cachedResult.metadata,
+              expectedMetadata,
               providerAccess.fallbackReason,
             );
           }
@@ -396,11 +375,27 @@ export const POST = async (req: NextRequest) => {
       });
     }
 
+    if (!isLocalSpeechMode()) {
+      const limited = await enforceRouteQuota({
+        req,
+        scope: "article-section-audio",
+        label: "New section audio",
+        limit: 120,
+        windowMs: 10 * 60_000,
+      });
+      if (limited) return limited;
+    }
+
+    const apiBaseUrl = getRequestAudioGenerationBaseUrl(req.url);
     const generated = await generateTtsAudioWithMetadata(
       { text: track.text, provider: providerAccess.provider },
       {
-        apiBaseUrl: getRequestAudioGenerationBaseUrl(req.url),
-        headers: getForwardedTtsHeaders(req),
+        apiBaseUrl,
+        signRequest: signTtsRequest,
+        signal: req.signal,
+        headers: isLocalSpeechMode()
+          ? undefined
+          : await getTrustedTtsGenerationHeaders(apiBaseUrl, "interactive_article"),
       },
     );
     const fallbackReason =

@@ -87,6 +87,8 @@ describe("POST /api/article/audio/section", () => {
     fetchQuery.mockResolvedValueOnce(article);
     fetchMutation.mockImplementation(async (functionReference) => {
       switch (getFunctionName(functionReference)) {
+        case "rateLimits:consumeRouteQuota":
+          return { allowed: true };
         case "audio:getAllSectionAudioForServer":
           return { urls: {}, durations: {}, metadata: {} };
         case "audio:recordSectionAudioCacheReadResult":
@@ -137,15 +139,16 @@ describe("POST /api/article/audio/section", () => {
       {
         apiBaseUrl: "https://trusted.example",
         headers: expect.objectContaining({
-          cookie: "__session=session-cookie",
-          "x-forwarded-for": "203.0.113.5",
+          "X-Curio-AI-Cost-Source": "interactive_article",
         }),
+        signRequest: expect.any(Function),
+        signal: expect.any(AbortSignal),
       },
     );
     const generatedHeaders = generateTtsAudioWithMetadata.mock.calls[0][1]
       .headers as Record<string, string>;
     expect(generatedHeaders).not.toHaveProperty("x-curio-tts-quota-bypass");
-    expect(fetchMutation).toHaveBeenCalledTimes(4);
+    expect(fetchMutation).toHaveBeenCalledTimes(5);
     expect(fetchMutation.mock.calls[0][1]).toEqual(
       expect.objectContaining({
         articleId: article._id,
@@ -173,6 +176,7 @@ describe("POST /api/article/audio/section", () => {
   });
 
   it("persists generated audio when ledger identity creation fails", async () => {
+    vi.stubEnv("LOCAL_MODE", "true");
     vi.stubEnv("NEXT_PUBLIC_LOCAL_MODE", "true");
     fetchQuery.mockReset();
     fetchArticleByTitle.mockResolvedValue(article);
@@ -335,6 +339,8 @@ describe("POST /api/article/audio/section", () => {
     fetchMutation.mockReset();
     fetchMutation.mockImplementation(async (functionReference) => {
       switch (getFunctionName(functionReference)) {
+        case "rateLimits:consumeRouteQuota":
+          return { allowed: true };
         case "audio:getAllSectionAudioForServer":
           return {
             urls: { summary: "https://storage.example/summary.mp3" },
@@ -396,6 +402,8 @@ describe("POST /api/article/audio/section", () => {
     fetchMutation.mockReset();
     fetchMutation.mockImplementation(async (functionReference) => {
       switch (getFunctionName(functionReference)) {
+        case "rateLimits:consumeRouteQuota":
+          return { allowed: true };
         case "audio:getAllSectionAudioForServer":
           return {
             urls: { summary: "https://storage.example/legacy-summary.mp3" },
@@ -444,6 +452,8 @@ describe("POST /api/article/audio/section", () => {
     fetchMutation.mockReset();
     fetchMutation.mockImplementation(async (functionReference) => {
       switch (getFunctionName(functionReference)) {
+        case "rateLimits:consumeRouteQuota":
+          return { allowed: true };
         case "audio:getAllSectionAudioForServer":
           return {
             urls: { summary: "https://storage.example/broken.mp3" },
@@ -511,6 +521,8 @@ describe("POST /api/article/audio/section", () => {
     fetchMutation.mockReset();
     fetchMutation.mockImplementation(async (functionReference) => {
       switch (getFunctionName(functionReference)) {
+        case "rateLimits:consumeRouteQuota":
+          return { allowed: true };
         case "audio:getAllSectionAudioForServer":
           return {
             urls: { summary: "https://storage.example/slow.mp3" },
@@ -601,7 +613,12 @@ describe("POST /api/article/audio/section", () => {
 
   it("keeps successful playback independent from best-effort cache failure", async () => {
     fetchMutation.mockReset();
-    fetchMutation.mockRejectedValue(new Error("Convex unavailable"));
+    fetchMutation.mockImplementation(async (reference) => {
+      if (getFunctionName(reference) === "rateLimits:consumeRouteQuota") {
+        return { allowed: true };
+      }
+      throw new Error("Cache unavailable");
+    });
     const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
 
     const { POST } = await import("./route");
@@ -620,6 +637,8 @@ describe("POST /api/article/audio/section", () => {
     fetchMutation.mockReset();
     fetchMutation.mockImplementation(async (functionReference) => {
       switch (getFunctionName(functionReference)) {
+        case "rateLimits:consumeRouteQuota":
+          return { allowed: true };
         case "audio:getAllSectionAudioForServer":
           return { urls: {}, durations: {}, metadata: {} };
         case "audio:recordSectionAudioCacheReadResult":
@@ -659,6 +678,7 @@ describe("POST /api/article/audio/section", () => {
   });
 
   it("keeps local Edge playback independent from Convex", async () => {
+    vi.stubEnv("LOCAL_MODE", "true");
     vi.stubEnv("NEXT_PUBLIC_LOCAL_MODE", "true");
     fetchQuery.mockReset();
 

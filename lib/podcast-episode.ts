@@ -1,3 +1,4 @@
+import { signTtsRequest } from "@/lib/tts-request-attestation";
 import { randomUUID } from "node:crypto";
 import { anyApi } from "convex/server";
 import { fetchAction, fetchMutation, fetchQuery } from "convex/nextjs";
@@ -623,6 +624,7 @@ export const syncFeaturedPodcastEpisode = async ({
               { text: section.text, provider: passMetadata.provider },
               {
                 apiBaseUrl: baseUrl,
+                signRequest: signTtsRequest,
                 headers: await getTrustedTtsGenerationHeaders(
                   baseUrl,
                   "featured_podcast",

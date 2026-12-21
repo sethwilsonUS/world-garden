@@ -78,10 +78,10 @@ export const enforceRouteQuota = async ({
           },
         )
       : fetchMutation(anyApi.rateLimits.consumeRouteQuota, quotaArgs));
-  } catch (error) {
-    console.error(`[route-quota] ${scope} quota check failed`, error);
+  } catch {
+    console.error(`[route-quota] ${scope} quota check failed`);
     return NextResponse.json(
-      { error: `${label} is temporarily unavailable. Try again later.` },
+      { error: `${label} is temporarily unavailable. Try again in 60 seconds.` },
       {
         status: 503,
         headers: { ...NO_CACHE_HEADERS, "Retry-After": "60" },
@@ -100,7 +100,7 @@ export const enforceRouteQuota = async ({
 
   return NextResponse.json(
     {
-      error: `${label} is being requested too often. Try again later.`,
+      error: `${label} is being requested too often. Try again in ${retryAfterSeconds} ${retryAfterSeconds === 1 ? "second" : "seconds"}.`,
     },
     {
       status: 429,
