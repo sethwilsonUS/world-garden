@@ -948,6 +948,63 @@ describe("Article Export queues", () => {
     });
   });
 
+  it("resurfaces active exports without changing their lease or place in line", async () => {
+    const { t, start, claimExport, completeExport } = await setup();
+    const recent = () =>
+      t.query(api.articleExports.getRecentArticleAudioExports, {
+        clientId: "browser-a",
+        expectedAccess: { kind: "guest" },
+        limit: 5,
+      });
+    const read = (exportId: Id<"articleAudioExports">) =>
+      t.query(internal.articleExports.getArticleAudioExportInternal, {
+        exportId,
+      });
+
+    for (let i = 3; i < 8; i++) {
+      const ready = await start(i);
+      await claimExport(ready.exportId);
+      await completeExport(ready.exportId);
+    }
+    const running = await start(0);
+    await claimExport(running.exportId);
+    const queued = await start(1);
+    const later = await start(2);
+    vi.setSystemTime(Date.now() + 1_000);
+    for (let i = 3; i < 8; i++) await start(i);
+    expect((await recent()).map((job) => job.status)).toEqual(
+      Array(5).fill("ready"),
+    );
+
+    for (const [index, job, status] of [
+      [1, queued, "queued"],
+      [0, running, "running"],
+    ] as const) {
+      const before = await read(job.exportId);
+      vi.setSystemTime(Date.now() + 1_000);
+      await expect(start(index)).resolves.toMatchObject({
+        exportId: job.exportId,
+        status,
+        reused: true,
+      });
+      expect((await recent())[0]).toMatchObject({ _id: job.exportId, status });
+      await expect(read(job.exportId)).resolves.toEqual({
+        ...before,
+        updatedAt: Date.now(),
+      });
+    }
+    await expect(claimExport(queued.exportId)).resolves.toEqual({
+      claimed: false,
+    });
+    await completeExport(running.exportId);
+    await expect(claimExport(later.exportId)).resolves.toEqual({
+      claimed: false,
+    });
+    await expect(claimExport(queued.exportId)).resolves.toMatchObject({
+      claimed: true,
+    });
+  });
+
   it("keeps ready files available with one running and four queued, and frees capacity on completion", async () => {
     const { start, claimExport, completeExport } = await setup();
     const request = (i: number) => start(i, "browser-a", "owner-a");

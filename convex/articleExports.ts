@@ -668,10 +668,10 @@ export const startArticleAudioExport = mutation({
       if (retry?.status === "failed") {
         await ctx.db.patch(retry._id, { dismissedAt: now, updatedAt: now });
       }
-      if (existing.status === "ready") {
-        // A reused file may have fallen outside the tray's recent window.
-        await ctx.db.patch(existing._id, { updatedAt: now });
-      } else if (
+      // Bring the requested job back into the tray without changing its
+      // queue position (createdAt) or extending a worker's lease.
+      await ctx.db.patch(existing._id, { updatedAt: now });
+      if (
         existing.status === "queued" ||
         (existing.status === "running" && (existing.leaseExpiresAt ?? 0) <= now)
       ) {

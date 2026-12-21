@@ -426,6 +426,7 @@ describe("startArticleAudioExport access expectation", () => {
         return chain;
       });
       const insert = vi.fn();
+      const patch = vi.fn();
       const runAfter = vi.fn();
       const handler = registeredInvoker(startArticleAudioExport);
 
@@ -436,6 +437,7 @@ describe("startArticleAudioExport access expectation", () => {
               get: vi.fn(async () => article),
               query,
               insert,
+              patch,
             },
             auth: { getUserIdentity: vi.fn(async () => null) },
             scheduler: { runAfter },
@@ -457,6 +459,7 @@ describe("startArticleAudioExport access expectation", () => {
       expect(runAfter).toHaveBeenCalledOnce();
       expect(runAfter.mock.calls[0]?.[0]).toBe(0);
       expect(runAfter.mock.calls[0]?.[2]).toEqual({ exportId: "export-1" });
+      expect(patch).toHaveBeenCalledWith("export-1", { updatedAt: 10_000 });
       expect(insert).not.toHaveBeenCalled();
     },
   );
