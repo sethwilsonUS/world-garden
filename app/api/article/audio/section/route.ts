@@ -396,13 +396,16 @@ export const POST = async (req: NextRequest) => {
       });
     }
 
+    req.signal.throwIfAborted();
     const generated = await generateTtsAudioWithMetadata(
       { text: track.text, provider: providerAccess.provider },
       {
         apiBaseUrl: getRequestAudioGenerationBaseUrl(req.url),
         headers: getForwardedTtsHeaders(req),
+        signal: req.signal,
       },
     );
+    req.signal.throwIfAborted();
     const fallbackReason =
       providerAccess.fallbackReason ?? generated.fallbackReason;
 
@@ -429,7 +432,12 @@ export const POST = async (req: NextRequest) => {
 
     return audioResponse(generated.blob, generated.metadata, fallbackReason);
   } catch (error) {
-    void error;
+    if (
+      req.signal.aborted ||
+      (error instanceof DOMException && error.name === "AbortError")
+    ) {
+      return new NextResponse(null, { status: 499 });
+    }
     console.error("[/api/article/audio/section] request failed");
     return NextResponse.json(
       { error: "Article audio generation failed." },
