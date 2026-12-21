@@ -1820,6 +1820,88 @@ test("Play all advances away from the article and keeps reading shortcuts out of
   await expect(page.getByRole("main")).toBeFocused();
 });
 
+for (const { width, height, textSize } of [
+  { width: 320, height: 568, textSize: 100 },
+  { width: 568, height: 320, textSize: 100 },
+  { width: 667, height: 375, textSize: 100 },
+  { width: 320, height: 568, textSize: 150 },
+  { width: 1280, height: 720, textSize: 200 },
+]) {
+  test(`keeps article Retry and Skip above Now playing at ${width}×${height} with ${textSize}% text`, async ({
+    page,
+  }) => {
+    await page.setViewportSize({ width, height });
+    await page.emulateMedia({ colorScheme: "dark", reducedMotion: "reduce" });
+    await mockArticleData(page);
+    await mockMediaPlayback(page);
+    let retryReady = false;
+    await page.route("**/api/tts", (route) => {
+      const { text } = route.request().postDataJSON();
+      if (retryReady && text.startsWith("Ada Lovelace")) {
+        return route.fulfill(edgeSpeechSample);
+      }
+      return route.fulfill({
+        status: 503,
+        json: { error: "Please try audio again in one minute." },
+      });
+    });
+    await page.goto("/article/Ada_Lovelace");
+    const controls = page.locator("[data-article-listening-controls]");
+    const playAll = controls.getByRole("button", { name: /^Play all/ });
+    await expect(playAll).toBeVisible();
+    await page
+      .getByRole("button", { name: "Dismiss local mode notice" })
+      .click();
+    if (textSize !== 100) {
+      await page.addStyleTag({
+        content: `html { font-size: ${textSize}% !important; }`,
+      });
+    }
+    const expectClearFocus = async (name: string) => {
+      const control = controls.getByRole("button", { name, exact: true });
+      await expect(control).toBeFocused();
+      await expect
+        .poll(() =>
+          control.evaluate((button) => {
+            const box = button.getBoundingClientRect();
+            const bar = document.querySelector("[data-now-playing-bar]")!;
+            const header = document.querySelector('[role="banner"]')!;
+            const middle = box.left + box.width / 2;
+            return {
+              abovePlayer: box.bottom <= bar.getBoundingClientRect().top,
+              belowHeader: box.top >= header.getBoundingClientRect().bottom,
+              uncovered: [
+                box.top + 3,
+                box.top + box.height / 2,
+                box.bottom - 3,
+              ].every((y) => button.contains(document.elementFromPoint(middle, y))),
+            };
+          }),
+        )
+        .toEqual({ abovePlayer: true, belowHeader: true, uncovered: true });
+    };
+
+    await playAll.press("Enter");
+    await expectClearFocus("Retry Summary");
+    await page.emulateMedia({ forcedColors: "active", reducedMotion: "reduce" });
+    retryReady = true;
+    await page.keyboard.press("Space");
+    await expectClearFocus("Pause playing all sections");
+    await page.locator("audio").dispatchEvent("ended");
+    await expectClearFocus("Retry Early life");
+    await page.keyboard.press("Tab");
+    await expectClearFocus("Skip Early life");
+    await page.keyboard.press("Enter");
+    await expectClearFocus("Retry Recognition");
+    await page.keyboard.press("Tab");
+    await page.keyboard.press("Tab");
+    await expectClearFocus("Stop playing all sections");
+    await page.keyboard.press("Space");
+    await expect(playAll).toBeFocused();
+    await expect(page.locator("[data-now-playing-bar]")).toHaveCount(0);
+  });
+}
+
 test("Play all pauses for keyboard Retry or Skip without moving reading progress past a failure", async ({
   browserName,
   page,

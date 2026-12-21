@@ -2,7 +2,6 @@
 
 import {
   useCallback,
-  useEffect,
   useId,
   useLayoutEffect,
   useRef,
@@ -249,22 +248,32 @@ export const NowPlayingBar = ({
     hadFocusOnRemoval.current = false;
   }, [visible, returnFocusRef]);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (!visible) return;
     const bar = barRef.current;
     if (!bar) return;
     const root = document.documentElement;
     const body = document.body;
     const previousBodyPadding = body.style.paddingBottom;
-    const publish = () => {
-      root.style.setProperty(
-        NOW_PLAYING_HEIGHT_VARIABLE,
-        `${Math.ceil(bar.getBoundingClientRect().height)}px`,
-      );
-    };
-    publish();
     // Keep the footer and the end of the article reachable above the bar.
     body.style.paddingBottom = `var(${NOW_PLAYING_HEIGHT_VARIABLE}, 0px)`;
+    const publish = () => {
+      const { height, top, bottom } = bar.getBoundingClientRect();
+      root.style.setProperty(
+        NOW_PLAYING_HEIGHT_VARIABLE,
+        `${Math.ceil(height)}px`,
+      );
+
+      // Scroll padding protects future focus moves. The reader can already
+      // be on Retry when the bar opens or grows around an error message.
+      const focused = document.activeElement;
+      if (!focused?.closest("[data-article-listening-controls]")) return;
+      const bounds = focused.getBoundingClientRect();
+      if (bounds.bottom > top && bounds.top < bottom) {
+        focused.scrollIntoView({ block: "nearest", inline: "nearest" });
+      }
+    };
+    publish();
     const observer =
       typeof ResizeObserver === "undefined"
         ? null
