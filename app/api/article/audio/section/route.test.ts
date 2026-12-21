@@ -24,6 +24,11 @@ const after = vi.hoisted(() =>
 
 vi.mock("@clerk/nextjs/server", () => ({ auth }));
 vi.mock("convex/nextjs", () => ({ fetchQuery, fetchMutation }));
+vi.mock("convex/browser", () => ({
+  ConvexHttpClient: class {
+    mutation = fetchMutation;
+  },
+}));
 vi.mock("@/lib/tts-client", () => ({ generateTtsAudioWithMetadata }));
 vi.mock("@/convex/lib/wikipedia", () => ({
   fetchArticleByTitle,
@@ -81,6 +86,7 @@ describe("POST /api/article/audio/section", () => {
     fetchMutation.mockReset();
     generateTtsAudioWithMetadata.mockReset();
     fetchArticleByTitle.mockReset();
+    vi.stubEnv("NEXT_PUBLIC_CONVEX_URL", "https://test.convex.cloud");
     vi.stubEnv("AUDIO_GENERATION_BASE_URL", "https://trusted.example");
     vi.stubEnv("TTS_QUOTA_BYPASS_SECRET", "server-secret");
     vi.stubEnv("AI_COST_LEDGER_MODE", "observe");
@@ -88,6 +94,8 @@ describe("POST /api/article/audio/section", () => {
     fetchQuery.mockResolvedValueOnce(article);
     fetchMutation.mockImplementation(async (functionReference) => {
       switch (getFunctionName(functionReference)) {
+        case "rateLimits:consumeRouteQuota":
+          return { allowed: true };
         case "audio:getAllSectionAudioForServer":
           return { urls: {}, durations: {}, metadata: {} };
         case "audio:recordSectionAudioCacheReadResult":
@@ -160,15 +168,15 @@ describe("POST /api/article/audio/section", () => {
         apiBaseUrl: "https://trusted.example",
         signal: expect.any(AbortSignal),
         headers: expect.objectContaining({
-          cookie: "__session=session-cookie",
-          "x-forwarded-for": "203.0.113.5",
+          "X-Curio-AI-Cost-Source": "interactive_article",
         }),
+        signRequest: expect.any(Function),
       },
     );
     const generatedHeaders = generateTtsAudioWithMetadata.mock.calls[0][1]
       .headers as Record<string, string>;
     expect(generatedHeaders).not.toHaveProperty("x-curio-tts-quota-bypass");
-    expect(fetchMutation).toHaveBeenCalledTimes(4);
+    expect(fetchMutation).toHaveBeenCalledTimes(5);
     expect(fetchMutation.mock.calls[0][1]).toEqual(
       expect.objectContaining({
         articleId: article._id,
@@ -196,6 +204,7 @@ describe("POST /api/article/audio/section", () => {
   });
 
   it("persists generated audio when ledger identity creation fails", async () => {
+    vi.stubEnv("LOCAL_MODE", "true");
     vi.stubEnv("NEXT_PUBLIC_LOCAL_MODE", "true");
     fetchQuery.mockReset();
     fetchArticleByTitle.mockResolvedValue(article);
@@ -358,6 +367,8 @@ describe("POST /api/article/audio/section", () => {
     fetchMutation.mockReset();
     fetchMutation.mockImplementation(async (functionReference) => {
       switch (getFunctionName(functionReference)) {
+        case "rateLimits:consumeRouteQuota":
+          return { allowed: true };
         case "audio:getAllSectionAudioForServer":
           return {
             urls: { summary: "https://storage.example/summary.mp3" },
@@ -418,6 +429,8 @@ describe("POST /api/article/audio/section", () => {
     fetchMutation.mockReset();
     fetchMutation.mockImplementation(async (functionReference) => {
       switch (getFunctionName(functionReference)) {
+        case "rateLimits:consumeRouteQuota":
+          return { allowed: true };
         case "audio:getAllSectionAudioForServer":
           return {
             urls: { summary: "https://storage.example/legacy-summary.mp3" },
@@ -467,6 +480,8 @@ describe("POST /api/article/audio/section", () => {
     fetchMutation.mockReset();
     fetchMutation.mockImplementation(async (functionReference) => {
       switch (getFunctionName(functionReference)) {
+        case "rateLimits:consumeRouteQuota":
+          return { allowed: true };
         case "audio:getAllSectionAudioForServer":
           return {
             urls: { summary: "https://storage.example/broken.mp3" },
@@ -539,6 +554,8 @@ describe("POST /api/article/audio/section", () => {
     fetchMutation.mockReset();
     fetchMutation.mockImplementation(async (functionReference) => {
       switch (getFunctionName(functionReference)) {
+        case "rateLimits:consumeRouteQuota":
+          return { allowed: true };
         case "audio:getAllSectionAudioForServer":
           return {
             urls: { summary: "https://storage.example/slow.mp3" },
@@ -629,7 +646,12 @@ describe("POST /api/article/audio/section", () => {
 
   it("keeps successful playback independent from best-effort cache failure", async () => {
     fetchMutation.mockReset();
-    fetchMutation.mockRejectedValue(new Error("Convex unavailable"));
+    fetchMutation.mockImplementation(async (reference) => {
+      if (getFunctionName(reference) === "rateLimits:consumeRouteQuota") {
+        return { allowed: true };
+      }
+      throw new Error("Cache unavailable");
+    });
     const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
 
     const { POST } = await import("./route");
@@ -639,8 +661,7 @@ describe("POST /api/article/audio/section", () => {
     expect(response.status).toBe(200);
     expect(await response.blob()).toHaveProperty("size", 288);
     expect(warn).toHaveBeenCalledWith(
-      "[article-audio-cache] Failed to persist canonical section audio:",
-      expect.any(Error),
+      "[article-audio-cache] Failed to persist canonical section audio.",
     );
   });
 
@@ -648,6 +669,8 @@ describe("POST /api/article/audio/section", () => {
     fetchMutation.mockReset();
     fetchMutation.mockImplementation(async (functionReference) => {
       switch (getFunctionName(functionReference)) {
+        case "rateLimits:consumeRouteQuota":
+          return { allowed: true };
         case "audio:getAllSectionAudioForServer":
           return { urls: {}, durations: {}, metadata: {} };
         case "audio:recordSectionAudioCacheReadResult":
@@ -687,6 +710,7 @@ describe("POST /api/article/audio/section", () => {
   });
 
   it("keeps local Edge playback independent from Convex", async () => {
+    vi.stubEnv("LOCAL_MODE", "true");
     vi.stubEnv("NEXT_PUBLIC_LOCAL_MODE", "true");
     fetchQuery.mockReset();
 

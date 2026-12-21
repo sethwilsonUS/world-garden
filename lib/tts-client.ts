@@ -29,8 +29,17 @@ export const readTtsError = async (response: Response): Promise<Error> => {
   );
 };
 
-type TtsClientOptions = {
-  apiBaseUrl?: string;
+type TtsClientOptions = (
+  | { apiBaseUrl?: undefined; signRequest?: never }
+  | {
+      apiBaseUrl: string;
+      signRequest: (
+        url: string,
+        body: string,
+        headers: Headers,
+      ) => Promise<void>;
+    }
+) & {
   headers?: Record<string, string>;
   signal?: AbortSignal;
 };
@@ -155,16 +164,21 @@ const fetchSingleTtsAudioWithMetadata = async (
   );
   try {
     return await runWithAbortSignal(deadline.signal, async () => {
-      const resp = await fetch(resolveTtsApiRoute(options?.apiBaseUrl), {
+      const url = resolveTtsApiRoute(options?.apiBaseUrl);
+      const body = JSON.stringify({
+        text,
+        ...(voiceId ? { voiceId } : {}),
+        ...(provider ? { provider } : {}),
+        ...(fallbackPolicy ? { fallbackPolicy } : {}),
+        ...(expectedTtsCacheKey ? { expectedTtsCacheKey } : {}),
+      });
+      if (options?.signRequest)
+        await options.signRequest(url, body, requestHeaders);
+      const resp = await fetch(url, {
         method: "POST",
+        redirect: "error",
         headers: requestHeaders,
-        body: JSON.stringify({
-          text,
-          ...(voiceId ? { voiceId } : {}),
-          ...(provider ? { provider } : {}),
-          ...(fallbackPolicy ? { fallbackPolicy } : {}),
-          ...(expectedTtsCacheKey ? { expectedTtsCacheKey } : {}),
-        }),
+        body,
         signal: deadline.signal,
       });
 

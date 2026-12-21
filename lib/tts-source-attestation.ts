@@ -3,7 +3,7 @@ import {
   createServerAttestation,
   requireServerAttestationSecret,
   verifyServerAttestation,
-  type ServerAttestation,
+  parseServerAttestationHeader,
   type ServerAttestationPayloadValue,
 } from "./server-attestation";
 
@@ -15,14 +15,6 @@ export const TTS_AI_COST_SOURCE_ATTESTATION_SCOPE =
 export const TTS_AI_COST_SOURCE_ATTESTATION_TTL_MS = 5 * 60 * 1_000;
 
 const MAX_SOURCE_HEADER_LENGTH = 64;
-const MAX_ATTESTATION_HEADER_LENGTH = 1_000;
-const ATTESTATION_FIELDS = new Set([
-  "issuedAt",
-  "expiresAt",
-  "nonce",
-  "signature",
-]);
-
 export const TTS_AI_COST_SOURCES = [
   "interactive_article",
   "article_audio_export",
@@ -41,30 +33,6 @@ const isTtsAiCostSource = (value: string): value is TtsAiCostSource =>
 const getTtsSourceAttestationPayload = (
   source: TtsAiCostSource,
 ): readonly ServerAttestationPayloadValue[] => ["tts", source];
-
-const parseAttestation = (
-  value: string | null,
-): ServerAttestation | undefined => {
-  if (!value || value.length > MAX_ATTESTATION_HEADER_LENGTH) return undefined;
-  try {
-    const parsed = JSON.parse(value) as Partial<ServerAttestation>;
-    if (
-      typeof parsed !== "object" ||
-      parsed === null ||
-      Array.isArray(parsed) ||
-      Object.keys(parsed).some((key) => !ATTESTATION_FIELDS.has(key)) ||
-      typeof parsed.issuedAt !== "number" ||
-      typeof parsed.expiresAt !== "number" ||
-      typeof parsed.nonce !== "string" ||
-      typeof parsed.signature !== "string"
-    ) {
-      return undefined;
-    }
-    return parsed as ServerAttestation;
-  } catch {
-    return undefined;
-  }
-};
 
 export const createTtsSourceAttestationHeaderValue = async (
   source: TtsAiCostSource,
@@ -103,7 +71,7 @@ export const resolveTtsAiCostSource = async (
     return "unknown";
   }
   const valid = await verifyServerAttestation({
-    attestation: parseAttestation(attestationValue),
+    attestation: parseServerAttestationHeader(attestationValue),
     scope: TTS_AI_COST_SOURCE_ATTESTATION_SCOPE,
     payload: getTtsSourceAttestationPayload(sourceValue),
     secret:

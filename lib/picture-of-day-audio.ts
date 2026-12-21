@@ -1,3 +1,4 @@
+import { signTtsRequest } from "@/lib/tts-request-attestation";
 import { randomUUID } from "node:crypto";
 import { anyApi } from "convex/server";
 import { fetchMutation, fetchQuery } from "convex/nextjs";
@@ -289,6 +290,7 @@ const generatePictureOfDayAudioRecord = async ({
       { text: spokenText, provider: "edge" },
       {
         apiBaseUrl: baseUrl,
+        signRequest: signTtsRequest,
         headers: await getTrustedTtsGenerationHeaders(
           baseUrl,
           "picture_of_day",

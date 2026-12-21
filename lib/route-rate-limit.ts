@@ -47,6 +47,7 @@ type RouteQuotaOptions = {
   windowMs: number;
   label: string;
   signal?: AbortSignal;
+  timeoutMs?: number;
 };
 
 export const enforceRouteQuota = async ({
@@ -56,6 +57,7 @@ export const enforceRouteQuota = async ({
   windowMs,
   label,
   signal,
+  timeoutMs = 0,
 }: RouteQuotaOptions): Promise<NextResponse | null> => {
   let quota;
   try {
@@ -67,21 +69,30 @@ export const enforceRouteQuota = async ({
       limit,
       windowMs,
     });
-    quota = await (signal
+    quota = await (signal || timeoutMs > 0
       ? fetchConvexMutationWithTimeout(
           anyApi.rateLimits.consumeRouteQuota,
           quotaArgs,
           {
             signal,
-            timeoutMs: 0,
+            timeoutMs,
             message: "Route quota check timed out",
           },
         )
       : fetchMutation(anyApi.rateLimits.consumeRouteQuota, quotaArgs));
+    if (
+      typeof quota?.allowed !== "boolean" ||
+      (!quota.allowed && !Number.isSafeInteger(quota.resetAt))
+    ) {
+      throw new Error("Invalid route quota response");
+    }
   } catch (error) {
-    console.error(`[route-quota] ${scope} quota check failed`, error);
+    if (req.signal.aborted) throw error;
+    console.error(`[route-quota] ${scope} quota check failed`);
     return NextResponse.json(
-      { error: `${label} is temporarily unavailable. Try again later.` },
+      {
+        error: `${label} is temporarily unavailable. Try again in 60 seconds.`,
+      },
       {
         status: 503,
         headers: { ...NO_CACHE_HEADERS, "Retry-After": "60" },
@@ -100,7 +111,7 @@ export const enforceRouteQuota = async ({
 
   return NextResponse.json(
     {
-      error: `${label} is being requested too often. Try again later.`,
+      error: `${label} is being requested too often. Try again in ${retryAfterSeconds} ${retryAfterSeconds === 1 ? "second" : "seconds"}.`,
     },
     {
       status: 429,

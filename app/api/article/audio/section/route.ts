@@ -9,11 +9,14 @@ import { resolveCanonicalArticleNarrationTrack } from "@/lib/article-section-aud
 import { fetchArticleByTitle, slugToTitle } from "@/convex/lib/wikipedia";
 import {
   createAudioCacheReadAttestation,
+  getTrustedTtsGenerationHeaders,
   createAudioCacheSaveAttestation,
   createAudioCacheUploadAttestation,
 } from "@/lib/tts-quota-bypass";
 import { getRequestAudioGenerationBaseUrl } from "@/lib/audio-generation-url";
-import { isLocalMode } from "@/lib/runtime-mode";
+import { enforceRouteQuota } from "@/lib/route-rate-limit";
+import { isLocalSpeechMode } from "@/lib/runtime-mode";
+import { signTtsRequest } from "@/lib/tts-request-attestation";
 import { generateTtsAudioWithMetadata } from "@/lib/tts-client";
 import { resolveTtsProviderAccess } from "@/lib/tts-access-policy";
 import {
@@ -77,7 +80,7 @@ const recordInteractiveCacheReadAfterResponse = (
 const getCanonicalArticle = async (
   slug: string,
 ): Promise<StoredArticle | null> => {
-  if (isLocalMode()) {
+  if (isLocalSpeechMode()) {
     return await fetchArticleByTitle(slugToTitle(slug));
   }
   return (await fetchQuery(anyApi.articles.getBySlug, {
@@ -89,7 +92,7 @@ const getSession = async (): Promise<{
   userId: string | null;
   convexToken?: string;
 }> => {
-  if (isLocalMode()) return { userId: null };
+  if (isLocalSpeechMode()) return { userId: null };
 
   try {
     const session = await auth();
@@ -102,34 +105,13 @@ const getSession = async (): Promise<{
       ...(convexToken ? { convexToken } : {}),
     };
   } catch (error) {
+    if (error instanceof DOMException && error.name === "AbortError")
+      throw error;
     console.warn(
       "[/api/article/audio/section] authentication unavailable; using Edge",
-      error instanceof Error ? error.message : "Unknown authentication error",
     );
     return { userId: null };
   }
-};
-
-const getForwardedTtsHeaders = (req: NextRequest): Record<string, string> => {
-  const headers: Record<string, string> = {};
-  for (const name of [
-    "authorization",
-    "cookie",
-    "cf-connecting-ip",
-    "user-agent",
-    "x-forwarded-for",
-    "x-real-ip",
-    "x-vercel-forwarded-for",
-  ]) {
-    const value = req.headers.get(name);
-    if (value) headers[name] = value;
-  }
-
-  const protectionBypass = process.env.VERCEL_AUTOMATION_BYPASS_SECRET?.trim();
-  if (protectionBypass) {
-    headers["x-vercel-protection-bypass"] = protectionBypass;
-  }
-  return headers;
 };
 
 const fetchWithTimeout = async (
@@ -338,7 +320,7 @@ export const POST = async (req: NextRequest) => {
     const providerAccess = resolveTtsProviderAccess({
       audience: session.userId ? "authenticated" : "public",
       requestedProvider,
-      localMode: isLocalMode(),
+      localMode: isLocalSpeechMode(),
     });
     const expectedMetadata = getTtsMetadata(
       getTtsProfile(providerAccess.provider),
@@ -369,9 +351,15 @@ export const POST = async (req: NextRequest) => {
         const url = cached.urls[track.sectionKey];
         if (
           url &&
-          doesTtsMetadataMatch(cached.metadata[track.sectionKey], expectedMetadata)
+          doesTtsMetadataMatch(
+            cached.metadata[track.sectionKey],
+            expectedMetadata,
+          )
         ) {
-          const cachedBlob = await fetchCachedAudioBlob(url, expectedMetadata.provider);
+          const cachedBlob = await fetchCachedAudioBlob(
+            url,
+            expectedMetadata.provider,
+          );
           if (cachedBlob) {
             const cachedDurationSeconds = cached.durations?.[track.sectionKey];
             recordInteractiveCacheReadAfterResponse({
@@ -393,9 +381,9 @@ export const POST = async (req: NextRequest) => {
           }
         }
       } catch (error) {
+        if (req.signal.aborted) throw error;
         console.warn(
-          "[article-audio-cache] Failed to read canonical section audio:",
-          error,
+          "[article-audio-cache] Failed to read canonical section audio.",
         );
       }
       recordInteractiveCacheReadAfterResponse({
@@ -407,12 +395,32 @@ export const POST = async (req: NextRequest) => {
     }
 
     req.signal.throwIfAborted();
+    if (!isLocalSpeechMode()) {
+      const limited = await enforceRouteQuota({
+        req,
+        scope: "article-section-audio",
+        label: "New section audio",
+        limit: 120,
+        windowMs: 10 * 60_000,
+        signal: req.signal,
+        timeoutMs: 5_000,
+      });
+      if (limited) return limited;
+    }
+
+    const apiBaseUrl = getRequestAudioGenerationBaseUrl(req.url);
     const generated = await generateTtsAudioWithMetadata(
       { text: track.text, provider: providerAccess.provider },
       {
-        apiBaseUrl: getRequestAudioGenerationBaseUrl(req.url),
-        headers: getForwardedTtsHeaders(req),
+        apiBaseUrl,
+        signRequest: signTtsRequest,
         signal: req.signal,
+        headers: isLocalSpeechMode()
+          ? undefined
+          : await getTrustedTtsGenerationHeaders(
+              apiBaseUrl,
+              "interactive_article",
+            ),
       },
     );
     req.signal.throwIfAborted();
@@ -432,9 +440,10 @@ export const POST = async (req: NextRequest) => {
             expectedExistingLedgerAssetKey,
           });
         } catch (error) {
+          if (error instanceof DOMException && error.name === "AbortError")
+            return;
           console.warn(
-            "[article-audio-cache] Failed to persist canonical section audio:",
-            error,
+            "[article-audio-cache] Failed to persist canonical section audio.",
           );
         }
       });

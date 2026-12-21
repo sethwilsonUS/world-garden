@@ -8,11 +8,13 @@ Next.js invokes the same generator via python -m _python.tts.
 """
 
 import asyncio
+import hmac
 import json
 import logging
 import os
 import socket
 import sys
+import time
 from http.server import BaseHTTPRequestHandler
 from pathlib import Path
 
@@ -176,6 +178,73 @@ def _audio_headers(audio: bytes) -> dict[str, str]:
     }
 
 
+def _is_local_speech() -> bool:
+    return (
+        os.getenv("LOCAL_MODE") == "true"
+        and not os.getenv("VERCEL")
+        and not os.getenv("VERCEL_ENV")
+    )
+
+
+def _verified_speech(path: str, headers, raw: bytes) -> bool:
+    """Verify the exact wire body against lib/tts-request-attestation.ts."""
+    secret = os.getenv("TTS_QUOTA_BYPASS_SECRET", "").strip()
+    proof = headers.get("X-Curio-TTS-Request", "")
+    host = headers.get("Host", "").lower()
+    if (
+        not secret
+        or not host
+        or not proof
+        or len(proof) > 1000
+        or path not in ("/api/tts/edge", "/_python/tts.py")
+    ):
+        return False
+    try:
+        data = json.loads(proof)
+        if not isinstance(data, dict) or set(data) != {
+            "issuedAt",
+            "expiresAt",
+            "nonce",
+            "signature",
+        }:
+            return False
+        issued = data["issuedAt"]
+        expires = data["expiresAt"]
+        nonce = data["nonce"]
+        signature = data["signature"]
+        now = int(time.time() * 1000)
+        if (
+            type(issued) is not int
+            or type(expires) is not int
+            or not 0 < expires - issued <= 300_000
+            or issued > now + 30_000
+            or expires <= now
+            or not isinstance(nonce, str)
+            or not 0 < len(nonce) <= 200
+            or not isinstance(signature, str)
+            or len(signature) != 64
+            or not signature.isascii()
+        ):
+            return False
+        # Vercel rewrites the public Edge endpoint to the Python file.
+        url = f"https://{host}/api/tts/edge"
+        payload = [
+            "POST",
+            url,
+            raw.decode("utf-8"),
+            headers.get("X-Curio-AI-Cost-Source"),
+        ]
+        message = json.dumps(
+            [1, "tts:generate", issued, expires, nonce, payload],
+            ensure_ascii=False,
+            separators=(",", ":"),
+        ).encode()
+        expected = hmac.digest(secret.encode(), message, "sha256").hex()
+        return hmac.compare_digest(expected, signature)
+    except (ValueError, RecursionError):
+        return False
+
+
 class handler(BaseHTTPRequestHandler):
     def do_POST(self):
         try:
@@ -185,6 +254,11 @@ class handler(BaseHTTPRequestHandler):
             raw = self.rfile.read(length)
             if len(raw) != length:
                 raise ValueError("Incomplete request")
+            if not _is_local_speech() and not _verified_speech(
+                self.path, self.headers, raw
+            ):
+                self._json(403, {"error": "A verified speech request is required."})
+                return
             body = json.loads(raw)
         except (ValueError, RecursionError):
             self._json(400, {"error": "Invalid JSON body"})
@@ -226,6 +300,7 @@ class handler(BaseHTTPRequestHandler):
         payload = json.dumps(data).encode()
         self.send_response(status)
         self.send_header("Content-Type", "application/json")
+        self.send_header("Cache-Control", "no-store")
         self.send_header("Content-Length", str(len(payload)))
         self.end_headers()
         self.wfile.write(payload)

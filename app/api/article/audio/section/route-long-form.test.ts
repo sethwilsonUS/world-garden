@@ -10,6 +10,11 @@ const fetchMutation = vi.hoisted(() => vi.fn());
 const fetchQuery = vi.hoisted(() => vi.fn());
 const tasks = vi.hoisted(() => [] as Promise<unknown>[]);
 vi.mock("convex/nextjs", () => ({ fetchQuery, fetchMutation }));
+vi.mock("convex/browser", () => ({
+  ConvexHttpClient: class {
+    mutation = fetchMutation;
+  },
+}));
 vi.mock("@clerk/nextjs/server", () => ({
   auth: async () => ({ userId: null }),
 }));
@@ -29,6 +34,7 @@ it("keeps other sections playable and never stores a partial replacement for an 
   vi.stubEnv("LOCAL_MODE", "false");
   vi.stubEnv("NEXT_PUBLIC_LOCAL_MODE", "false");
   vi.stubEnv("AI_COST_LEDGER_MODE", "off");
+  vi.stubEnv("NEXT_PUBLIC_CONVEX_URL", "https://test.convex.cloud");
   vi.stubEnv("TTS_QUOTA_BYPASS_SECRET", "test-only");
   vi.stubEnv("TTS_MAX_WORDS_PER_REQUEST", "1");
   vi.stubEnv("NEXT_PUBLIC_TTS_CHUNK_CONCURRENCY", "1");
