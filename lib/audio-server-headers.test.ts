@@ -5,9 +5,7 @@ import {
   createAudioCacheUploadAttestation,
   getEdgeTtsGenerationHeaders,
   getTrustedTtsGenerationHeaders,
-  getTtsQuotaBypassHeaders,
-  TTS_QUOTA_BYPASS_HEADER,
-} from "./tts-quota-bypass";
+} from "./audio-server-headers";
 import {
   AUDIO_CACHE_READ_ATTESTATION_SCOPE,
   AUDIO_CACHE_SAVE_ATTESTATION_SCOPE,
@@ -17,49 +15,22 @@ import {
   buildAudioCacheUploadAttestationPayload,
 } from "./audio-cache-attestation";
 import { verifyServerAttestation } from "./server-attestation";
-import { verifyTtsQuotaBypassHeaderValue } from "./tts-quota-bypass-attestation";
 import {
   resolveTtsAiCostSource,
   TTS_AI_COST_SOURCE_ATTESTATION_HEADER,
   TTS_AI_COST_SOURCE_HEADER,
 } from "./tts-source-attestation";
 
-describe("getTtsQuotaBypassHeaders", () => {
+describe("trusted speech headers", () => {
   afterEach(() => {
     delete process.env.TTS_QUOTA_BYPASS_SECRET;
     delete process.env.VERCEL_AUTOMATION_BYPASS_SECRET;
-  });
-
-  it("returns no headers when no trusted secret is configured", async () => {
-    await expect(
-      getTtsQuotaBypassHeaders("https://curiogarden.org"),
-    ).resolves.toBeUndefined();
-  });
-
-  it("returns a short-lived bypass attestation when configured", async () => {
-    process.env.TTS_QUOTA_BYPASS_SECRET = "internal-secret";
-    process.env.VERCEL_AUTOMATION_BYPASS_SECRET = "preview-secret";
-
-    const headers = await getTtsQuotaBypassHeaders("https://curiogarden.org");
-    const headerValue = headers?.[TTS_QUOTA_BYPASS_HEADER];
-
-    expect(headerValue).toBeTypeOf("string");
-    expect(headerValue).not.toContain("internal-secret");
-    expect(headers?.["x-vercel-protection-bypass"]).toBe("preview-secret");
-    await expect(
-      verifyTtsQuotaBypassHeaderValue(headerValue, {
-        secret: "internal-secret",
-      }),
-    ).resolves.toBe(true);
   });
 
   it("does not attach trusted headers to an untrusted destination", async () => {
     process.env.TTS_QUOTA_BYPASS_SECRET = "internal-secret";
     process.env.VERCEL_AUTOMATION_BYPASS_SECRET = "preview-secret";
 
-    await expect(
-      getTtsQuotaBypassHeaders("https://attacker.example"),
-    ).rejects.toThrow("untrusted origin");
     await expect(
       getTrustedTtsGenerationHeaders(
         "https://attacker.example",
@@ -80,7 +51,7 @@ describe("getTtsQuotaBypassHeaders", () => {
     });
   });
 
-  it("attests a bounded source without granting Edge generation quota authority", async () => {
+  it("attests the source separately from authorization", async () => {
     process.env.TTS_QUOTA_BYPASS_SECRET = "internal-secret";
     process.env.VERCEL_AUTOMATION_BYPASS_SECRET = "preview-secret";
 
@@ -93,7 +64,6 @@ describe("getTtsQuotaBypassHeaders", () => {
       "x-vercel-protection-bypass": "preview-secret",
       [TTS_AI_COST_SOURCE_HEADER]: "featured_podcast",
     });
-    expect(headers).not.toHaveProperty(TTS_QUOTA_BYPASS_HEADER);
     expect(headers?.[TTS_AI_COST_SOURCE_ATTESTATION_HEADER]).toBeTypeOf(
       "string",
     );
@@ -102,27 +72,6 @@ describe("getTtsQuotaBypassHeaders", () => {
         secret: "internal-secret",
       }),
     ).resolves.toBe("featured_podcast");
-  });
-
-  it("adds quota authority when a trusted OpenAI background job requests it", async () => {
-    process.env.TTS_QUOTA_BYPASS_SECRET = "internal-secret";
-
-    const headers = await getTrustedTtsGenerationHeaders(
-      "https://curiogarden.org",
-      "trending_podcast",
-      { bypassOpenAiQuota: true },
-    );
-
-    await expect(
-      verifyTtsQuotaBypassHeaderValue(headers[TTS_QUOTA_BYPASS_HEADER], {
-        secret: "internal-secret",
-      }),
-    ).resolves.toBe(true);
-    await expect(
-      resolveTtsAiCostSource(new Headers(headers), {
-        secret: "internal-secret",
-      }),
-    ).resolves.toBe("trending_podcast");
   });
 
   it("fails open to an untrusted source claim when source signing is unavailable", async () => {

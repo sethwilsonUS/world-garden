@@ -7,7 +7,11 @@ import {
   verifyServerAttestation,
   requireServerAttestationSecret,
 } from "./server-attestation";
-import type { TtsRequest } from "./tts-contract";
+import {
+  ArticleNarrationChangedError,
+  narrationClaims,
+  type TtsRequest,
+} from "./tts-contract";
 import { TTS_AI_COST_SOURCE_HEADER } from "./tts-source-attestation";
 
 const REQUEST_HEADER = "X-Curio-TTS-Request";
@@ -74,7 +78,23 @@ export const readTtsRequest = async (
   }
   try {
     const body = JSON.parse(raw) as TtsRequest;
-    if (typeof body?.text === "string") return { body };
+    if (typeof body?.text === "string") {
+      // Trending needs explicit agreement on every field, even if the
+      // independent cost attribution proof is missing or invalid.
+      const strict =
+        req.headers.get(TTS_AI_COST_SOURCE_HEADER) === "trending_podcast";
+      if (
+        ((strict || "provider" in body) &&
+          body.provider !== narrationClaims.provider) ||
+        ((strict || "voiceId" in body) &&
+          body.voiceId !== narrationClaims.voiceId) ||
+        ((strict || "expectedTtsCacheKey" in body) &&
+          body.expectedTtsCacheKey !== narrationClaims.expectedTtsCacheKey)
+      ) {
+        return requestError(409, new ArticleNarrationChangedError().message);
+      }
+      return { body };
+    }
   } catch (error) {
     // Never echo private text or JSON parser diagnostics.
     if (!(error instanceof SyntaxError)) throw error;

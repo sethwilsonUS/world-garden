@@ -29,7 +29,7 @@ vi.mock("@/convex/lib/storageUpload", () => ({
 vi.mock("@/lib/tts-client", () => ({
   generateTtsAudioWithMetadata: mocks.generateTtsAudioWithMetadata,
 }));
-vi.mock("@/lib/tts-quota-bypass", () => ({
+vi.mock("@/lib/audio-server-headers", () => ({
   createAudioCacheReadAttestation: mocks.createAudioCacheReadAttestation,
   createAudioCacheSaveAttestation: mocks.createAudioCacheSaveAttestation,
   createAudioCacheUploadAttestation: mocks.createAudioCacheUploadAttestation,

@@ -62,7 +62,7 @@ vi.mock("@/lib/audio-cache-ledger", () => ({
     mocks.recordAudioCacheWriteFailureBestEffort,
 }));
 
-vi.mock("@/lib/tts-quota-bypass", () => ({
+vi.mock("@/lib/audio-server-headers", () => ({
   createAudioCacheReadAttestation: mocks.createAudioCacheReadAttestation,
   createAudioCacheSaveAttestation: mocks.createAudioCacheSaveAttestation,
   createAudioCacheUploadAttestation: mocks.createAudioCacheUploadAttestation,

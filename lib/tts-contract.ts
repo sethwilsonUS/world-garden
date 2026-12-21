@@ -1,4 +1,4 @@
-import type { TtsProvider } from "./tts-profile";
+import { ARIA_TTS_METADATA as aria, type TtsProvider } from "./tts-profile";
 
 export const TTS_API_ROUTE = "/api/tts";
 export const TTS_MIN_TEXT_LENGTH = 1;
@@ -9,6 +9,21 @@ export const DEFAULT_TTS_MAX_CHARACTERS_PER_REQUEST = 4_096;
 // This is the current backend default. Treat it as contract metadata rather
 // than a frontend engine choice.
 export const CURRENT_TTS_DEFAULT_VOICE = "marin";
+
+export class ArticleNarrationChangedError extends Error {
+  constructor() {
+    super("The narrator changed. Refresh the page to listen.");
+    this.name = "ArticleNarrationChangedError";
+  }
+}
+
+// These fields assert the version expected by the caller. They never select
+// a different voice, even when an old tab supplies its former preferences.
+export const narrationClaims = {
+  provider: aria.provider,
+  voiceId: aria.voiceId,
+  expectedTtsCacheKey: aria.ttsCacheKey,
+} as const;
 
 export class TtsTimeoutError extends Error {
   constructor() {

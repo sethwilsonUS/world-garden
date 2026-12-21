@@ -13,10 +13,7 @@ import {
   getLocalEdgeTtsTimeoutMs,
   getServerTtsMaxWordsPerRequest,
 } from "@/lib/tts-contract";
-import {
-  buildTtsMetadataHeaders,
-  DEFAULT_EDGE_TTS_VOICE,
-} from "@/lib/tts-profile";
+import { buildTtsMetadataHeaders } from "@/lib/tts-profile";
 
 const PYTHON_PATH =
   process.env.EDGE_TTS_PYTHON_PATH ??
@@ -60,13 +57,6 @@ export const POST = async (req: NextRequest) => {
     text.split(/\s+/).length > getServerTtsMaxWordsPerRequest()
   ) {
     return NextResponse.json({ error: "Invalid speech text" }, { status: 400 });
-  }
-
-  if (body.voiceId !== undefined && body.voiceId !== DEFAULT_EDGE_TTS_VOICE) {
-    return NextResponse.json(
-      { error: "The narrator changed. Refresh the page to listen." },
-      { status: 409 },
-    );
   }
 
   const deadline = createRequestDeadline(

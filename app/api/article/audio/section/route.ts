@@ -15,7 +15,7 @@ import {
   getTrustedTtsGenerationHeaders,
   createAudioCacheSaveAttestation,
   createAudioCacheUploadAttestation,
-} from "@/lib/tts-quota-bypass";
+} from "@/lib/audio-server-headers";
 import { getRequestAudioGenerationBaseUrl } from "@/lib/audio-generation-url";
 import { enforceRouteQuota } from "@/lib/route-rate-limit";
 import { isLocalSpeechMode } from "@/lib/runtime-mode";

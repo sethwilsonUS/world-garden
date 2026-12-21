@@ -28,7 +28,7 @@ import {
   createAudioCacheSaveAttestation,
   createAudioCacheUploadAttestation,
   getTrustedTtsGenerationHeaders,
-} from "@/lib/tts-quota-bypass";
+} from "@/lib/audio-server-headers";
 import {
   buildArticleNarrationHash,
   buildArticleNarrationTracks,

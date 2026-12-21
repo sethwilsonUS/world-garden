@@ -158,6 +158,8 @@ export const getEdgeTtsProfile = (voiceId?: string): TtsProfile => {
   });
 };
 
+export const ARIA_TTS_METADATA = getEdgeTtsProfile(DEFAULT_EDGE_TTS_VOICE);
+
 export function isTtsMetadataValid(
   metadata: Partial<TtsMetadata> | null | undefined,
 ): metadata is TtsMetadata {
@@ -296,7 +298,6 @@ export const parseTtsMetadataFromHeaders = (
 
 export const buildTtsMetadataHeaders = (
   metadata: TtsMetadata,
-  options?: { fallback?: boolean; fallbackReason?: TtsFallbackReason },
 ): Record<string, string> => ({
   "X-Curio-TTS-Provider": metadata.provider,
   "X-Curio-TTS-Model": metadata.model,
@@ -304,10 +305,6 @@ export const buildTtsMetadataHeaders = (
   "X-Curio-TTS-Prompt-Version": metadata.promptVersion,
   "X-Curio-TTS-Norm-Version": metadata.ttsNormVersion,
   "X-Curio-TTS-Cache-Key": metadata.ttsCacheKey,
-  "X-Curio-TTS-Fallback": options?.fallback ? "true" : "false",
-  ...(options?.fallbackReason
-    ? { "X-Curio-TTS-Fallback-Reason": options.fallbackReason }
-    : {}),
 });
 
 export const isTtsFallbackEnabled = (): boolean =>

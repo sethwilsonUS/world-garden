@@ -15,7 +15,7 @@ import {
 import {
   getEdgeTtsGenerationHeaders,
   getTrustedTtsGenerationHeaders,
-} from "../../lib/tts-quota-bypass";
+} from "../../lib/audio-server-headers";
 import type { TtsAiCostSource } from "../../lib/tts-source-attestation";
 import {
   buildArticleNarrationHash,

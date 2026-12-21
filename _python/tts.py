@@ -43,6 +43,11 @@ AUDIO_HEADERS = {
     "X-Curio-TTS-Norm-Version": "ttsNorm:3",
     "X-Curio-TTS-Cache-Key": f"tts:edge:edge-tts:{DEFAULT_VOICE}:edge-default:ttsNorm:3",
 }
+NARRATION_CLAIMS = {
+    "provider": AUDIO_HEADERS["X-Curio-TTS-Provider"],
+    "voiceId": DEFAULT_VOICE,
+    "expectedTtsCacheKey": AUDIO_HEADERS["X-Curio-TTS-Cache-Key"],
+}
 MAX_CODE_UNITS = 4096
 MAX_BODY_BYTES = 32 * 1024  # Room for JSON including six-byte Unicode escapes.
 DEFAULT_MAX_WORDS_PER_REQUEST = 800
@@ -272,7 +277,11 @@ class handler(BaseHTTPRequestHandler):
         except (TypeError, ValueError) as exc:
             self._json(400, {"error": str(exc)})
             return
-        if body.get("voiceId", DEFAULT_VOICE) != DEFAULT_VOICE:
+        strict = self.headers.get("X-Curio-AI-Cost-Source") == "trending_podcast"
+        if any(
+            (strict or key in body) and body.get(key) != value
+            for key, value in NARRATION_CLAIMS.items()
+        ):
             self._json(
                 409, {"error": "The narrator changed. Refresh the page to listen."}
             )

@@ -12,7 +12,7 @@ import {
 } from "@/lib/featured-article";
 import { getTodayWikipediaData } from "@/lib/today-snapshot";
 import { generateTtsAudioWithMetadata } from "@/lib/tts-client";
-import { getTrustedTtsGenerationHeaders } from "@/lib/tts-quota-bypass";
+import { getTrustedTtsGenerationHeaders } from "@/lib/audio-server-headers";
 import { uploadBlobToConvexStorage } from "@/convex/lib/storageUpload";
 import {
   createPublicAudioWriteAttestation,

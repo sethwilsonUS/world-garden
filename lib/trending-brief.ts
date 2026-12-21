@@ -29,7 +29,7 @@ import {
   type TrendingOpenAIClient,
 } from "@/lib/trending-brief-openai";
 import { generateTtsAudioWithMetadata } from "@/lib/tts-client";
-import { getTrustedTtsGenerationHeaders } from "@/lib/tts-quota-bypass";
+import { getTrustedTtsGenerationHeaders } from "@/lib/audio-server-headers";
 import type { TtsMetadata } from "@/lib/tts-profile";
 import {
   TRENDING_EPISODE_ARTWORK_VERSION,
