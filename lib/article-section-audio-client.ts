@@ -11,6 +11,7 @@ import {
 } from "./tts-profile";
 import {
   generateTtsAudioUrlWithMetadata,
+  readTtsError,
   type TtsAudioUrlResult,
 } from "./tts-client";
 
@@ -64,14 +65,7 @@ export const generateArticleSectionAudioUrlWithMetadata = async (
         signal: deadline.signal,
       });
 
-      if (!response.ok) {
-        const body = await response.json().catch(() => null);
-        throw new Error(
-          typeof body?.error === "string" && body.error.trim()
-            ? body.error
-            : "Audio is unavailable. Please try again.",
-        );
-      }
+      if (!response.ok) throw await readTtsError(response);
 
       const audio = new Uint8Array(await response.arrayBuffer());
       deadline.signal.throwIfAborted();

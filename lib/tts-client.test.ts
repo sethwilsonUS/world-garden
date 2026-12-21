@@ -681,14 +681,19 @@ describe("tts-client", () => {
     expect(fetch).toHaveBeenCalledOnce();
   });
 
-  it("keeps upstream HTML out of reader error messages", async () => {
-    vi.mocked(fetch).mockResolvedValueOnce(
-      new Response("<html>Bad gateway</html>", {
-        status: 502,
-      }),
-    );
-    await expect(
-      generateTtsAudio({ text: "Please read.", provider: "edge" }),
-    ).rejects.toThrow(/^Audio is unavailable. Please try again[.]$/);
-  });
+  it.each([
+    ["HTML", new Response("<html>Bad gateway</html>", { status: 502 })],
+    [
+      "invalid JSON",
+      Response.json({ error: { message: "private" } }, { status: 502 }),
+    ],
+  ] as const)(
+    "keeps upstream %s out of reader error messages",
+    async (_, response) => {
+      vi.mocked(fetch).mockResolvedValueOnce(response);
+      await expect(
+        generateTtsAudio({ text: "Please read.", provider: "edge" }),
+      ).rejects.toThrow(/^Audio is unavailable. Please try again[.]$/);
+    },
+  );
 });
