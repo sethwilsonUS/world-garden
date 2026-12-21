@@ -3,7 +3,7 @@ import type { TtsProvider } from "./tts-profile";
 export const TTS_API_ROUTE = "/api/tts";
 export const TTS_MIN_TEXT_LENGTH = 1;
 export const DEFAULT_TTS_MAX_WORDS_PER_REQUEST = 800;
-/** OpenAI speech input limit, measured with JavaScript `String.length`. */
+/** Speech request limit in UTF-16 code units, matching Python. */
 export const DEFAULT_TTS_MAX_CHARACTERS_PER_REQUEST = 4_096;
 
 // This is the current backend default. Treat it as contract metadata rather

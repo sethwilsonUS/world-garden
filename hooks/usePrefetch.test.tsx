@@ -12,11 +12,8 @@ import { useArticleAudioController } from "./useArticleAudioController";
 import { createTestSection } from "@/lib/test-section-narration";
 import { ArticleLink } from "@/components/ArticleLink";
 import { DataContext, type DataContextValue } from "@/lib/data-context";
-import {
-  buildTtsMetadataHeaders,
-  getTtsMetadata,
-  getTtsProfile,
-} from "@/lib/tts-profile";
+import { getTtsMetadata, getTtsProfile } from "@/lib/tts-profile";
+import { edgeSpeechHeaders } from "@/test-utils/edge-tts-audio";
 
 Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
 
@@ -26,12 +23,7 @@ const sample = readFileSync(
 const metadata = getTtsMetadata(getTtsProfile("edge"));
 const cacheMiss = { urls: {}, metadata: {}, durations: {}, byteLengths: {} };
 const respondWithAudio = async () =>
-  new Response(sample, {
-    headers: {
-      "Content-Type": "audio/mpeg",
-      ...buildTtsMetadataHeaders(metadata),
-    },
-  });
+  new Response(sample, { headers: edgeSpeechHeaders(sample.byteLength) });
 
 const { query, sectionCache } = vi.hoisted(() => ({
   query: vi.fn(),

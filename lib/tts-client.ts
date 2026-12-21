@@ -1,16 +1,18 @@
 import { normalizeTtsText } from "./tts-normalize";
 import { createRequestDeadline, runWithAbortSignal } from "./request-deadline";
+import { readEdgeTtsAudio } from "./edge-tts-audio";
 import { concatenateMp3Blobs } from "./audio-metadata";
 import {
   DEFAULT_TTS_MAX_CHARACTERS_PER_REQUEST,
   TTS_API_ROUTE,
   TTS_MIN_TEXT_LENGTH,
   getClientTtsMaxWordsPerRequest,
+  getServerTtsMaxWordsPerRequest,
   type TtsGenerationRequest,
 } from "./tts-contract";
 import {
-  getTtsMetadata,
   getTtsProfile,
+  isTtsMetadataValid,
   parseTtsFallbackReason,
   parseTtsMetadataFromHeaders,
   type TtsMetadata,
@@ -47,9 +49,6 @@ export type TtsAudioUrlResult = {
   fallbackReason?: TtsFallbackReason;
 };
 
-const getErrorMessage = (error: unknown): string =>
-  error instanceof Error ? error.message : "Unknown error";
-
 const DEFAULT_TTS_CLIENT_TIMEOUT_MS = 65_000;
 const DEFAULT_TTS_CHUNK_CONCURRENCY = 2;
 
@@ -67,154 +66,73 @@ const getClientTtsChunkConcurrency = (): number =>
   parsePositiveInt(process.env.NEXT_PUBLIC_TTS_CHUNK_CONCURRENCY) ??
   DEFAULT_TTS_CHUNK_CONCURRENCY;
 
-const countWords = (text: string): number =>
-  text.split(/\s+/).filter(Boolean).length;
-
 const resolveTtsApiRoute = (apiBaseUrl?: string): string =>
   apiBaseUrl ? new URL(TTS_API_ROUTE, apiBaseUrl).toString() : TTS_API_ROUTE;
 
-const splitIntoParagraphs = (text: string): string[] =>
-  text
-    .split(/\n\s*\n+/)
-    .map((part) => part.trim())
-    .filter(Boolean);
-
-const splitIntoSentences = (text: string): string[] => {
-  const matches = text.match(/[^.!?]+(?:[.!?]+|$)/g);
-  if (!matches) return [text.trim()].filter(Boolean);
-  return matches.map((part) => part.trim()).filter(Boolean);
-};
-
-const splitIntoWordChunks = (
-  text: string,
-  maxWords = getClientTtsMaxWordsPerRequest(),
-  maxCharacters = DEFAULT_TTS_MAX_CHARACTERS_PER_REQUEST,
-): string[] => {
-  const words = text.split(/\s+/).filter(Boolean);
-  const chunks: string[] = [];
-  let current = "";
-  let currentWords = 0;
-
-  const flushCurrent = () => {
-    if (!current) return;
-    chunks.push(current);
-    current = "";
-    currentWords = 0;
-  };
-
-  for (const word of words) {
-    if (word.length > maxCharacters) {
-      flushCurrent();
-      for (let index = 0; index < word.length; index += maxCharacters) {
-        chunks.push(word.slice(index, index + maxCharacters));
-      }
-      continue;
-    }
-
-    const combinedLength = current
-      ? current.length + 1 + word.length
-      : word.length;
-    if (
-      current &&
-      (currentWords + 1 > maxWords || combinedLength > maxCharacters)
-    ) {
-      flushCurrent();
-    }
-
-    current = current ? `${current} ${word}` : word;
-    currentWords += 1;
-  }
-
-  flushCurrent();
-
-  return chunks;
-};
-
-const packSegments = (
-  segments: string[],
-  maxWords = getClientTtsMaxWordsPerRequest(),
-): string[] => {
-  const chunks: string[] = [];
-  let current = "";
-  let currentWords = 0;
-
-  for (const segment of segments) {
-    const trimmed = segment.trim();
-    if (!trimmed) continue;
-
-    const words = countWords(trimmed);
-    if (words > maxWords) {
-      throw new Error("Segment exceeded TTS chunk limit during packing");
-    }
-
-    const combinedLength = current
-      ? current.length + 1 + trimmed.length
-      : trimmed.length;
-    if (
-      currentWords > 0 &&
-      (currentWords + words > maxWords ||
-        combinedLength > DEFAULT_TTS_MAX_CHARACTERS_PER_REQUEST)
-    ) {
-      chunks.push(current);
-      current = trimmed;
-      currentWords = words;
-      continue;
-    }
-
-    current = current ? `${current} ${trimmed}` : trimmed;
-    currentWords += words;
-  }
-
-  if (current) chunks.push(current);
-
-  return chunks;
-};
-
-const splitLongParagraph = (
-  paragraph: string,
-  maxWords = getClientTtsMaxWordsPerRequest(),
-): string[] => {
-  if (
-    countWords(paragraph) <= maxWords &&
-    paragraph.length <= DEFAULT_TTS_MAX_CHARACTERS_PER_REQUEST
-  ) {
-    return [paragraph];
-  }
-
-  const sentences = splitIntoSentences(paragraph);
-  if (sentences.length > 1) {
-    return packSegments(
-      sentences.flatMap((sentence) =>
-        countWords(sentence) <= maxWords &&
-        sentence.length <= DEFAULT_TTS_MAX_CHARACTERS_PER_REQUEST
-          ? [sentence]
-          : splitIntoWordChunks(sentence, maxWords),
-      ),
-      maxWords,
-    );
-  }
-
-  return splitIntoWordChunks(paragraph, maxWords);
-};
+// edge-tts 7.4.2 splits XML-escaped UTF-8 at 4,096 bytes. Prefer our own
+// sentence breaks over a second turn for a single trailing word.
+const EDGE_TURN_BYTES = 4_096;
+const encoder = new TextEncoder();
+const edgeTurnBytes = (text: string) =>
+  encoder.encode(
+    text
+      .replaceAll("&", "&amp;")
+      .replaceAll("<", "&lt;")
+      .replaceAll(">", "&gt;"),
+  ).length;
 
 export const splitTtsTextIntoChunks = (
   text: string,
-  maxWords = getClientTtsMaxWordsPerRequest(),
+  maxWords = typeof window === "undefined"
+    ? getServerTtsMaxWordsPerRequest()
+    : getClientTtsMaxWordsPerRequest(),
 ): string[] => {
   const normalized = normalizeTtsText(text).trim();
-  if (!normalized) return [];
+  const limit = DEFAULT_TTS_MAX_CHARACTERS_PER_REQUEST;
+  const chunks: string[] = [];
+  let start = 0;
+  while (start < normalized.length) {
+    // Look one unit ahead so a word ending exactly on the limit still fits.
+    const candidate = normalized.slice(start, start + limit + 1);
+    const overTurnLimit = edgeTurnBytes(candidate) > EDGE_TURN_BYTES;
+    let bytes = 0;
+    let paragraphEnd = 0;
+    let sentenceEnd = 0;
+    let wordEnd = 0;
+    let words = 0;
+    for (const gap of candidate.matchAll(/\s+/g)) {
+      const word = candidate.slice(wordEnd, gap.index);
+      if (overTurnLimit) {
+        // Include the previous gap. Leave unbroken tokens to the library
+        // unless they also cross the app's hard UTF-16 limit.
+        bytes += edgeTurnBytes(word);
+        if (bytes > EDGE_TURN_BYTES && wordEnd > 0) break;
+      }
+      wordEnd = gap.index;
+      if (/\n\s*\n/.test(gap[0])) paragraphEnd = wordEnd;
+      if (/[.!?]["'”’)\]]*$/u.test(word)) sentenceEnd = wordEnd;
+      words++;
+      if (words === maxWords) break;
+    }
 
-  const paragraphs = splitIntoParagraphs(normalized);
-  if (paragraphs.length > 1) {
-    return packSegments(
-      paragraphs.flatMap((paragraph) =>
-        splitLongParagraph(paragraph, maxWords),
-      ),
-      maxWords,
-    );
+    if (
+      candidate.length <= limit &&
+      words < maxWords &&
+      (!overTurnLimit || !wordEnd)
+    ) {
+      chunks.push(candidate);
+      break;
+    }
+
+    // Cut only at whitespace unless a single token is too long. Slice the
+    // source directly so we never need to reconstruct punctuation or decimals.
+    let end = paragraphEnd || sentenceEnd || wordEnd || limit;
+    if ((candidate.codePointAt(end - 1) ?? 0) > 0xffff) end -= 1;
+    chunks.push(candidate.slice(0, end));
+    start += end;
+    while (start < normalized.length && /\s/.test(normalized[start])) start++;
   }
-
-  return splitLongParagraph(normalized, maxWords);
+  return chunks;
 };
 
 const fetchSingleTtsAudioWithMetadata = async (
@@ -232,7 +150,7 @@ const fetchSingleTtsAudioWithMetadata = async (
   const timeoutMs = getClientTtsTimeoutMs();
   const deadline = createRequestDeadline(
     timeoutMs,
-    `TTS request timed out after ${timeoutMs}ms`,
+    "Audio took too long to load. Please try again.",
     options?.signal,
   );
   try {
@@ -267,28 +185,32 @@ const fetchSingleTtsAudioWithMetadata = async (
           }
         }
 
-        const preview = bodyText.replace(/\s+/g, " ").trim().slice(0, 160);
-        throw new Error(
-          preview
-            ? `TTS request failed with ${resp.status} (${contentType}): ${preview}`
-            : `TTS request failed with ${resp.status} (${contentType})`,
-        );
+        throw new Error("Audio is unavailable. Please try again.");
       }
 
-      const blob = await resp.blob();
-      if (blob.size === 0) {
-        throw new Error("TTS returned an empty audio payload");
-      }
-
-      const headers = resp.headers ?? new Headers();
-      const metadata =
-        parseTtsMetadataFromHeaders(headers) ??
-        getTtsMetadata(getTtsProfile(provider, voiceId));
+      const headers = resp.headers;
       const usedFallback = headers.get("X-Curio-TTS-Fallback") === "true";
       const fallbackReason = parseTtsFallbackReason(
         headers.get("X-Curio-TTS-Fallback-Reason"),
       );
+      if (
+        provider === "edge" ||
+        headers.get("X-Curio-TTS-Provider") === "edge"
+      ) {
+        const { audio, metadata } = await readEdgeTtsAudio(resp);
+        return {
+          blob: new Blob([audio], { type: "audio/mpeg" }),
+          metadata,
+          usedFallback,
+          fallbackReason,
+        };
+      }
 
+      const metadata = parseTtsMetadataFromHeaders(headers);
+      const blob = await resp.blob();
+      if (!metadata || blob.size === 0) {
+        throw new Error("The recording was incomplete. Please try again.");
+      }
       return { blob, metadata, usedFallback, fallbackReason };
     });
   } finally {
@@ -303,31 +225,33 @@ const generateTtsAudioForChunks = async ({
   fallbackPolicy,
   expectedTtsCacheKey,
   options,
-  fallbackReason,
 }: {
   chunks: string[];
   voiceId?: string;
   provider: TtsProvider;
   fallbackPolicy?: TtsGenerationRequest["fallbackPolicy"];
-  expectedTtsCacheKey?: string;
+  expectedTtsCacheKey: string;
   options?: TtsClientOptions;
-  fallbackReason?: TtsFallbackReason;
 }): Promise<TtsAudioResult> => {
   const fetchChunkResults = async (): Promise<SingleTtsAudioResult[]> => {
     const results: SingleTtsAudioResult[] = new Array(chunks.length);
     const workerCount = Math.min(getClientTtsChunkConcurrency(), chunks.length);
     let nextIndex = 0;
+    const controller = new AbortController();
+    const parent = options?.signal;
+    parent?.throwIfAborted();
+    const cancel = () => controller.abort(parent?.reason);
+    parent?.addEventListener("abort", cancel, { once: true });
 
     const workers = Array.from({ length: workerCount }, async () => {
       while (nextIndex < chunks.length) {
-        options?.signal?.throwIfAborted();
+        controller.signal.throwIfAborted();
         const index = nextIndex;
         nextIndex += 1;
         const chunk = chunks[index];
-        if (!chunk) continue;
 
         try {
-          results[index] = await fetchSingleTtsAudioWithMetadata(
+          const result = await fetchSingleTtsAudioWithMetadata(
             {
               text: chunk,
               voiceId,
@@ -335,69 +259,61 @@ const generateTtsAudioForChunks = async ({
               fallbackPolicy,
               expectedTtsCacheKey,
             },
-            options,
+            { ...options, signal: controller.signal },
           );
+          const singleFallback =
+            chunks.length === 1 &&
+            provider === "openai" &&
+            fallbackPolicy !== "forbid" &&
+            result.usedFallback &&
+            result.metadata.provider === "edge";
+          if (
+            !singleFallback &&
+            (result.usedFallback ||
+              result.metadata.provider !== provider ||
+              result.metadata.ttsCacheKey !== expectedTtsCacheKey ||
+              !isTtsMetadataValid(result.metadata))
+          ) {
+            throw new Error(
+              "The narrator changed. Refresh the page to listen.",
+            );
+          }
+          results[index] = result;
         } catch (error) {
-          throw new Error(
-            `TTS chunk ${index + 1}/${chunks.length} failed (${countWords(chunk)} words): ${getErrorMessage(error)}`,
-          );
+          controller.abort(error);
+          throw error;
         }
       }
     });
 
-    await Promise.all(workers);
-    return results;
+    try {
+      await Promise.all(workers);
+      return results;
+    } finally {
+      parent?.removeEventListener("abort", cancel);
+    }
   };
 
   const results = await fetchChunkResults();
   options?.signal?.throwIfAborted();
-  let activeFallbackReason = fallbackReason;
-
-  let metadata: TtsMetadata | null = null;
-  for (const result of results) {
-    activeFallbackReason ??= result.fallbackReason;
-
-    if (
-      chunks.length > 1 &&
-      (result.usedFallback ||
-        (metadata && metadata.provider !== result.metadata.provider) ||
-        (provider && provider !== result.metadata.provider))
-    ) {
-      return generateTtsAudioForChunks({
-        chunks,
-        voiceId: result.metadata.voiceId,
-        provider: result.metadata.provider,
-        fallbackPolicy,
-        expectedTtsCacheKey: result.metadata.ttsCacheKey,
-        options,
-        fallbackReason: activeFallbackReason,
-      });
-    }
-
-    metadata = result.metadata;
+  if (
+    results.length !== chunks.length ||
+    results.findIndex((result) => !result) !== -1
+  ) {
+    throw new Error("The recording was incomplete. Please try again.");
+  }
+  if (results.length === 1) {
+    const { blob, metadata, fallbackReason } = results[0];
+    return { blob, metadata, ...(fallbackReason ? { fallbackReason } : {}) };
   }
 
-  if (!metadata) {
-    throw new Error("No audio was generated");
-  }
-
-  const audioChunks = results.map((result) => result.blob);
-
-  if (audioChunks.length === 1) {
-    return {
-      blob: audioChunks[0],
-      metadata,
-      ...(activeFallbackReason ? { fallbackReason: activeFallbackReason } : {}),
-    };
-  }
-
-  return {
-    blob: await concatenateMp3Blobs(audioChunks, {
-      stripId3Tags: "leading",
-    }),
-    metadata,
-    ...(activeFallbackReason ? { fallbackReason: activeFallbackReason } : {}),
-  };
+  const parts = results.map((result) => result.blob);
+  const blob =
+    provider === "edge"
+      ? new Blob(parts, { type: "audio/mpeg" })
+      : await concatenateMp3Blobs(parts, { stripId3Tags: "leading" });
+  options?.signal?.throwIfAborted();
+  return { blob, metadata: results[0].metadata };
 };
 
 export const generateTtsAudio = async (
