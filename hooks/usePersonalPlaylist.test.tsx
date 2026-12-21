@@ -126,7 +126,51 @@ describe("PersonalPlaylistProvider", () => {
   afterEach(() => {
     act(() => root.unmount());
     vi.useRealTimers();
+    vi.unstubAllEnvs();
     container.remove();
+  });
+
+  it("keeps Add to Playlist focused during a declined request and returns focus there on dismissal", async () => {
+    vi.stubEnv("NEXT_PUBLIC_LOCAL_MODE", "false");
+    const { PlaylistActionButton } =
+      await import("@/components/PlaylistActionButton");
+    const pending = Promise.withResolvers<never>();
+    mocks.addEpisode.mockReturnValueOnce(pending.promise);
+    await act(async () => {
+      root.render(
+        <PersonalPlaylistProvider>
+          <PlaylistActionButton slug="mars" title="Mars" variant="labeled" />
+        </PersonalPlaylistProvider>,
+      );
+    });
+    const add = container.querySelector<HTMLButtonElement>(
+      'button[aria-label^="Add to Playlist"]',
+    )!;
+    add.focus();
+    await act(async () => add.click());
+    expect(add.disabled).toBe(false);
+    expect(add.getAttribute("aria-disabled")).toBe("true");
+    expect(document.activeElement).toBe(add);
+    await act(async () => add.click());
+    expect(mocks.addEpisode).toHaveBeenCalledOnce();
+
+    const message = "Your Personal Playlist queue is full.";
+    await act(async () => {
+      pending.reject(new ConvexError(message));
+    });
+    expect(container.querySelector('[role="alert"]')?.textContent).toBe(
+      message,
+    );
+    expect(add.hasAttribute("aria-disabled")).toBe(false);
+    expect(document.activeElement).toBe(add);
+
+    const dismiss = container.querySelector<HTMLButtonElement>(
+      'button[aria-label="Dismiss playlist message"]',
+    )!;
+    dismiss.focus();
+    act(() => dismiss.click());
+    expect(container.querySelector('[role="alert"]')?.textContent).toBe("");
+    expect(document.activeElement).toBe(add);
   });
 
   it.each(["add", "retry"])(

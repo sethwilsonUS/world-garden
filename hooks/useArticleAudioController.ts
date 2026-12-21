@@ -187,13 +187,6 @@ export const useArticleAudioController = ({
     exportSession: number;
     error: string | null;
   } | null>(null);
-  if (
-    downloadAttempt &&
-    (downloadAttempt.articleId !== articleId ||
-      downloadAttempt.exportSession !== exportSession)
-  ) {
-    setDownloadAttempt(null);
-  }
   const [audioPlayback, setAudioPlayback] = useState<AudioPlaybackState>(
     createIdleAudioPlayback,
   );
@@ -298,6 +291,14 @@ export const useArticleAudioController = ({
     currentArticleExport?.status === "ready"
       ? `/api/article/audio-export/${currentArticleExport._id}?download=1`
       : undefined;
+  if (
+    downloadAttempt &&
+    (downloadAttempt.articleId !== articleId ||
+      downloadAttempt.exportSession !== exportSession ||
+      (downloadAttempt.error !== null && (downloading || readyDownloadHref)))
+  ) {
+    setDownloadAttempt(null);
+  }
 
   useEffect(
     () => () => {
@@ -1467,10 +1468,7 @@ export const useArticleAudioController = ({
       },
       audioProgress,
       download: {
-        error:
-          !downloading && !readyDownloadHref
-            ? (downloadAttempt?.error ?? null)
-            : null,
+        error: downloadAttempt?.error ?? null,
         href: readyDownloadHref,
         downloading,
         progress: downloadProgress,
