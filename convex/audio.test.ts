@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { ACCOUNT_OWNED_AUDIO_STORAGE_CONTENT_TYPE } from "../lib/account-owned-audio-storage";
 import { getFunctionName } from "convex/server";
 import type { Id } from "./_generated/dataModel";
 import {
@@ -8,8 +9,6 @@ import {
   assertSectionAudioCacheWriteAccess,
   assertSectionAudioKeyCanBeSaved,
   assertSectionAudioLedgerMetadata,
-  assertSectionAudioMetadataMatchesCacheKey,
-  getSectionAudioWriteDisposition,
   getSectionAudioWriteCounters,
   hasExternalConsumptionUnknown,
   getAllSectionAudio,
@@ -20,7 +19,7 @@ import {
   recordSectionAudioCacheWriteFailure,
   saveSectionAudioRecord,
   saveSectionAudioRecordInternal,
-  selectSectionAudioVariant,
+  matchingSectionAudioVariants,
   summarizeSectionAudioCacheRead,
 } from "./audio";
 import {
@@ -90,6 +89,15 @@ const readContext = (
 ) => ({
   db: {
     get: async () => currentArticle,
+    system: {
+      get: async (_table: string, id: string) => ({
+        size: 288,
+        contentType:
+          id === "private-file"
+            ? ACCOUNT_OWNED_AUDIO_STORAGE_CONTENT_TYPE
+            : "audio/mpeg",
+      }),
+    },
     query: () => ({ withIndex: () => ({ collect: async () => rows }) }),
   },
   storage: {
@@ -100,6 +108,27 @@ const readContext = (
 });
 
 describe("public Section Audio", () => {
+  it("never resolves a private combined upload or a restricted alias mislabeled as Aria", async () => {
+    const ctx = readContext([
+      { ...sharedSummary, storageId: "private-file" },
+      { ...sharedSummary, storageId: "restricted-alias" },
+      {
+        ...sharedSummary,
+        storageId: "restricted-alias",
+        ttsCacheKey: openAiKey,
+        provider: "openai",
+      },
+      sharedSummary,
+    ]);
+    for (const result of [
+      await registeredInvoker(getAllSectionAudio)(ctx, readArgs),
+      await registeredInvoker(getAllSectionAudioInternal)(ctx, readArgs),
+    ]) {
+      expect(result.urls).toEqual({ summary: "https://stored.example/good" });
+    }
+    expect(ctx.storage.getUrl.mock.calls).toEqual([["good"], ["good"]]);
+  });
+
   it("gives trusted callers the exact repair target even for a missing object", async () => {
     vi.stubEnv("TTS_QUOTA_BYPASS_SECRET", "server-secret");
     const attestation = await createServerAttestation({
@@ -224,11 +253,8 @@ afterEach(() => {
 });
 
 describe("section audio provider access", () => {
-  it("keeps Edge cache variants publicly readable and writable", () => {
+  it("allows public reads of canonical Edge audio", () => {
     expect(() => assertSectionAudioCacheAccess(edgeKey)).not.toThrow();
-    expect(() =>
-      assertSectionAudioMetadataMatchesCacheKey("edge", edgeKey),
-    ).not.toThrow();
   });
 
   it("keeps raw OpenAI cache URLs server-only", () => {
@@ -342,20 +368,11 @@ describe("section audio provider access", () => {
       "Unsupported TTS cache version.",
     );
   });
-
-  it("rejects provider metadata that disagrees with the cache key", () => {
-    expect(() =>
-      assertSectionAudioMetadataMatchesCacheKey("edge", openAiKey),
-    ).toThrow("TTS provider does not match its cache key.");
-    expect(() =>
-      assertSectionAudioMetadataMatchesCacheKey("openai", edgeKey),
-    ).toThrow("TTS provider does not match its cache key.");
-  });
 });
 
-describe("selectSectionAudioVariant", () => {
+describe("matchingSectionAudioVariants", () => {
   it("prefers the requested provider variant over legacy normalization matches", () => {
-    const selected = selectSectionAudioVariant(
+    const selected = matchingSectionAudioVariants(
       [
         {
           ...trustedCacheContract,
@@ -386,11 +403,13 @@ describe("selectSectionAudioVariant", () => {
       },
     );
 
-    expect(selected?.storageId).toBe("openai-storage");
+    expect(selected.map(({ storageId }) => storageId)).toEqual([
+      "openai-storage",
+    ]);
   });
 
   it("does not use legacy audio when a provider cache key is requested", () => {
-    const selected = selectSectionAudioVariant(
+    const selected = matchingSectionAudioVariants(
       [
         {
           sectionKey: "summary",
@@ -407,11 +426,11 @@ describe("selectSectionAudioVariant", () => {
       },
     );
 
-    expect(selected).toBeNull();
+    expect(selected).toEqual([]);
   });
 
   it("does not trust a matching cache row from before attestations", () => {
-    const selected = selectSectionAudioVariant(
+    const selected = matchingSectionAudioVariants(
       [
         {
           sectionKey: "summary",
@@ -429,13 +448,13 @@ describe("selectSectionAudioVariant", () => {
       },
     );
 
-    expect(selected).toBeNull();
+    expect(selected).toEqual([]);
   });
 
   it.each(["context-summary-map-hash", "context-description-timeline-hash"])(
     "quarantines legacy context narration reads for %s",
     (sectionKey) => {
-      const selected = selectSectionAudioVariant(
+      const selected = matchingSectionAudioVariants(
         [
           {
             sectionKey,
@@ -453,7 +472,7 @@ describe("selectSectionAudioVariant", () => {
         },
       );
 
-      expect(selected).toBeNull();
+      expect(selected).toEqual([]);
       expect(isQuarantinedContextAudioKey(sectionKey)).toBe(true);
     },
   );
@@ -467,7 +486,7 @@ describe("selectSectionAudioVariant", () => {
   );
 
   it("rejects audio rendered from different narration text", () => {
-    const selected = selectSectionAudioVariant(
+    const selected = matchingSectionAudioVariants(
       [
         {
           sectionKey: "summary",
@@ -485,7 +504,7 @@ describe("selectSectionAudioVariant", () => {
       },
     );
 
-    expect(selected).toBeNull();
+    expect(selected).toEqual([]);
   });
 
   it.each(["context-summary-map-hash", "context-description-timeline-hash"])(
@@ -496,19 +515,6 @@ describe("selectSectionAudioVariant", () => {
       );
     },
   );
-});
-
-describe("getSectionAudioWriteDisposition", () => {
-  it("distinguishes a first insert from an idempotent retry and a competing generation", () => {
-    expect(getSectionAudioWriteDisposition(null, "asset-a")).toBe("inserted");
-    expect(getSectionAudioWriteDisposition({}, "asset-a")).toBe("inserted");
-    expect(
-      getSectionAudioWriteDisposition({ ledgerAssetKey: "asset-a" }, "asset-a"),
-    ).toBe("idempotent_retry");
-    expect(
-      getSectionAudioWriteDisposition({ ledgerAssetKey: "asset-a" }, "asset-b"),
-    ).toBe("competing_generation");
-  });
 });
 
 describe("getSectionAudioWriteCounters", () => {
@@ -613,7 +619,12 @@ const writeContext = (rows: unknown[] = [], size = 288) => {
           collect: async () => rows,
         }),
       }),
-      system: { get: async () => ({ size, contentType: "audio/mpeg" }) },
+      system: {
+        get: async (table: string, id: string) => ({
+          ...(await read.db.system.get(table, id)),
+          size,
+        }),
+      },
       insert: vi.fn(async (_table: string, row: Record<string, unknown>) => {
         rows.push({ ...row, _id: "audio-new" });
         return "audio-new";
@@ -643,6 +654,7 @@ describe("writing Section Audio", () => {
       { sourceHash: "old" },
       { sectionKey: "section-100" },
       { byteLength: 576 },
+      { storageId: "private-file" as Id<"_storage"> },
     ]) {
       const args = { ...newSummary, ...change };
       const attestation = await createServerAttestation({
@@ -814,6 +826,21 @@ describe("section audio ledger scheduling", () => {
       source: "interactive_article",
       provider: "edge",
       uniqueGeneratedAssets: 1,
+    });
+  });
+
+  it("counts a repeated save without deleting its own live upload", async () => {
+    vi.stubEnv("AI_COST_LEDGER_MODE", "observe");
+    const ctx = writeContext();
+    const save = registeredInvoker(saveSectionAudioRecordInternal);
+    await save(ctx, incoming);
+    await save(ctx, incoming);
+    expect(ctx.storage.delete).not.toHaveBeenCalled();
+    expect(ctx.db.insert).toHaveBeenCalledOnce();
+    expect(ctx.db.patch).not.toHaveBeenCalled();
+    expect(ctx.scheduler.runAfter.mock.calls.at(-1)?.[2]).toMatchObject({
+      uniqueGeneratedAssets: 0,
+      idempotentRetryWrites: 1,
     });
   });
 

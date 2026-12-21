@@ -47,7 +47,10 @@ function readHistory(key: string | null) {
   if (isLocal) migrateLegacyKey();
   try {
     return localStorage.getItem(key);
-  } catch {
+  } catch (error) {
+    if (!(error instanceof DOMException)) {
+      console.debug("Unable to read this browser's article history.");
+    }
     return null;
   }
 }
@@ -57,7 +60,8 @@ function parseHistory(raw: string | null): HistoryEntry[] {
   try {
     const entries = JSON.parse(raw);
     return Array.isArray(entries) ? entries : [];
-  } catch {
+  } catch (error) {
+    if (!(error instanceof SyntaxError)) throw error;
     return [];
   }
 }
