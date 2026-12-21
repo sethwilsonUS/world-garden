@@ -433,6 +433,50 @@ describe("article audio prefetch", () => {
     expect(audio.play).toHaveBeenCalledTimes(2);
   });
 
+  it("tries fast-failing lookahead once per Play All run and leaves playback and Retry available", async () => {
+    const summary = Promise.withResolvers<Response>();
+    const requests: string[] = [];
+    vi.mocked(fetch).mockImplementation(async (_url, init) => {
+      const { sectionKey } = JSON.parse(String(init?.body));
+      requests.push(sectionKey);
+      if (sectionKey === "summary") return summary.promise;
+      if (sectionKey === "section-1") {
+        return Response.json({ error: "Audio unavailable." }, { status: 503 });
+      }
+      return respondWithAudio();
+    });
+    const { playAll, audio } = await renderPlayer("Buckland");
+    const finishTrack = () =>
+      act(async () => {
+        audio.dispatchEvent(new Event("ended"));
+      });
+    const attempts = () => requests.filter((key) => key === "section-1").length;
+    const message = () => container.querySelector("output")?.textContent;
+
+    await act(async () => playAll.click());
+    await act(async () => summary.resolve(await respondWithAudio()));
+    const initialWindow = ["summary", "section-0", "section-1"];
+    expect(requests).toEqual(initialWindow);
+    await finishTrack();
+    expect(requests).toEqual([...initialWindow, "section-2"]);
+    expect(message()).toBe("");
+
+    await finishTrack();
+    expect(attempts()).toBe(2);
+    expect(message()).toBe("Audio unavailable.");
+    await act(async () =>
+      container.querySelector<HTMLButtonElement>("#retry-listening")!.click(),
+    );
+    expect(attempts()).toBe(3);
+
+    await act(async () =>
+      container.querySelector<HTMLButtonElement>("#stop-listening")!.click(),
+    );
+    await act(async () => playAll.click());
+    expect(attempts()).toBe(4);
+    expect(message()).toBe("");
+  });
+
   it("leaves an incompatible section alone until the reader requests the current recording", async () => {
     sectionCache.mockReturnValue({
       ...cacheMiss,

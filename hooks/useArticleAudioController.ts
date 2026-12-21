@@ -206,6 +206,7 @@ export const useArticleAudioController = ({
 
   const requestId = useRef(0);
   const playAllQueue = useRef<QueueItem[]>([]);
+  const playAllLookahead = useRef(new Set<string>());
   const playbackRateTrackRef = useRef<ReturnType<typeof setTimeout> | null>(
     null,
   );
@@ -506,6 +507,10 @@ export const useArticleAudioController = ({
         queue,
         PLAY_ALL_WARM_WINDOW,
       )) {
+        // The window overlaps as tracks load. A failed lookahead gets its
+        // next attempt when playback reaches it, without widening the window.
+        if (playAllLookahead.current.has(item.sectionKey)) continue;
+        playAllLookahead.current.add(item.sectionKey);
         void warmPlayAllSection(item.sectionKey);
       }
     },
@@ -982,6 +987,7 @@ export const useArticleAudioController = ({
 
     const first = queue.shift()!;
     playAllQueue.current = queue;
+    playAllLookahead.current.clear();
     generateAudio(first.sectionKey, first.label, first.sectionIdx, "play_all");
     warmPlayAllQueue(queue);
   }, [article, audioElPause, generateAudio, narrationTracks, warmPlayAllQueue]);
