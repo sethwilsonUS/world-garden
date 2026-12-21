@@ -87,8 +87,8 @@ async def _generate(text: str, connection=None) -> bytes:
     # Leave room for startup and the transfer to the caller. One deadline
     # includes all WebSocket turns, the backoff and any fresh attempt.
     budget_ms = min(
-        _positive_int("EDGE_TTS_TIMEOUT_MS", 40_000),
-        _positive_int("TTS_UPSTREAM_TIMEOUT_MS", 45_000),
+        _positive_int("EDGE_TTS_TIMEOUT_MS", 55_000),
+        _positive_int("TTS_UPSTREAM_TIMEOUT_MS", 60_000),
         _positive_int("NEXT_PUBLIC_TTS_CLIENT_TIMEOUT_MS", 65_000),
     )
     loop = asyncio.get_running_loop()

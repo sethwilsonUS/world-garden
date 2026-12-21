@@ -6,6 +6,7 @@ import {
   DEFAULT_TTS_MAX_CHARACTERS_PER_REQUEST,
   TTS_API_ROUTE,
   getClientTtsMaxWordsPerRequest,
+  getClientTtsTimeoutMs,
   getServerTtsMaxWordsPerRequest,
   type TtsGenerationRequest,
 } from "./tts-contract";
@@ -58,7 +59,6 @@ export type TtsAudioUrlResult = {
   fallbackReason?: TtsFallbackReason;
 };
 
-const DEFAULT_TTS_CLIENT_TIMEOUT_MS = 65_000;
 const DEFAULT_TTS_CHUNK_CONCURRENCY = 2;
 
 const parsePositiveInt = (value: string | undefined): number | null => {
@@ -66,10 +66,6 @@ const parsePositiveInt = (value: string | undefined): number | null => {
   const parsed = Number.parseInt(value, 10);
   return Number.isFinite(parsed) && parsed > 0 ? parsed : null;
 };
-
-const getClientTtsTimeoutMs = (): number =>
-  parsePositiveInt(process.env.NEXT_PUBLIC_TTS_CLIENT_TIMEOUT_MS) ??
-  DEFAULT_TTS_CLIENT_TIMEOUT_MS;
 
 const getClientTtsChunkConcurrency = (): number =>
   parsePositiveInt(process.env.NEXT_PUBLIC_TTS_CHUNK_CONCURRENCY) ??

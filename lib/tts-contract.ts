@@ -32,6 +32,24 @@ const parsePositiveInt = (value: string | undefined): number | null => {
   return Number.isFinite(parsed) && parsed > 0 ? parsed : null;
 };
 
+// Keep the default deadlines in sync with _python/tts.py. Python consumes
+// at most 90% of the shortest budget, including any recovery attempt.
+export const getEdgeTtsUpstreamTimeoutMs = (): number =>
+  parsePositiveInt(process.env.TTS_UPSTREAM_TIMEOUT_MS) ?? 60_000;
+
+export const getClientTtsTimeoutMs = (): number =>
+  parsePositiveInt(process.env.NEXT_PUBLIC_TTS_CLIENT_TIMEOUT_MS) ?? 65_000;
+
+export const getLocalEdgeTtsTimeoutMs = (): number =>
+  Math.floor(
+    0.95 *
+      Math.min(
+        parsePositiveInt(process.env.EDGE_TTS_TIMEOUT_MS) ?? 55_000,
+        getEdgeTtsUpstreamTimeoutMs(),
+        getClientTtsTimeoutMs(),
+      ),
+  );
+
 export const getClientTtsMaxWordsPerRequest = (): number =>
   parsePositiveInt(process.env.NEXT_PUBLIC_TTS_MAX_WORDS_PER_REQUEST) ??
   DEFAULT_TTS_MAX_WORDS_PER_REQUEST;
