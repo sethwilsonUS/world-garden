@@ -589,6 +589,10 @@ describe("useArticleAudioController", () => {
       const visit = () => JSON.parse(localStorage.getItem(key)!)[0];
       expect(visit().lastSectionKey).toBeUndefined();
       if (action === "continue") {
+        act(() => {
+          audio.dispatchEvent(new Event("timeupdate"));
+        });
+        expect(visit().lastSectionKey).toBeUndefined();
         listen();
         expect(visit()).toMatchObject({
           lastSectionKey: "section-1",

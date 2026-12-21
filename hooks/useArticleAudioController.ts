@@ -590,10 +590,11 @@ export const useArticleAudioController = ({
         !audio.paused &&
         audio.currentTime > position
       ) {
+        audio.removeEventListener("timeupdate", record);
         updateProgress(slug, trackingSectionKey, audioPlayback.sectionIdx);
       }
     };
-    audio.addEventListener("timeupdate", record, { once: true });
+    audio.addEventListener("timeupdate", record);
     return () => audio.removeEventListener("timeupdate", record);
   }, [
     listenerId,
