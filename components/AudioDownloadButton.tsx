@@ -1,4 +1,4 @@
-import type { MouseEventHandler, ReactNode } from "react";
+import type { MouseEventHandler, ReactNode, Ref } from "react";
 
 type SharedProps = {
   label: string;
@@ -9,6 +9,7 @@ type SharedProps = {
 };
 
 type AudioDownloadButtonAsButton = SharedProps & {
+  controlRef?: Ref<HTMLButtonElement>;
   href?: never;
   onClick: MouseEventHandler<HTMLButtonElement>;
   disabled?: boolean;
@@ -16,6 +17,7 @@ type AudioDownloadButtonAsButton = SharedProps & {
 };
 
 type AudioDownloadButtonAsLink = SharedProps & {
+  controlRef?: Ref<HTMLAnchorElement>;
   href: string;
   onClick?: MouseEventHandler<HTMLAnchorElement>;
   disabled?: never;
@@ -102,13 +104,15 @@ export const AudioDownloadButton = (props: AudioDownloadButtonProps) => {
   );
 
   if ("href" in props) {
-    const linkProps = props as AudioDownloadButtonAsLink;
+    const { controlRef, href, onClick, download, ariaLabel } =
+      props as AudioDownloadButtonAsLink;
     return (
       <a
-        href={linkProps.href}
-        onClick={linkProps.onClick}
-        download={linkProps.download ?? true}
-        aria-label={linkProps.ariaLabel}
+        ref={controlRef}
+        href={href}
+        onClick={onClick}
+        download={download ?? true}
+        aria-label={ariaLabel}
         className={className}
       >
         {content}
@@ -116,13 +120,15 @@ export const AudioDownloadButton = (props: AudioDownloadButtonProps) => {
     );
   }
 
+  const { controlRef, disabled, onClick, ariaLabel } = props;
   // Native disabled drops keyboard focus while the export request is pending.
   return (
     <button
+      ref={controlRef}
       type="button"
-      onClick={props.disabled ? undefined : props.onClick}
-      aria-disabled={props.disabled || undefined}
-      aria-label={props.ariaLabel}
+      onClick={disabled ? undefined : onClick}
+      aria-disabled={disabled || undefined}
+      aria-label={ariaLabel}
       className={className}
     >
       {content}

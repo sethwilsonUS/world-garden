@@ -222,17 +222,18 @@ export const NowPlayingBar = ({
   const visible = isNowPlayingVisible(playback) || Boolean(error);
 
   useLayoutEffect(() => {
-    // Disabling a focused slider or skip button needn't fire blur. Wait
+    // Disabling or removing a focused control needn't fire blur. Wait
     // until the primary button has its new name before handing off focus.
     const control = focusedControl.current;
     if (
-      control?.matches(":disabled") &&
+      control &&
+      (!control.isConnected || control.matches(":disabled")) &&
       (document.activeElement === control ||
         document.activeElement === document.body)
     ) {
       primaryRef.current?.focus();
     }
-  }, [playback.status, error]);
+  }, [playback.status, error, navigation?.canGoToNext]);
 
   useLayoutEffect(() => {
     // A route unmount never runs this update. An outside control keeps focus.
@@ -447,10 +448,7 @@ export const NowPlayingBar = ({
                 type="button"
                 aria-label={`Skip ${displayTitle}`}
                 className={controlClass}
-                onClick={() => {
-                  primaryRef.current?.focus();
-                  goToNextSection();
-                }}
+                onClick={goToNextSection}
               >
                 Skip
               </button>

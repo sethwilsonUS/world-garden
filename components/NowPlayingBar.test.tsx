@@ -211,11 +211,16 @@ describe("NowPlayingBar", () => {
     expect(duplicateAnnouncement()).toBeNull();
     const skip = button(container, "Skip History");
     expect(skip.closest("[hidden]")).toBeNull();
+    const labels: (string | null)[] = [];
+    primary.addEventListener("focus", () =>
+      labels.push(primary.getAttribute("aria-label")),
+    );
     skip.focus();
     act(() => skip.click());
     expect(props.onNextSection).toHaveBeenCalledOnce();
     act(() => root.render(<NowPlayingBar {...props} sectionTitle="Legacy" />));
     expect(document.activeElement).toBe(button(container, "Pause Legacy"));
+    expect(labels).toEqual(["Pause Legacy"]);
     expect(duplicateAnnouncement()).toBeNull();
   });
 
