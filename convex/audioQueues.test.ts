@@ -225,6 +225,17 @@ describe("Article Export queues", () => {
     ).resolves.toEqual({ updated: false });
   });
 
+  it("discards a late upload if an older client dismissed a job with a live lease", async () => {
+    const { t, start, claimExport, completeExport } = await setup();
+    const { exportId } = await start(0);
+    await claimExport(exportId);
+    await t.run((ctx) => ctx.db.patch(exportId, { dismissedAt: Date.now() }));
+    await expect(completeExport(exportId)).resolves.toEqual({
+      completed: false,
+      uploadAlreadyDiscarded: true,
+    });
+  });
+
   it("releases a dismissed job's slot without allowing its old worker to publish", async () => {
     const { t, start, claimExport, completeExport } = await setup();
     const first = await start(0);
@@ -352,6 +363,26 @@ describe("Personal Playlist queues", () => {
       status: "queued",
       shouldSchedule: true,
     });
+  });
+
+  it("leaves failed episodes retryable when a full queue rejects them", async () => {
+    const { add, account, claimEpisode, failEpisode, remove, retry } =
+      await setup();
+    const failed = await add(0);
+    await claimEpisode(failed.episodeId);
+    await failEpisode(failed.episodeId);
+    const first = await add(1);
+    for (let i = 2; i <= 5; i++) await add(i);
+    await expect(retry(failed.episodeId)).rejects.toMatchObject({
+      data: expect.stringMatching(/playlist queue is full/i),
+    });
+    await expect(
+      account().query(api.personalPlaylist.listViewerPlaylistEpisodes, {}),
+    ).resolves.toContainEqual(
+      expect.objectContaining({ _id: failed.episodeId, status: "failed" }),
+    );
+    await remove(first.episodeId);
+    await expect(retry(failed.episodeId)).resolves.toEqual({ queued: true });
   });
 
   it("reserves the final slot once across retry, reactivation and a new request", async () => {

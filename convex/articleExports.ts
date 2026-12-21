@@ -901,6 +901,16 @@ export const markArticleAudioExportRunning = internalMutation({
   },
 });
 
+const hasActiveExportLease = (
+  record: Doc<"articleAudioExports">,
+  owner: string,
+  now: number,
+): boolean =>
+  record.dismissedAt == null &&
+  record.status === "running" &&
+  record.leaseOwner === owner &&
+  (record.leaseExpiresAt ?? 0) > now;
+
 export const updateArticleAudioExportProgress = internalMutation({
   args: {
     exportId: v.id("articleAudioExports"),
@@ -915,13 +925,7 @@ export const updateArticleAudioExportProgress = internalMutation({
   async handler(ctx, args) {
     const record = await ctx.db.get(args.exportId);
     const now = Date.now();
-    if (
-      !record ||
-      record.dismissedAt != null ||
-      record.status !== "running" ||
-      record.leaseOwner !== args.owner ||
-      (record.leaseExpiresAt ?? 0) <= now
-    ) {
+    if (!record || !hasActiveExportLease(record, args.owner, now)) {
       return { updated: false };
     }
     if (
@@ -1006,11 +1010,7 @@ export const completeArticleAudioExport = internalMutation({
       return { completed: true };
     }
 
-    if (
-      record.status !== "running" ||
-      record.leaseOwner !== args.owner ||
-      (record.leaseExpiresAt ?? 0) <= now
-    ) {
+    if (!hasActiveExportLease(record, args.owner, now)) {
       if (record.storageId !== args.storageId) {
         await deleteAccountOwnedStorageForCtx(
           ctx,
@@ -1088,12 +1088,7 @@ export const registerArticleAudioExportUpload = internalMutation({
   async handler(ctx, args) {
     const record = await ctx.db.get(args.exportId);
     const now = Date.now();
-    if (
-      !record ||
-      record.status !== "running" ||
-      record.leaseOwner !== args.owner ||
-      (record.leaseExpiresAt ?? 0) <= now
-    ) {
+    if (!record || !hasActiveExportLease(record, args.owner, now)) {
       if (record?.storageId !== args.storageId) {
         await deleteAccountOwnedStorageForCtx(
           ctx,

@@ -76,7 +76,7 @@ const Probe = () => {
     currentFeedStatus = feedStatus;
     currentFeedUrl = feedUrl;
   }, [addBySlug, feedStatus, feedUrl, retry, revokeFeed, rotateFeed]);
-  return null;
+  return <button type="button">Playlist</button>;
 };
 
 describe("PersonalPlaylistProvider", () => {
@@ -98,6 +98,7 @@ describe("PersonalPlaylistProvider", () => {
       feedToken: null,
       updatedAt: 2,
     });
+    addFromContext = undefined;
     retryFromContext = undefined;
     rotateFeedFromContext = undefined;
     revokeFeedFromContext = undefined;
@@ -124,6 +125,8 @@ describe("PersonalPlaylistProvider", () => {
   it.each(["add", "retry"])(
     "shows and announces a safe queue message on %s without a server trace",
     async (intent) => {
+      const trigger = container.querySelector("button");
+      trigger?.focus();
       const message =
         "Your Personal Playlist queue is full. Up to 5 episodes can be queued or running. Try again when one finishes.";
       const error = new ConvexError(message);
@@ -143,11 +146,32 @@ describe("PersonalPlaylistProvider", () => {
       const dismiss = container.querySelector<HTMLButtonElement>(
         'button[aria-label="Dismiss playlist message"]',
       );
+      expect(document.activeElement).toBe(trigger);
       expect(dismiss).not.toBeNull();
+      dismiss?.focus();
       act(() => dismiss?.click());
       expect(alert?.textContent).toBe("");
+      expect(document.activeElement).toBe(trigger);
     },
   );
+
+  it("does not let an earlier queue alert hide a private feed error", async () => {
+    mocks.retryEpisode.mockRejectedValueOnce(
+      new ConvexError("The playlist queue is full."),
+    );
+    await act(async () => retryFromContext?.("episode-1", "Mars"));
+    mocks.rotateFeed.mockRejectedValueOnce(
+      new Error("Could not replace your private feed URL."),
+    );
+    await act(async () => {
+      await expect(rotateFeedFromContext?.()).rejects.toThrow(
+        "Could not replace",
+      );
+    });
+    expect(container.querySelector('[role="alert"]')?.textContent).toBe(
+      "Could not replace your private feed URL.",
+    );
+  });
 
   it("keeps successful retries in the polite live region", async () => {
     mocks.retryEpisode.mockResolvedValueOnce({ queued: true });

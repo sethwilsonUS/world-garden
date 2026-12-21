@@ -195,6 +195,7 @@ export const PersonalPlaylistProvider = ({
 
   const remove = useCallback(
     async (episodeId: string, title: string) => {
+      setQueueAlert(null);
       await removeEpisode({
         episodeId: episodeId as Id<"personalPlaylistEpisodes">,
       });
@@ -264,6 +265,7 @@ export const PersonalPlaylistProvider = ({
       throw new Error("Private feeds are only available for signed-in users.");
     }
 
+    setQueueAlert(null);
     setIsFeedUpdating(true);
     try {
       await rotateFeedToken({});
@@ -289,6 +291,7 @@ export const PersonalPlaylistProvider = ({
       throw new Error("Private feeds are only available for signed-in users.");
     }
 
+    setQueueAlert(null);
     setIsFeedUpdating(true);
     try {
       await revokeFeedToken({});
@@ -361,12 +364,16 @@ export const PersonalPlaylistProvider = ({
       <div
         className={
           visibleAlert
-            ? "garden-bed fixed inset-x-4 top-4 z-[75] mx-auto flex max-w-md items-center gap-3 p-4 shadow-lg"
+            ? "garden-bed fixed inset-x-4 top-[calc(var(--site-header-height)_+_16px)] z-[75] mx-auto flex max-h-[calc(100dvh_-_var(--site-header-height)_-_32px)] max-w-md flex-col items-start gap-3 overflow-y-auto p-4 shadow-lg sm:flex-row sm:items-center"
             : undefined
         }
       >
         <div
-          className={visibleAlert ? "text-sm text-serious" : "sr-only"}
+          className={
+            visibleAlert
+              ? "min-w-0 text-sm text-serious [overflow-wrap:anywhere]"
+              : "sr-only"
+          }
           role="alert"
           aria-atomic="true"
         >
