@@ -42,4 +42,18 @@ crons.hourly(
   { continuation: false },
 );
 
+crons.interval(
+  "recover stranded article audio exports",
+  { minutes: 10 },
+  internal.articleExports.recoverArticleAudioExports,
+  {},
+);
+
+crons.interval(
+  "recover stranded personal playlist episodes",
+  { minutes: 10 },
+  internal.personalPlaylist.recoverPersonalPlaylistEpisodes,
+  {},
+);
+
 export default crons;

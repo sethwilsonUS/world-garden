@@ -178,6 +178,147 @@ describe("createPodcastAttachmentResponse", () => {
     );
   });
 
+  it.each([
+    "bytes=-0",
+    "bytes=5-",
+    "bytes=9007199254740993-",
+    "bytes=3-2",
+    "bytes=-",
+    "bytes=invalid",
+  ])("rejects %s without fetching the authorized file", async (Range) => {
+    const upstream = vi.spyOn(globalThis, "fetch");
+    const response = await createPodcastInlineResponse({
+      audioUrl: "https://storage.example/private.mp3",
+      byteLength: 5,
+      cacheControl: "private, no-store",
+      request: new NextRequest("https://example.com/audio", {
+        headers: { Range },
+      }),
+    });
+    expect(upstream).not.toHaveBeenCalled();
+    expect(response.status).toBe(416);
+    expect(response.headers.get("Content-Range")).toBe("bytes */5");
+    expect(response.body).toBeNull();
+  });
+
+  it.each([
+    ["bytes=-9", "0-4", "hello"],
+    ["bytes=-9007199254740993", "0-4", "hello"],
+    ["bytes=2-99", "2-4", "llo"],
+    ["bytes=2-9007199254740993", "2-4", "llo"],
+    ["bytes=0-0", "0-0", "h"],
+  ])("bounds %s to one request for %s", async (Range, offsets, body) => {
+    const upstream = vi.spyOn(globalThis, "fetch").mockResolvedValue(
+      new Response(body, {
+        status: 206,
+        headers: {
+          "Content-Range": `bytes ${offsets}/5`,
+          "Content-Length": String(body.length),
+        },
+      }),
+    );
+    const response = await createPodcastInlineResponse({
+      audioUrl: "https://storage.example/private.mp3",
+      byteLength: 5,
+      cacheControl: "private, no-store",
+      request: new NextRequest("https://example.com/audio", {
+        headers: { Range },
+      }),
+    });
+    expect(upstream).toHaveBeenCalledOnce();
+    expect(new Headers(upstream.mock.calls[0][1]?.headers).get("Range")).toBe(
+      `bytes=${offsets}`,
+    );
+    expect(response.status).toBe(206);
+    expect(response.headers.get("Content-Range")).toBe(`bytes ${offsets}/5`);
+    expect(await response.text()).toBe(body);
+  });
+
+  it("rejects inconsistent storage lengths without forwarding an error body", async () => {
+    const cancel = vi.fn();
+    vi.spyOn(globalThis, "fetch").mockResolvedValue(
+      new Response(new ReadableStream({ cancel }), {
+        status: 206,
+        headers: { "Content-Range": "bytes 1-3/5", "Content-Length": "4" },
+      }),
+    );
+    await expect(
+      createPodcastInlineResponse({
+        audioUrl: "https://storage.example/private.mp3",
+        cacheControl: "private, no-store",
+        request: new NextRequest("https://example.com/audio", {
+          headers: { Range: "bytes=1-3" },
+        }),
+      }),
+    ).rejects.toThrow("Invalid podcast audio range response");
+    expect(cancel).toHaveBeenCalledOnce();
+  });
+
+  it("uses a bounded, credential-free HEAD only to resolve a legacy suffix", async () => {
+    const upstream = vi
+      .spyOn(globalThis, "fetch")
+      .mockResolvedValueOnce(
+        new Response(null, { headers: { "Content-Length": "100" } }),
+      )
+      .mockResolvedValueOnce(
+        new Response("tail", {
+          status: 206,
+          headers: {
+            "Content-Range": "bytes 96-99/100",
+            "Content-Length": "4",
+          },
+        }),
+      );
+    const response = await createPodcastAttachmentResponse({
+      audioUrl: "https://storage.example/private.mp3",
+      title: "Mars",
+      fallbackFilename: "episode.mp3",
+      cacheControl: "private, no-store",
+      request: new NextRequest("https://example.com/download", {
+        headers: { Range: "bytes=-4", Authorization: "private" },
+      }),
+    });
+    expect(upstream).toHaveBeenCalledTimes(2);
+    const head = upstream.mock.calls[0][1];
+    expect(head).toMatchObject({
+      method: "HEAD",
+      cache: "no-store",
+      signal: expect.any(AbortSignal),
+    });
+    expect([...new Headers(head?.headers)]).toEqual([]);
+    const get = upstream.mock.calls[1][1];
+    expect(get?.method).toBe("GET");
+    expect([...new Headers(get?.headers)]).toEqual([["range", "bytes=96-99"]]);
+    expect(response.status).toBe(206);
+    expect(await response.text()).toBe("tail");
+  });
+
+  it("turns an inverted storage 206 beyond EOF into a bodyless private 416", async () => {
+    const upstream = vi.spyOn(globalThis, "fetch").mockResolvedValue(
+      new Response("private storage error", {
+        status: 206,
+        headers: {
+          "Content-Range": "bytes 5866304-5866293/5866294",
+          "Content-Length": "0",
+        },
+      }),
+    );
+    const response = await createPodcastInlineResponse({
+      audioUrl: "https://storage.example/older.mp3",
+      cacheControl: "private, no-store",
+      request: new NextRequest("https://example.com/audio", {
+        headers: { Range: "bytes=5866304-" },
+      }),
+    });
+    expect(upstream).toHaveBeenCalledOnce();
+    expect(response.status).toBe(416);
+    expect(response.headers.get("Content-Range")).toBe("bytes */5866294");
+    expect(response.headers.get("Content-Length")).toBeNull();
+    expect(response.headers.get("Accept-Ranges")).toBe("bytes");
+    expect(response.headers.get("Cache-Control")).toBe("private, no-store");
+    expect(response.body).toBeNull();
+  });
+
   it("preserves an unsatisfiable range response without caching it", async () => {
     vi.spyOn(globalThis, "fetch").mockResolvedValue(
       new Response(null, {

@@ -45,11 +45,19 @@ match across the two environments where their corresponding features are
 enabled. Anonymous product feedback requires
 `PRODUCT_FEEDBACK_WRITE_SECRET` whenever local mode is off. Generate a random
 value that is distinct from every other secret, then set the exact same value
-in the Next.js/Vercel environment and the matching Convex deployment. Deployed
-audio requires
-`TTS_QUOTA_BYPASS_SECRET`: only short-lived, domain-separated attestations—not
-the root secret—are sent through public quota/cache mutations and trusted TTS
-requests. Convex audio workers use `AUDIO_GENERATION_BASE_URL` as their trusted
+in the Next.js/Vercel environment and the matching Convex deployment. Keep
+`TTS_QUOTA_BYPASS_SECRET` in both deployments despite its historical name.
+Next.js and Convex use it to sign short-lived proofs for each speech chunk,
+cost attribution, cache operations, quota checks, private media reads and
+account deletion. Only the signed proofs travel with requests.
+
+New narration always uses Microsoft Edge TTS with Aria. Historical provider
+and voice fields identify saved files. Export ownership and private feed
+access remain separate from the voice. OpenAI supports text generation in
+Next.js. See [retired speech settings](../docs/ai-cost-ledger-runbook.md#retired-speech-settings)
+when cleaning up old deployment values.
+
+Convex audio workers use `AUDIO_GENERATION_BASE_URL` as their trusted
 HTTPS app origin (production by default). Vercel Preview builds set the exact
 generated origin and sync the required shared secrets into only the matching
 isolated Convex Preview.
@@ -67,13 +75,12 @@ longer-term reconciliation. See
 [`docs/ai-cost-ledger-runbook.md`](../docs/ai-cost-ledger-runbook.md) for metric
 definitions, privacy exclusions, pricing sources, and rollout steps.
 
-Personal Playlist OpenAI scheduling is bounded per account with
-`PERSONAL_PLAYLIST_OPENAI_DAILY_LIMIT` (default `10`),
-`PERSONAL_PLAYLIST_OPENAI_DAILY_WINDOW_MS` (default `86400000`), and
-`PERSONAL_PLAYLIST_OPENAI_ACTIVE_LIMIT` (default `5`); configure these in each
-Convex deployment. New episodes consume daily allowance, each episode receives
-one free retry, and later retries normally consume allowance again; exact reuse
-does not.
+Each Article Export queue accepts up to five queued or running jobs, with one
+worker at a time. Guest browsers and signed-in accounts have separate queues.
+Each account also has a separate Personal Playlist queue with the same limit.
+Existing work and eligible ready recordings can be reused at capacity. New jobs
+and retries can start as soon as a slot opens. Historical daily counters remain
+available for account export and deletion until their normal expiry.
 
 ## Validation and deployment
 

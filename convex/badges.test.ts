@@ -103,6 +103,7 @@ const createCtx = (seed?: {
       auth: {
         getUserIdentity: vi.fn().mockResolvedValue({
           tokenIdentifier: "viewer-1",
+          subject: "reader-A",
         }),
       },
       db: {
@@ -446,6 +447,24 @@ describe("cleanupExpiredMeaningfulUseSessionsForCtx", () => {
 });
 
 describe("recordViewerArticleListenProgressForCtx", () => {
+  it("rejects a stale progress report before crediting a different signed-in reader", async () => {
+    const { ctx, getProgressDocs } = createCtx();
+    await expect(
+      recordViewerArticleListenProgressForCtx(ctx as never, {
+        expectedUserId: "reader-B",
+        articleId: "article" as Id<"articles">,
+        wikiPageId: "42",
+        slug: "Pumpkin",
+        title: "Pumpkin",
+        totalDurationSeconds: 20,
+        sectionKey: "summary",
+        sectionDurationSeconds: 20,
+        heardRanges: [{ startSecond: 0, endSecond: 3 }],
+      }),
+    ).rejects.toThrow("Unauthorized");
+    expect(getProgressDocs()).toHaveLength(0);
+  });
+
   it("preserves an existing native resume cursor while web heard ranges advance", async () => {
     vi.stubEnv("AI_COST_LEDGER_MODE", "off");
     const articleId = "article-resume-preservation" as Id<"articles">;
@@ -494,6 +513,7 @@ describe("recordViewerArticleListenProgressForCtx", () => {
     });
 
     await recordViewerArticleListenProgressForCtx(ctx as never, {
+      expectedUserId: "reader-A",
       articleId,
       wikiPageId: "42",
       slug: "Pumpkin",

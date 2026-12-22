@@ -1,537 +1,300 @@
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-
-import { addMp3Metadata } from "../../lib/audio-metadata";
-import * as ttsClient from "../../lib/tts-client";
-import {
-  buildTtsCacheKey,
-  getTtsMetadata,
-  getTtsProfile,
-  type TtsMetadata,
-} from "../../lib/tts-profile";
-import type { Id } from "../_generated/dataModel";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { edgeMp3, edgeSpeechResponse } from "../../test-utils/edge-tts-audio";
 import { createTestSection } from "../../lib/test-section-narration";
-import { TTS_QUOTA_BYPASS_HEADER } from "../../lib/tts-quota-bypass";
+import { readTtsRequest } from "../../lib/tts-request-attestation";
 import { TTS_AI_COST_SOURCE_HEADER } from "../../lib/tts-source-attestation";
+import { uploadStreamToConvexStorage } from "./storageUpload";
+import type { Id } from "../_generated/dataModel";
 import {
   assembleArticleAudio,
-  getArticleAudioSections,
+  fetchArticleArtwork,
   type ArticleAudioSource,
 } from "./articleAudioPipeline";
 
-const concatBytes = (...chunks: Uint8Array[]): Uint8Array => {
-  const totalLength = chunks.reduce((sum, chunk) => sum + chunk.length, 0);
-  const result = new Uint8Array(totalLength);
-  let offset = 0;
+const aria = {
+  provider: "edge",
+  model: "edge-tts",
+  voiceId: "en-US-AriaNeural",
+  promptVersion: "edge-default",
+  ttsNormVersion: "ttsNorm:3",
+  ttsCacheKey: "tts:edge:edge-tts:en-US-AriaNeural:edge-default:ttsNorm:3",
+} as const;
 
-  for (const chunk of chunks) {
-    result.set(chunk, offset);
-    offset += chunk.length;
-  }
-
-  return result;
+const article: ArticleAudioSource = {
+  _id: "article-1" as Id<"articles">,
+  title: "The Shire",
+  slug: "The_Shire",
+  summary: "A history of the Shire and its people.",
+  sections: [
+    createTestSection({
+      title: "Westfarthing",
+      level: 2,
+      content: "Hobbiton lay in the Westfarthing.",
+    }),
+    createTestSection({
+      title: "Eastfarthing",
+      level: 2,
+      content: "The Eastfarthing included the Marish.",
+    }),
+  ],
+};
+const clip = (id: number) => {
+  const bytes = edgeMp3();
+  bytes[100] = id;
+  return bytes;
 };
 
-const streamFromBytes = (bytes: Uint8Array): ReadableStream<Uint8Array> =>
-  new ReadableStream<Uint8Array>({
-    start(controller) {
-      controller.enqueue(bytes);
-      controller.close();
-    },
-  });
-
-const readStreamBytes = async (
-  stream: ReadableStream<Uint8Array>,
-): Promise<Uint8Array> => {
-  const reader = stream.getReader();
-  const chunks: Uint8Array[] = [];
-
-  try {
-    while (true) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      if (value) chunks.push(value);
-    }
-  } finally {
-    reader.releaseLock();
-  }
-
-  return concatBytes(...chunks);
-};
-
-class StreamOnlyAudioResponse extends Response {
-  constructor(bytes: Uint8Array) {
-    super(streamFromBytes(bytes), {
-      status: 200,
-      headers: { "Content-Type": "audio/mpeg" },
-    });
-  }
-
-  override async blob(): Promise<Blob> {
-    throw new Error("blob() should not be called for cached section audio");
-  }
-
-  override async arrayBuffer(): Promise<ArrayBuffer> {
-    throw new Error(
-      "arrayBuffer() should not be called for cached section audio",
-    );
-  }
-}
-
-const createStreamOnlyAudioResponse = (bytes: Uint8Array): Response =>
-  new StreamOnlyAudioResponse(bytes);
+afterEach(() => {
+  vi.useRealTimers();
+  vi.unstubAllEnvs();
+  vi.unstubAllGlobals();
+});
 
 describe("assembleArticleAudio", () => {
-  beforeEach(() => {
-    vi.restoreAllMocks();
-    vi.unstubAllEnvs();
-    vi.unstubAllGlobals();
-  });
-
-  afterEach(() => {
-    vi.unstubAllGlobals();
-  });
-
-  it("streams cached section audio into the combined upload without blob reads", async () => {
-    const article: ArticleAudioSource = {
-      _id: "article-1" as Id<"articles">,
-      title: "Chrono Trigger",
-      slug: "Chrono_Trigger",
-      sections: [
-        createTestSection({
-          title: "Gameplay",
-          level: 2,
-          content:
-            "Chrono Trigger uses an active time battle system with party attacks and time travel.",
-        }),
-        createTestSection({
-          title: "Legacy",
-          level: 2,
-          content:
-            "The game remains widely praised and has been re-released on several platforms over time.",
-        }),
-      ],
-    };
-
-    const firstSectionUrl = "https://cdn.test/chrono-trigger-section-0.mp3";
-    const secondSectionUrl = "https://cdn.test/chrono-trigger-section-1.mp3";
-    const firstSectionBytes = Uint8Array.of(0xff, 0xfb, 0x90, 0x64, 0x01, 0x02);
-    const secondSectionBytes = Uint8Array.of(
-      0xff,
-      0xfb,
-      0x91,
-      0x64,
-      0x03,
-      0x04,
-    );
-    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
-      const url = String(input);
-
-      if (url === firstSectionUrl) {
-        return createStreamOnlyAudioResponse(firstSectionBytes);
-      }
-
-      if (url === secondSectionUrl) {
-        return createStreamOnlyAudioResponse(secondSectionBytes);
-      }
-
-      if (url.endsWith("/api/article/Chrono_Trigger/artwork")) {
-        return new Response("not found", {
-          status: 404,
-          headers: {
-            "Content-Type": "text/plain",
-          },
+  it("streams the verified Aria lead, a newly voiced gap, and the final clip in article order", async () => {
+    vi.stubEnv("TTS_QUOTA_BYPASS_SECRET", "test-only");
+    vi.stubEnv("EDGE_TTS_VOICE_ID", "en-US-GuyNeural");
+    const requests: Request[] = [];
+    const lead = clip(1);
+    // An ID3-like sequence within a frame must survive joining and tagging.
+    lead.set([0x49, 0x44, 0x33, 3, 0, 0, 0, 0, 0, 0], 96);
+    const gap = clip(2);
+    const last = clip(3);
+    const fetched: string[] = [];
+    vi.stubGlobal("fetch", async (url: string, init: RequestInit) => {
+      if (url.endsWith("/artwork")) {
+        return new Response("cover-art", {
+          headers: { "Content-Type": "image/jpeg" },
         });
       }
-
-      throw new Error(`Unexpected fetch request: ${url}`);
+      fetched.push(url);
+      if (url === "https://cdn.test/summary") return new Response(lead);
+      if (url === "https://cdn.test/last") return new Response(last);
+      if (url === "https://cdn.test/gap") return new Response(gap);
+      if (url.endsWith("/api/tts")) {
+        requests.push(new Request(url, init));
+        return edgeSpeechResponse(gap);
+      }
+      throw new Error("Unexpected media request");
     });
-    vi.stubGlobal("fetch", fetchMock);
-
+    let saved = false;
     const saveSectionAudio = vi.fn(async () => {
-      throw new Error(
-        "saveSectionAudio should not run when cached section audio is available",
-      );
+      saved = true;
     });
-
-    let uploadedBytes: Uint8Array | null = null;
+    let upload = new Uint8Array();
     const result = await assembleArticleAudio({
-      aiCostSource: "article_audio_export",
       article,
       albumTitle: "Curio Garden Article Audio",
       baseUrl: "https://curiogarden.org",
-      preferredProvider: "edge",
-      getCachedSectionAudioUrls: async () => ({
-        "section-0": firstSectionUrl,
-        "section-1": secondSectionUrl,
+      aiCostSource: "article_audio_export",
+      getCachedSectionAudio: async () => ({
+        urls: {
+          summary: "https://cdn.test/summary",
+          "section-0": saved
+            ? "https://cdn.test/gap"
+            : "https://cdn.test/marin",
+          "section-1": "https://cdn.test/last",
+        },
+        metadata: {
+          summary: aria,
+          "section-0": saved ? aria : { ...aria, voiceId: "marin" },
+          "section-1": aria,
+        },
+        byteLengths: { summary: lead.length },
       }),
       saveSectionAudio,
       saveCombinedAudio: async ({ stream, contentType }) => {
         expect(contentType).toBe("audio/mpeg");
-        uploadedBytes = await readStreamBytes(stream);
-
-        return {
-          storageId: "combined-storage",
-          byteLength: uploadedBytes.byteLength,
-        };
+        expect(saved).toBe(true);
+        expect(fetched).toHaveLength(3);
+        upload = new Uint8Array(await new Response(stream).arrayBuffer());
+        return { storageId: "combined", byteLength: upload.length };
       },
     });
-
-    const expectedTag = addMp3Metadata(new Uint8Array(), {
-      title: article.title,
-      artist: "Curio Garden",
-      album: "Curio Garden Article Audio",
-    });
-
-    expect(saveSectionAudio).not.toHaveBeenCalled();
-    expect(result.storageId).toBe("combined-storage");
-    expect(result.generatedSectionCount).toBe(0);
-    expect(result.reusedSectionCount).toBe(2);
-    expect(result.byteLength).toBe(
-      expectedTag.byteLength +
-        firstSectionBytes.byteLength +
-        secondSectionBytes.byteLength,
+    const tags = new TextDecoder()
+      .decode(upload.slice(0, -864))
+      .replaceAll("\0", "");
+    expect(tags).toContain("The Shire");
+    expect(tags).toContain("Curio Garden Article Audio");
+    expect(tags).toContain("cover-art");
+    expect(upload.slice(-864)).toEqual(
+      new Uint8Array([...lead, ...gap, ...last]),
     );
-    expect(Array.from(uploadedBytes ?? new Uint8Array())).toEqual([
-      ...Array.from(expectedTag),
-      ...Array.from(firstSectionBytes),
-      ...Array.from(secondSectionBytes),
+    expect(result).toMatchObject({
+      metadata: aria,
+      generatedSectionCount: 1,
+      reusedSectionCount: 2,
+      sectionCount: 3,
+    });
+    expect(fetched).toEqual([
+      "https://cdn.test/summary",
+      "https://curiogarden.org/api/tts",
+      "https://cdn.test/last",
+      "https://cdn.test/summary",
+      "https://cdn.test/gap",
+      "https://cdn.test/last",
     ]);
-    expect(fetchMock).toHaveBeenCalledTimes(5);
-  });
-
-  it("rejects same-provider audio when any TTS profile field drifts", async () => {
-    vi.stubEnv("TTS_PRIMARY_PROVIDER", "openai");
-    const expected = getTtsMetadata(getTtsProfile("openai"));
-    const voiceId = expected.voiceId === "marin" ? "cedar" : "marin";
-    const mismatched = {
-      ...expected,
-      voiceId,
-      ttsCacheKey: buildTtsCacheKey({ ...expected, voiceId }),
-    };
-    vi.spyOn(ttsClient, "generateTtsAudioWithMetadata").mockResolvedValue({
-      blob: new Blob([Uint8Array.of(0xff, 0xfb)], { type: "audio/mpeg" }),
-      metadata: mismatched,
-    });
-    const saveSectionAudio = vi.fn(async () => "https://cdn.test/section.mp3");
-
-    await expect(
-      assembleArticleAudio({
-        aiCostSource: "article_audio_export",
-        article: {
-          _id: "article-profile-drift" as Id<"articles">,
-          title: "Profile drift",
-          summary:
-            "This summary is deliberately long enough to produce a speech request.",
-        },
-        albumTitle: "Curio Garden Article Audio",
-        baseUrl: "https://curiogarden.org",
-        preferredProvider: "openai",
-        getCachedSectionAudioUrls: async () => ({}),
-        saveSectionAudio,
-        saveCombinedAudio: async () => ({
-          storageId: "combined-storage",
-          byteLength: 1,
-        }),
-      }),
-    ).rejects.toThrow(
-      `TTS profile mismatch for summary: expected ${expected.ttsCacheKey}, received ${mismatched.ttsCacheKey}.`,
+    expect(requests[0].headers.get(TTS_AI_COST_SOURCE_HEADER)).toBe(
+      "article_audio_export",
     );
-    expect(saveSectionAudio).not.toHaveBeenCalled();
-  });
-
-  it("uses the initiating server profile even when the worker environment differs", async () => {
-    vi.stubEnv("TTS_PRIMARY_PROVIDER", "openai");
-    const requestedProfile = {
-      provider: "edge" as const,
-      model: "edge-tts",
-      voiceId: "en-US-AriaNeural",
-      promptVersion: "edge-default",
-      ttsNormVersion: "ttsNorm:3",
-    };
-    const requestedMetadata = {
-      ...requestedProfile,
-      ttsCacheKey: buildTtsCacheKey(requestedProfile),
-    };
-    const sectionUrl = "https://cdn.test/authoritative-profile.mp3";
-    const generate = vi
-      .spyOn(ttsClient, "generateTtsAudioWithMetadata")
-      .mockResolvedValue({
-        blob: new Blob([Uint8Array.of(0xff, 0xfb)], { type: "audio/mpeg" }),
-        metadata: requestedMetadata,
-      });
-    vi.stubGlobal(
-      "fetch",
-      vi.fn(async (input: RequestInfo | URL) => {
-        const url = String(input);
-        if (url === sectionUrl) {
-          return createStreamOnlyAudioResponse(Uint8Array.of(0xff, 0xfb));
-        }
-        if (url.endsWith("/api/article/Profile_authority/artwork")) {
-          return new Response("not found", { status: 404 });
-        }
-        throw new Error(`Unexpected fetch request: ${url}`);
-      }),
-    );
-
-    const result = await assembleArticleAudio({
-      aiCostSource: "article_audio_export",
-      article: {
-        _id: "article-profile-authority" as Id<"articles">,
-        title: "Profile authority",
-        slug: "Profile_authority",
-        summary:
-          "This summary is deliberately long enough to produce a speech request.",
-      },
-      albumTitle: "Curio Garden Article Audio",
-      baseUrl: "https://curiogarden.org",
-      requestedTtsMetadata: requestedMetadata,
-      getCachedSectionAudioUrls: async () => ({}),
-      saveSectionAudio: async () => sectionUrl,
-      saveCombinedAudio: async ({ stream }) => {
-        await readStreamBytes(stream);
-        return { storageId: "combined-storage", byteLength: 2 };
-      },
-    });
-
-    expect(generate).toHaveBeenCalledWith(
-      expect.objectContaining({
+    expect(await readTtsRequest(requests[0], "/api/tts")).toMatchObject({
+      body: {
+        text: expect.stringContaining("Hobbiton"),
         provider: "edge",
-        voiceId: "en-US-AriaNeural",
-        expectedTtsCacheKey: requestedMetadata.ttsCacheKey,
-      }),
-      expect.any(Object),
-    );
-    expect(result.metadata).toEqual(requestedMetadata);
-  });
-
-  it("falls back to the current profile when stored requested metadata is stale", async () => {
-    vi.stubEnv("TTS_PRIMARY_PROVIDER", "openai");
-    const currentMetadata = getTtsMetadata(getTtsProfile());
-    const staleProfile = {
-      provider: "edge" as const,
-      model: "edge-tts",
-      voiceId: "en-US-AriaNeural",
-      promptVersion: "edge-default",
-      ttsNormVersion: "ttsNorm:1",
-    };
-    const staleMetadata = {
-      ...staleProfile,
-      ttsCacheKey: buildTtsCacheKey(staleProfile),
-    };
-    const sectionUrl = "https://cdn.test/current-profile.mp3";
-    const generate = vi
-      .spyOn(ttsClient, "generateTtsAudioWithMetadata")
-      .mockResolvedValue({
-        blob: new Blob([Uint8Array.of(0xff, 0xfb)], { type: "audio/mpeg" }),
-        metadata: currentMetadata,
-      });
-    vi.stubGlobal(
-      "fetch",
-      vi.fn(async (input: RequestInfo | URL) => {
-        const url = String(input);
-        if (url === sectionUrl) {
-          return createStreamOnlyAudioResponse(Uint8Array.of(0xff, 0xfb));
-        }
-        if (url.endsWith("/api/article/Stale_profile/artwork")) {
-          return new Response("not found", { status: 404 });
-        }
-        throw new Error(`Unexpected fetch request: ${url}`);
-      }),
-    );
-
-    const result = await assembleArticleAudio({
-      aiCostSource: "article_audio_export",
-      article: {
-        _id: "article-stale-profile" as Id<"articles">,
-        title: "Stale profile",
-        slug: "Stale_profile",
-        summary:
-          "This summary is deliberately long enough to produce a speech request.",
-      },
-      albumTitle: "Curio Garden Article Audio",
-      baseUrl: "https://curiogarden.org",
-      requestedTtsMetadata: staleMetadata,
-      getCachedSectionAudioUrls: async () => ({}),
-      saveSectionAudio: async () => sectionUrl,
-      saveCombinedAudio: async ({ stream }) => {
-        await readStreamBytes(stream);
-        return { storageId: "combined-storage", byteLength: 2 };
+        voiceId: aria.voiceId,
+        expectedTtsCacheKey: aria.ttsCacheKey,
       },
     });
-
-    expect(generate).toHaveBeenCalledTimes(1);
-    expect(generate).toHaveBeenNthCalledWith(
-      1,
-      expect.objectContaining({
-        provider: currentMetadata.provider,
-        voiceId: currentMetadata.voiceId,
-        expectedTtsCacheKey: currentMetadata.ttsCacheKey,
-      }),
-      expect.any(Object),
+    expect(saveSectionAudio).toHaveBeenCalledOnce();
+    expect(saveSectionAudio).toHaveBeenCalledWith(
+      expect.objectContaining({ sectionKey: "section-0", metadata: aria }),
     );
-    expect(result.metadata).toEqual(currentMetadata);
   });
 
-  it("restarts a fallback export so every packaged section uses the produced profile", async () => {
-    vi.stubEnv("TTS_PRIMARY_PROVIDER", "openai");
-    vi.stubEnv("TTS_QUOTA_BYPASS_SECRET", "internal-secret");
-    vi.stubEnv("VERCEL_AUTOMATION_BYPASS_SECRET", "preview-secret");
-    const openAiMetadata = getTtsMetadata(getTtsProfile("openai"));
-    const edgeMetadata = getTtsMetadata(getTtsProfile("edge"));
-    const article: ArticleAudioSource = {
-      _id: "article-provider-fallback" as Id<"articles">,
-      title: "Provider fallback",
-      slug: "Provider_fallback",
-      summary: "The lead section is generated before the provider changes.",
-      sections: [
-        createTestSection({
-          title: "Middle",
-          level: 2,
-          content:
-            "This section triggers the provider fallback without invalidating earlier work.",
-        }),
-        createTestSection({
-          title: "Final",
-          level: 2,
-          content:
-            "This section should use the fallback provider on its first attempt.",
-        }),
-      ],
-    };
-    const sections = getArticleAudioSections(article);
-    const [leadSection, middleSection, finalSection] = sections;
-    if (!leadSection || !middleSection || !finalSection) {
-      throw new Error("Expected lead, middle, and final narration tracks.");
-    }
-
-    const generationRequests: Array<{
-      text: string;
-      provider?: string;
-      expectedTtsCacheKey?: string;
-    }> = [];
-    const generationHeaders: Headers[] = [];
-    const generate = vi
-      .spyOn(ttsClient, "generateTtsAudioWithMetadata")
-      .mockImplementation(async (request, options) => {
-        generationRequests.push(request);
-        generationHeaders.push(new Headers(options?.headers));
-        const metadata =
-          request.provider === "edge" || request.text === middleSection.text
-            ? edgeMetadata
-            : openAiMetadata;
-        return {
-          blob: new Blob([`${metadata.provider}:${request.text}`], {
-            type: "audio/mpeg",
-          }),
-          metadata,
-        };
-      });
-    const saveSectionAudio = vi.fn(
-      async ({
-        sectionKey,
-        metadata,
-      }: {
-        sectionKey: string;
-        metadata: TtsMetadata;
-      }) => `https://cdn.test/${sectionKey}-${metadata.provider}.mp3`,
-    );
-    const finalEdgeCachedUrl = `https://cdn.test/${finalSection.sectionKey}-edge-cached.mp3`;
-    const cacheLookups: string[] = [];
-    const getCachedSectionAudioUrls = vi.fn(
-      async ({ ttsCacheKey }: { ttsCacheKey: string }) => {
-        cacheLookups.push(ttsCacheKey);
-        return ttsCacheKey === edgeMetadata.ttsCacheKey && finalSection
-          ? { [finalSection.sectionKey]: finalEdgeCachedUrl }
-          : {};
-      },
-    );
-    const fetchedSectionUrls: string[] = [];
-    vi.stubGlobal(
-      "fetch",
-      vi.fn(async (input: RequestInfo | URL) => {
-        const url = String(input);
-        if (url.startsWith("https://cdn.test/")) {
-          fetchedSectionUrls.push(url);
-          return createStreamOnlyAudioResponse(Uint8Array.of(0xff, 0xfb));
+  it("finishes a slow cold section and overlapping cover art before starting the combined upload", async () => {
+    vi.useFakeTimers();
+    vi.stubEnv("TTS_QUOTA_BYPASS_SECRET", "test-only");
+    const clips = new Map<string, Blob>();
+    const urls: Record<string, string> = {};
+    const metadata: Record<string, typeof aria> = {};
+    const byteLengths: Record<string, number> = {};
+    const started = Date.now();
+    let middleStarted = false;
+    let uploaded = false;
+    vi.stubGlobal("fetch", async (url: string, init: RequestInit) => {
+      if (url.endsWith("/artwork")) {
+        await new Promise((resolve) => setTimeout(resolve, 25_000));
+        return new Response("cold-cover", {
+          headers: { "Content-Type": "image/png" },
+        });
+      }
+      if (url.endsWith("/api/tts")) {
+        const { text } = JSON.parse(String(init.body));
+        if (text.includes("Hobbiton")) {
+          middleStarted = true;
+          await new Promise((resolve) => setTimeout(resolve, 35_000));
         }
-        if (url.endsWith("/api/article/Provider_fallback/artwork")) {
-          return new Response("not found", { status: 404 });
-        }
-        throw new Error(`Unexpected fetch request: ${url}`);
-      }),
-    );
-
-    const result = await assembleArticleAudio({
-      aiCostSource: "article_audio_export",
+        return edgeSpeechResponse(clip(clips.size + 1));
+      }
+      return new Response(clips.get(url));
+    });
+    const task = assembleArticleAudio({
       article,
-      albumTitle: "Curio Garden Article Audio",
+      albumTitle: "The Shire",
       baseUrl: "https://curiogarden.org",
-      preferredProvider: "openai",
-      getCachedSectionAudioUrls,
-      saveSectionAudio,
+      aiCostSource: "personal_playlist",
+      getCachedSectionAudio: async () => ({ urls, metadata, byteLengths }),
+      saveSectionAudio: async ({ sectionKey, blob }) => {
+        const url = "https://cdn.test/" + sectionKey;
+        urls[sectionKey] = url;
+        metadata[sectionKey] = aria;
+        byteLengths[sectionKey] = blob.size;
+        clips.set(url, blob);
+      },
       saveCombinedAudio: async ({ stream }) => {
-        await readStreamBytes(stream);
-        return { storageId: "combined-storage", byteLength: 6 };
+        uploaded = true;
+        const bytes = new Uint8Array(await new Response(stream).arrayBuffer());
+        expect(new TextDecoder().decode(bytes)).toContain("cold-cover");
+        expect(bytes.slice(-864)).toEqual(
+          new Uint8Array([...clip(1), ...clip(2), ...clip(3)]),
+        );
+        return { storageId: "combined", byteLength: bytes.length };
       },
     });
-
-    expect(cacheLookups).toEqual([
-      openAiMetadata.ttsCacheKey,
-      edgeMetadata.ttsCacheKey,
-    ]);
-    expect(generate).toHaveBeenCalledTimes(3);
-    expect(generationHeaders[0]?.get(TTS_QUOTA_BYPASS_HEADER)).toBeTruthy();
-    expect(generationHeaders[1]?.get(TTS_QUOTA_BYPASS_HEADER)).toBeTruthy();
-    expect(generationHeaders[2]?.get(TTS_QUOTA_BYPASS_HEADER)).toBeNull();
-    expect(
-      generationHeaders.map((headers) =>
-        headers.get("x-vercel-protection-bypass"),
-      ),
-    ).toEqual(["preview-secret", "preview-secret", "preview-secret"]);
-    expect(
-      generationHeaders.map((headers) =>
-        headers.get(TTS_AI_COST_SOURCE_HEADER),
-      ),
-    ).toEqual([
-      "article_audio_export",
-      "article_audio_export",
-      "article_audio_export",
-    ]);
-    expect(
-      generationRequests.map(({ text, provider, expectedTtsCacheKey }) => ({
-        text,
-        provider,
-        expectedTtsCacheKey,
-      })),
-    ).toEqual([
-      {
-        text: leadSection.text,
-        provider: "openai",
-        expectedTtsCacheKey: openAiMetadata.ttsCacheKey,
-      },
-      {
-        text: middleSection.text,
-        provider: "openai",
-        expectedTtsCacheKey: openAiMetadata.ttsCacheKey,
-      },
-      {
-        text: leadSection.text,
-        provider: "edge",
-        expectedTtsCacheKey: edgeMetadata.ttsCacheKey,
-      },
-    ]);
-    expect(saveSectionAudio).toHaveBeenCalledTimes(3);
-    const packagedSectionUrls = fetchedSectionUrls.slice(-sections.length);
-    expect(packagedSectionUrls).toEqual([
-      `https://cdn.test/${leadSection.sectionKey}-edge.mp3`,
-      `https://cdn.test/${middleSection.sectionKey}-edge.mp3`,
-      finalEdgeCachedUrl,
-    ]);
-    expect(packagedSectionUrls.every((url) => url.includes("-edge"))).toBe(
-      true,
-    );
-    expect(result.generatedSectionCount).toBe(1);
-    expect(result.reusedSectionCount).toBe(2);
-    expect(result.metadata).toEqual(edgeMetadata);
+    await vi.waitFor(() => expect(middleStarted).toBe(true));
+    expect(Date.now() - started).toBeLessThan(1_000);
+    await vi.advanceTimersByTimeAsync(34_000);
+    expect(uploaded).toBe(false);
+    await vi.advanceTimersByTimeAsync(1_000);
+    await expect(task).resolves.toMatchObject({ generatedSectionCount: 3 });
+    expect(uploaded).toBe(true);
   });
+
+  it("fetches protected artwork only from the trusted Preview origin with no speech credentials", async () => {
+    vi.stubEnv("VERCEL_ENV", "preview");
+    vi.stubEnv("VERCEL_URL", "preview-test.vercel.app");
+    vi.stubEnv("VERCEL_AUTOMATION_BYPASS_SECRET", "preview-only");
+    vi.stubEnv("TTS_QUOTA_BYPASS_SECRET", "speech-only");
+    const requests: Request[] = [];
+    vi.stubGlobal("fetch", async (url: string, init: RequestInit) => {
+      requests.push(new Request(url, init));
+      return new Response("cover", {
+        headers: { "Content-Type": "image/png" },
+      });
+    });
+    const artwork = (baseUrl: string) =>
+      fetchArticleArtwork({ baseUrl, title: "Hobbiton" });
+    expect(await artwork("https://preview-test.vercel.app")).toMatchObject({
+      description: "Hobbiton",
+      mimeType: "image/png",
+    });
+    await artwork("https://other.vercel.app");
+    expect(requests).toHaveLength(1);
+    expect(requests[0].redirect).toBe("error");
+    expect(Object.fromEntries(requests[0].headers)).toEqual({
+      "x-vercel-protection-bypass": "preview-only",
+    });
+  });
+
+  it("leaves oversized cover art out of the ID3 tag", async () => {
+    vi.stubGlobal(
+      "fetch",
+      async () =>
+        new Response("too large", {
+          headers: {
+            "Content-Type": "image/png",
+            "Content-Length": String(16 * 1024 * 1024),
+          },
+        }),
+    );
+    await expect(
+      fetchArticleArtwork({
+        baseUrl: "https://curiogarden.org",
+        title: "Hobbiton",
+      }),
+    ).resolves.toBeUndefined();
+  });
+
+  it.each(["section", "upload"] as const)(
+    "aborts a stalled %s before the lease runs out",
+    async (stall) => {
+      vi.useFakeTimers();
+      let reportStart!: (signal: AbortSignal | undefined) => void;
+      const started = new Promise<AbortSignal | undefined>((resolve) => {
+        reportStart = resolve;
+      });
+      vi.stubGlobal("fetch", async (url: string, init: RequestInit) => {
+        if (url.endsWith("/artwork"))
+          return new Response(null, { status: 404 });
+        if (url !== "https://upload.test" && stall === "upload")
+          return new Response(clip(1));
+        reportStart(init.signal ?? undefined);
+        return new Promise<Response>(() => {});
+      });
+      const task = assembleArticleAudio({
+        article: { ...article, sections: [] },
+        albumTitle: "The Shire",
+        baseUrl: "https://curiogarden.org",
+        aiCostSource: "article_audio_export",
+        getCachedSectionAudio: async () => ({
+          urls: { summary: "https://cdn.test/lead" },
+          metadata: { summary: aria },
+          byteLengths: {},
+        }),
+        saveSectionAudio: async () => {
+          throw new Error("Unexpected synthesis");
+        },
+        saveCombinedAudio: ({ stream }) =>
+          uploadStreamToConvexStorage("https://upload.test", stream),
+      });
+      const assertion = expect(task).rejects.toThrow(/timed out/i);
+      const signal = await started;
+      expect(signal).toBeDefined();
+      await vi.advanceTimersByTimeAsync(
+        stall === "section" ? 31_000 : 9 * 60_000,
+      );
+      await assertion;
+      expect(signal?.aborted).toBe(true);
+    },
+  );
 });

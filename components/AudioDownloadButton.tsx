@@ -1,4 +1,4 @@
-import type { MouseEventHandler, ReactNode } from "react";
+import type { MouseEventHandler, ReactNode, Ref } from "react";
 
 type SharedProps = {
   label: string;
@@ -9,6 +9,7 @@ type SharedProps = {
 };
 
 type AudioDownloadButtonAsButton = SharedProps & {
+  controlRef?: Ref<HTMLButtonElement>;
   href?: never;
   onClick: MouseEventHandler<HTMLButtonElement>;
   disabled?: boolean;
@@ -16,6 +17,7 @@ type AudioDownloadButtonAsButton = SharedProps & {
 };
 
 type AudioDownloadButtonAsLink = SharedProps & {
+  controlRef?: Ref<HTMLAnchorElement>;
   href: string;
   onClick?: MouseEventHandler<HTMLAnchorElement>;
   disabled?: never;
@@ -26,10 +28,10 @@ type AudioDownloadButtonProps =
   AudioDownloadButtonAsButton | AudioDownloadButtonAsLink;
 
 const baseClassName =
-  "inline-flex min-h-[44px] max-w-full flex-wrap items-center justify-center gap-[8px] break-words rounded-xl border border-border bg-surface-2 px-[20px] py-[10px] text-center text-sm font-semibold leading-snug transition-colors duration-200 [overflow-wrap:anywhere]";
+  "inline-flex min-h-[44px] max-w-full flex-wrap items-center justify-center gap-[8px] break-words rounded-xl border border-border bg-surface-2 px-[20px] py-[10px] text-center text-sm font-semibold leading-snug transition-colors duration-200 [overflow-wrap:anywhere] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent focus-visible:ring-offset-2 focus-visible:ring-offset-background";
 
 const interactiveClassName =
-  "cursor-pointer text-foreground-2 hover:border-accent-border hover:bg-surface-3 hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent focus-visible:ring-offset-2 focus-visible:ring-offset-background";
+  "cursor-pointer text-foreground-2 hover:border-accent-border hover:bg-surface-3 hover:text-foreground";
 
 // Dim disabled state with a color token, never opacity, so text keeps a
 // predictable contrast ratio.
@@ -102,13 +104,15 @@ export const AudioDownloadButton = (props: AudioDownloadButtonProps) => {
   );
 
   if ("href" in props) {
-    const linkProps = props as AudioDownloadButtonAsLink;
+    const { controlRef, href, onClick, download, ariaLabel } =
+      props as AudioDownloadButtonAsLink;
     return (
       <a
-        href={linkProps.href}
-        onClick={linkProps.onClick}
-        download={linkProps.download ?? true}
-        aria-label={linkProps.ariaLabel}
+        ref={controlRef}
+        href={href}
+        onClick={onClick}
+        download={download ?? true}
+        aria-label={ariaLabel}
         className={className}
       >
         {content}
@@ -116,12 +120,15 @@ export const AudioDownloadButton = (props: AudioDownloadButtonProps) => {
     );
   }
 
+  const { controlRef, disabled, onClick, ariaLabel } = props;
+  // Native disabled drops keyboard focus while the export request is pending.
   return (
     <button
+      ref={controlRef}
       type="button"
-      onClick={props.onClick}
-      disabled={props.disabled}
-      aria-label={props.ariaLabel}
+      onClick={disabled ? undefined : onClick}
+      aria-disabled={disabled || undefined}
+      aria-label={ariaLabel}
       className={className}
     >
       {content}

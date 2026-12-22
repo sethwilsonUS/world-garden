@@ -1,5 +1,7 @@
 "use client";
 
+import { useCallback, useLayoutEffect, useRef, useState } from "react";
+
 export type TrayJob = {
   _id: string;
   title: string;
@@ -10,8 +12,10 @@ export type TrayJob = {
   createdAt: number;
   updatedAt: number;
   articleId?: string;
+  matchesCurrentRequest?: boolean;
   lastError?: string;
   downloadHref?: string;
+  producedTtsCacheKey?: string;
   statusLabelOverride?: string;
   progressLabelOverride?: string;
   kind: "export" | "download";
@@ -27,8 +31,48 @@ const statusLabel = (job: TrayJob): string => {
   return "Preparing article audio";
 };
 
-const progressLabel = (job: TrayJob): string => {
+// A historical request for Marin may actually have produced Aria.
+const recordedVoice = (job: TrayJob): string | undefined => {
+  if (job.status !== "ready") return undefined;
+  const key = job.producedTtsCacheKey;
+  if (key?.startsWith("tts:edge:edge-tts:en-US-AriaNeural:")) return "Aria";
+  if (key?.startsWith("tts:openai:gpt-4o-mini-tts:marin:")) return "Marin";
+  return undefined;
+};
+
+const describeRecording = (job: TrayJob, jobs: TrayJob[]) => {
+  const title = job.title;
+  if (job.kind !== "export" || job.status !== "ready") return { title };
+  const voice = recordedVoice(job);
+  if (voice) {
+    return {
+      title: `${title}, narrated by ${voice}`,
+      detail: `Narrated by ${voice}.`,
+    };
+  }
+
+  // Reusing a file can change its position in the tray, but not its creation order.
+  const recordings = jobs
+    .filter(
+      (other) =>
+        other.kind === "export" &&
+        other.status === "ready" &&
+        other.title === title,
+    )
+    .toSorted(
+      (a, b) => a.createdAt - b.createdAt || a._id.localeCompare(b._id),
+    );
+  if (recordings.length < 2) return { title };
+  const position = `${recordings.indexOf(job) + 1} of ${recordings.length}`;
+  return {
+    title: `${title}, recording ${position}`,
+    detail: `Recording ${position}.`,
+  };
+};
+
+const progressLabel = (job: TrayJob, detail?: string): string => {
   if (job.progressLabelOverride) return job.progressLabelOverride;
+  if (detail) return detail;
   if (job.status === "ready") return "Your article audio file is ready.";
   if (job.status === "failed") {
     return (
@@ -126,6 +170,7 @@ const ExportIcon = ({ status }: { status: TrayJob["status"] }) => {
     </svg>
   );
 };
+
 export const ArticleAudioExportTray = ({
   jobs,
   onDismiss,
@@ -134,11 +179,92 @@ export const ArticleAudioExportTray = ({
   assertiveAnnouncement,
 }: {
   jobs: TrayJob[];
-  onDismiss: (exportId: string) => void;
-  onRetry: (articleId: string) => void;
+  onDismiss: (exportId: string) => void | Promise<void>;
+  onRetry: (
+    articleId: string,
+    title: string,
+    exportId: string,
+  ) => void | Promise<unknown>;
   politeAnnouncement: string;
   assertiveAnnouncement: string;
 }) => {
+  const [actionError, setActionError] = useState<{
+    exportId: string;
+    message: string;
+  } | null>(null);
+  const trayRef = useRef<HTMLElement>(null);
+  const pendingDismissFocus = useRef<{
+    dismiss: HTMLButtonElement;
+    retryArticleId?: string;
+  } | null>(null);
+  const retainTrayFocus = useCallback((button: HTMLButtonElement | null) => {
+    if (!button) return;
+    return () => {
+      if (document.activeElement === button) {
+        const dismiss = button
+          .closest("article")
+          ?.querySelector<HTMLButtonElement>("[data-dismiss-export]");
+        if (dismiss) {
+          pendingDismissFocus.current = {
+            dismiss,
+            retryArticleId: button.dataset.retryArticleId,
+          };
+        }
+      }
+    };
+  }, []);
+
+  useLayoutEffect(() => {
+    const pending = pendingDismissFocus.current;
+    pendingDismissFocus.current = null;
+    if (!pending || document.activeElement !== document.body) return;
+    const { dismiss, retryArticleId } = pending;
+    // Retry usually keeps the same card. Reusing another export removes it.
+    if (dismiss.isConnected) {
+      dismiss.focus();
+      return;
+    }
+    const sameArticle = retryArticleId
+      ? jobs.findIndex(
+          (job) =>
+            job.articleId === retryArticleId &&
+            job.matchesCurrentRequest &&
+            job.status !== "failed",
+        )
+      : -1;
+    const index =
+      sameArticle >= 0 ? sameArticle : Number(dismiss.dataset.dismissExport);
+    const buttons = trayRef.current?.querySelectorAll<HTMLButtonElement>(
+      "[data-dismiss-export]",
+    );
+    const adjacent = buttons?.[Math.min(index, buttons.length - 1)];
+    (
+      adjacent ??
+      document.querySelector<HTMLElement>(
+        "[data-article-listening-controls] a[download]",
+      ) ??
+      document.getElementById("main-content")
+    )?.focus();
+  }, [jobs]);
+
+  const runAction = async (
+    exportId: string,
+    action: () => void | Promise<unknown>,
+  ) => {
+    setActionError(null);
+    try {
+      await action();
+    } catch (error) {
+      setActionError({
+        exportId,
+        message:
+          error instanceof Error
+            ? error.message
+            : "Could not update this download. Refresh the page and try again.",
+      });
+    }
+  };
+
   if (jobs.length === 0) {
     return (
       <>
@@ -172,12 +298,16 @@ export const ArticleAudioExportTray = ({
       </div>
 
       <section
+        ref={trayRef}
         aria-label="Audio downloads"
         className="pointer-events-none fixed inset-x-[16px] bottom-[calc(16px+var(--now-playing-height,0px))] z-[70] flex justify-end"
         style={{ paddingBottom: "env(safe-area-inset-bottom)" }}
       >
         <div className="pointer-events-auto flex max-h-[calc(100dvh_-_32px_-_var(--now-playing-height,0px)_-_env(safe-area-inset-bottom))] w-full max-w-[26rem] flex-col gap-[12px] overflow-y-auto overscroll-contain pr-[2px]">
-          {jobs.map((job) => {
+          {jobs.map((job, index) => {
+            const recording = describeRecording(job, jobs);
+            const downloadLabel =
+              job.kind === "download" ? "Download again" : "Download MP3";
             const progressPercent =
               job.sectionCount > 0
                 ? Math.max(
@@ -219,15 +349,19 @@ export const ArticleAudioExportTray = ({
                         {job.title}
                       </h2>
                       <p className="mt-2 text-sm leading-[1.6] text-foreground-2">
-                        {progressLabel(job)}
+                        {progressLabel(job, recording.detail)}
                       </p>
                     </div>
 
                     <button
                       type="button"
-                      onClick={() => onDismiss(job._id)}
+                      onClick={() =>
+                        void runAction(job._id, () => onDismiss(job._id))
+                      }
                       className="inline-flex min-h-[44px] min-w-[44px] items-center justify-center rounded-xl border border-border bg-surface-2 text-muted transition-colors duration-200 hover:bg-surface-3 hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent focus-visible:ring-offset-2 focus-visible:ring-offset-background"
-                      aria-label={`Dismiss audio download status for ${job.title}`}
+                      ref={retainTrayFocus}
+                      data-dismiss-export={index}
+                      aria-label={`Dismiss audio download status for ${recording.title}`}
                     >
                       <svg
                         viewBox="0 0 24 24"
@@ -245,6 +379,12 @@ export const ArticleAudioExportTray = ({
                       </svg>
                     </button>
                   </div>
+
+                  {actionError?.exportId === job._id && (
+                    <p className="mt-2 text-sm text-serious" role="alert">
+                      {actionError.message}
+                    </p>
+                  )}
 
                   {job.status === "running" && (
                     <div
@@ -271,24 +411,28 @@ export const ArticleAudioExportTray = ({
                           `/api/article/audio-export/${job._id}?download=1`
                         }
                         className="btn-primary min-h-[44px] max-w-full flex-wrap px-[16px] py-[8px] text-center text-sm no-underline"
-                        aria-label={`Download audio for ${job.title}`}
+                        aria-label={`${downloadLabel} for ${recording.title}`}
                         download
                       >
-                        {job.kind === "download"
-                          ? "Download again"
-                          : "Download MP3"}
+                        {downloadLabel}
                       </a>
                     ) : job.status === "failed" && job.articleId ? (
                       <button
+                        ref={retainTrayFocus}
+                        data-retry-article-id={job.articleId}
                         type="button"
-                        onClick={() => onRetry(job.articleId!)}
+                        onClick={() =>
+                          void runAction(job._id, () =>
+                            onRetry(job.articleId!, job.title, job._id),
+                          )
+                        }
                         className="btn-primary min-h-[44px] max-w-full flex-wrap px-[16px] py-[8px] text-center text-sm"
                       >
                         Retry export
                       </button>
                     ) : job.status === "queued" ? (
                       <span className="inline-flex min-h-[44px] max-w-full flex-wrap items-center rounded-xl border border-border bg-surface-2 px-[16px] py-[8px] text-sm font-semibold leading-snug text-foreground-2">
-                        Queued
+                        {job.statusLabelOverride ?? "Queued"}
                       </span>
                     ) : (
                       <span className="inline-flex min-h-[44px] max-w-full flex-wrap items-center rounded-xl border border-accent-border bg-accent-bg px-[16px] py-[8px] text-sm font-semibold leading-snug text-accent">

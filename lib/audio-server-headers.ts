@@ -1,4 +1,5 @@
-import { TTS_QUOTA_BYPASS_HEADER } from "./tts-quota-headers";
+import { isLocalSpeechMode } from "./runtime-mode";
+import { signTtsRequest } from "./tts-request-attestation";
 import {
   AUDIO_CACHE_READ_ATTESTATION_SCOPE,
   AUDIO_CACHE_READ_RESULT_ATTESTATION_SCOPE,
@@ -20,7 +21,6 @@ import {
   requireServerAttestationSecret,
   type ServerAttestation,
 } from "./server-attestation";
-import { createTtsQuotaBypassHeaderValue } from "./tts-quota-bypass-attestation";
 import { isTrustedAudioGenerationBaseUrl } from "./audio-generation-url";
 import {
   createTtsSourceAttestationHeaderValue,
@@ -28,8 +28,6 @@ import {
   TTS_AI_COST_SOURCE_HEADER,
   type TtsAiCostSource,
 } from "./tts-source-attestation";
-
-export { TTS_QUOTA_BYPASS_HEADER };
 
 export const createAudioCacheReadAttestation = async (
   args: AudioCacheReadAttestationPayload,
@@ -92,19 +90,6 @@ const getVercelAutomationBypassHeaders = (): Record<string, string> => {
   return headers;
 };
 
-export const getTtsQuotaBypassHeaders = async (
-  baseUrl: string,
-): Promise<Record<string, string> | undefined> => {
-  assertTrustedDestination(baseUrl);
-  const headers = getVercelAutomationBypassHeaders();
-  if (process.env.TTS_QUOTA_BYPASS_SECRET?.trim()) {
-    headers[TTS_QUOTA_BYPASS_HEADER] = await createTtsQuotaBypassHeaderValue();
-  }
-
-  return Object.keys(headers).length > 0 ? headers : undefined;
-};
-
-/** Edge-only public generation never needs authority to bypass OpenAI quota. */
 export const getEdgeTtsGenerationHeaders = (
   baseUrl: string,
 ): Record<string, string> | undefined => {
@@ -116,7 +101,6 @@ export const getEdgeTtsGenerationHeaders = (
 export const getTrustedTtsGenerationHeaders = async (
   baseUrl: string,
   source: TtsAiCostSource,
-  options: { bypassOpenAiQuota?: boolean } = {},
 ): Promise<Record<string, string>> => {
   assertTrustedDestination(baseUrl);
   const headers: Record<string, string> = {
@@ -127,13 +111,30 @@ export const getTrustedTtsGenerationHeaders = async (
     try {
       headers[TTS_AI_COST_SOURCE_ATTESTATION_HEADER] =
         await createTtsSourceAttestationHeaderValue(source);
-    } catch {
-      // Attribution is fail-open; the route records an unsigned claim as unknown.
-    }
-    if (options.bypassOpenAiQuota) {
-      headers[TTS_QUOTA_BYPASS_HEADER] =
-        await createTtsQuotaBypassHeaderValue();
+    } catch (error) {
+      if (!(error instanceof DOMException && error.name === "AbortError")) {
+        console.warn("[ai-cost-ledger] Speech attribution unavailable.");
+      }
     }
   }
   return headers;
 };
+
+/** Both the source and the exact serialized request need fresh proofs on
+ * every chunk. A recording can run longer than either proof is valid. */
+export const getTrustedTtsGenerationOptions = (
+  apiBaseUrl: string,
+  source: TtsAiCostSource,
+  signal?: AbortSignal,
+) => ({
+  apiBaseUrl,
+  signal,
+  async signRequest(url: string, body: string, headers: Headers) {
+    if (isLocalSpeechMode()) return;
+    const trusted = await getTrustedTtsGenerationHeaders(url, source);
+    for (const [name, value] of Object.entries(trusted)) {
+      headers.set(name, value);
+    }
+    await signTtsRequest(url, body, headers);
+  },
+});

@@ -101,7 +101,7 @@ const getMemberContent = ({
 const guestContent = (): NoteContent => ({
   kind: "guest",
   title: "No account needed.",
-  body: "Sign in for more natural narration, a synced Library, and your personal podcast playlist.",
+  body: "Sign in to sync your Library and listening progress and create a personal podcast playlist.",
   action: (
     <SignInButton>
       <button type="button" className={inlineActionClass}>
@@ -114,13 +114,13 @@ const guestContent = (): NoteContent => ({
 const connectingContent = (): NoteContent => ({
   kind: "status",
   title: "Connecting your account.",
-  body: "Article audio uses the standard article voice until your account is ready.",
+  body: "You can keep reading and listening.",
 });
 
 const degradedContent = (): NoteContent => ({
   kind: "status",
   title: "Account connection paused.",
-  body: "Browsing still works. Synced bookmarks, playlists, and more natural narration return when the connection recovers.",
+  body: "You can keep reading and listening. Your Library and playlists will sync when the connection returns.",
 });
 
 export const HomeAuthStatusBanner = () => {

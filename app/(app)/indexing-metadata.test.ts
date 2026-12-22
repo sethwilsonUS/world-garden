@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { metadata as aboutMetadata } from "./about/page";
+import { dynamic as aboutDynamic, metadata as aboutMetadata } from "./about/page";
 import { metadata as accountMetadata } from "./account/page";
 import { metadata as dashboardMetadata } from "./dashboard/page";
 import { metadata as feedbackMetadata } from "./feedback/page";
@@ -7,13 +7,23 @@ import { metadata as homeMetadata } from "./page";
 import { metadata as libraryMetadata } from "./library/layout";
 import { metadata as podcastsMetadata } from "./podcasts/page";
 import { generateMetadata as generatePodcastMetadata } from "./podcasts/[slug]/page";
-import { metadata as privacyMetadata } from "./privacy/page";
+import {
+  dynamic as privacyDynamic,
+  metadata as privacyMetadata,
+} from "./privacy/page";
 import { metadata as searchMetadata } from "./search/page";
 import { metadata as signInMetadata } from "./sign-in/[[...sign-in]]/page";
 import { metadata as termsMetadata } from "./terms/page";
 import { metadata as trendingMetadata } from "./trending/layout";
 
 describe("public indexing metadata", () => {
+  it.each([
+    ["about", aboutDynamic],
+    ["privacy", privacyDynamic],
+  ])("renders %s dynamically with the authenticated app layout", (_name, dynamic) => {
+    expect(dynamic).toBe("force-dynamic");
+  });
+
   it.each([
     ["home", homeMetadata, "/"],
     ["about", aboutMetadata, "/about"],

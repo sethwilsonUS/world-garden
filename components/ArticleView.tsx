@@ -2,7 +2,7 @@
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useData, type Article } from "@/lib/data-context";
-import { useHistory } from "@/hooks/useHistory";
+import { useArticleVisit } from "@/hooks/useHistory";
 import { useArticlePlayback } from "./ArticlePlaybackProvider";
 import {
   useArticleContext,
@@ -46,18 +46,14 @@ export const ArticleView = ({ slug }: { slug: string }) => (
 
 const ArticleViewContent = ({ slug }: { slug: string }) => {
   const { fetchArticle } = useData();
-  const { recordVisit, getProgress } = useHistory();
 
   const [fetchedArticle, setFetchedArticle] = useState<ArticleData | null>(
     null,
   );
   const [fetching, setFetching] = useState(true);
   const [fetchError, setFetchError] = useState<string | null>(null);
-  const [showResumeBanner, setShowResumeBanner] = useState(false);
-  const [savedProgressState, setSavedProgressState] = useState<{
-    sectionKey?: string;
-    sectionIndex?: number | null;
-  } | null>(null);
+  const savedProgress = useArticleVisit(slug, fetchedArticle?.title);
+  const [resumeDismissed, setResumeDismissed] = useState(false);
   const [heroLightbox, setHeroLightbox] = useState<LightboxState>(null);
   const [heroImageAnalysis, setHeroImageAnalysis] =
     useState<AdaptiveImageAnalysis | null>(null);
@@ -121,41 +117,17 @@ const ArticleViewContent = ({ slug }: { slug: string }) => {
     contextBlocks,
   ]);
 
-  const updateResumePrompt = useCallback(() => {
-    const progress = getProgress(slug);
-    if (
-      progress?.lastSectionKey &&
-      progress.lastSectionKey !== "summary" &&
-      progress.lastSectionIndex != null
-    ) {
-      setSavedProgressState({
-        sectionKey: progress.lastSectionKey,
-        sectionIndex: progress.lastSectionIndex,
-      });
-      setShowResumeBanner(true);
-      return;
-    }
-
-    setSavedProgressState(null);
-    setShowResumeBanner(false);
-  }, [getProgress, slug]);
-
   const loadArticle = useCallback(() => {
     fetchTriggered.current = true;
     fetchArticle({ slug })
-      .then((result) => {
-        const article = result as ArticleData;
-        setFetchedArticle(article);
-        updateResumePrompt();
-        recordVisit(slug, article.title);
-      })
+      .then((result) => setFetchedArticle(result as ArticleData))
       .catch((error) =>
         setFetchError(
           error instanceof Error ? error.message : "Failed to load article",
         ),
       )
       .finally(() => setFetching(false));
-  }, [fetchArticle, recordVisit, slug, updateResumePrompt]);
+  }, [fetchArticle, slug]);
 
   useEffect(() => {
     if (fetchTriggered.current) return;
@@ -211,16 +183,16 @@ const ArticleViewContent = ({ slug }: { slug: string }) => {
   const sections = displayArticle.sections ?? [];
 
   const handleResume = () => {
-    if (!savedProgressState?.sectionKey) return;
-    setShowResumeBanner(false);
+    if (!savedProgress?.lastSectionKey) return;
+    setResumeDismissed(true);
     audioActions?.resume(
-      savedProgressState.sectionKey,
-      savedProgressState.sectionIndex ?? null,
+      savedProgress.lastSectionKey,
+      savedProgress.lastSectionIndex ?? null,
     );
   };
 
   const handleStartFromBeginning = () => {
-    setShowResumeBanner(false);
+    setResumeDismissed(true);
     audioActions?.startFromBeginning();
   };
 
@@ -241,6 +213,7 @@ const ArticleViewContent = ({ slug }: { slug: string }) => {
               sectionDurations={audioState.sectionDurations}
               playback={audioState.playback}
               onPlayAll={audioActions.playAll}
+              onRetry={audioActions.retry}
               onWarmPlayAll={audioActions.warmPlayAll}
               onStopPlayAll={audioActions.stopPlayAll}
               onTogglePlayAll={audioActions.togglePlayAll}
@@ -253,7 +226,6 @@ const ArticleViewContent = ({ slug }: { slug: string }) => {
               downloadStage={audioState.download.stage}
               playbackRate={audioState.playbackRate}
               onPlaybackRateChange={audioActions.changePlaybackRate}
-              fallbackVoiceNotice={audioState.fallbackVoiceNotice}
             />
           ) : (
             <p
@@ -265,16 +237,22 @@ const ArticleViewContent = ({ slug }: { slug: string }) => {
           )}
         </div>
 
-        {showResumeBanner &&
-          savedProgressState &&
+        {audioState?.download.error && (
+          <p className="alert-banner alert-error mt-4 text-sm" role="alert">
+            {audioState.download.error}
+          </p>
+        )}
+
+        {!resumeDismissed &&
+          savedProgress?.lastSectionKey &&
+          savedProgress.lastSectionKey !== "summary" &&
+          savedProgress.lastSectionIndex != null &&
           audioState?.playback.status === "idle" && (
             <div className="mt-4">
               <ResumeBanner
                 sectionLabel={
-                  savedProgressState.sectionIndex != null
-                    ? (sections[savedProgressState.sectionIndex]?.title ??
-                      "previous section")
-                    : "summary"
+                  sections[savedProgress.lastSectionIndex]?.title ??
+                  "previous section"
                 }
                 onResume={handleResume}
                 onStartOver={handleStartFromBeginning}
@@ -282,15 +260,21 @@ const ArticleViewContent = ({ slug }: { slug: string }) => {
             </div>
           )}
 
-        {audioState?.error && audioActions && (
-          <div className="mt-4">
-            <AudioErrorNotice
-              error={audioState.error}
-              retryLabel={audioState.retryLabel}
-              onRetry={audioActions.retry}
-            />
-          </div>
-        )}
+        {/* The persistent player owns Play all failures, even on this page. */}
+        {audioState?.error &&
+          audioActions &&
+          !(
+            audioState.playback.status === "error" &&
+            audioState.playback.mode === "play_all"
+          ) && (
+            <div className="mt-4">
+              <AudioErrorNotice
+                error={audioState.error}
+                retryLabel={audioState.retryLabel}
+                onRetry={audioActions.retry}
+              />
+            </div>
+          )}
 
         <div
           role="group"

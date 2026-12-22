@@ -1,5 +1,6 @@
 // @vitest-environment jsdom
 
+import { ArticleReaderContext } from "@/hooks/useHistory";
 import { useEffect } from "react";
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
@@ -61,46 +62,48 @@ describe("BadgeProgressToastProvider", () => {
     expect(markup).toContain("hello");
   });
 
-  it("shows one toast per awarded badge", async () => {
+  it("shows one toast per awarded badge until switching readers", async () => {
     await act(async () => {
       root.render(
-        <BadgeProgressToastProvider>
-          <TriggerToasts
-            articleTitle="Roman roads"
-            badges={[
-              {
-                key: "history",
-                label: "History",
-                description: "Stories of empires.",
-                glyph: "quill-scroll",
-                exp: 1,
-                creditedArticleCount: 1,
-                level: 0,
-                expIntoLevel: 1,
-                expForNextLevel: 5,
-                nextLevelTarget: 5,
-                previousLevel: 0,
-                leveledUp: false,
-                gainedExp: 1,
-              },
-              {
-                key: "technology",
-                label: "Technology",
-                description: "Machines, etc.",
-                glyph: "gear",
-                exp: 1,
-                creditedArticleCount: 1,
-                level: 0,
-                expIntoLevel: 1,
-                expForNextLevel: 5,
-                nextLevelTarget: 5,
-                previousLevel: 0,
-                leveledUp: false,
-                gainedExp: 1,
-              },
-            ]}
-          />
-        </BadgeProgressToastProvider>,
+        <ArticleReaderContext.Provider value="reader-a">
+          <BadgeProgressToastProvider>
+            <TriggerToasts
+              articleTitle="Roman roads"
+              badges={[
+                {
+                  key: "history",
+                  label: "History",
+                  description: "Stories of empires.",
+                  glyph: "quill-scroll",
+                  exp: 1,
+                  creditedArticleCount: 1,
+                  level: 0,
+                  expIntoLevel: 1,
+                  expForNextLevel: 5,
+                  nextLevelTarget: 5,
+                  previousLevel: 0,
+                  leveledUp: false,
+                  gainedExp: 1,
+                },
+                {
+                  key: "technology",
+                  label: "Technology",
+                  description: "Machines, etc.",
+                  glyph: "gear",
+                  exp: 1,
+                  creditedArticleCount: 1,
+                  level: 0,
+                  expIntoLevel: 1,
+                  expForNextLevel: 5,
+                  nextLevelTarget: 5,
+                  previousLevel: 0,
+                  leveledUp: false,
+                  gainedExp: 1,
+                },
+              ]}
+            />
+          </BadgeProgressToastProvider>
+        </ArticleReaderContext.Provider>,
       );
       await Promise.resolve();
     });
@@ -122,6 +125,14 @@ describe("BadgeProgressToastProvider", () => {
       "max-h-[calc(100dvh_-_32px_-_env(safe-area-inset-bottom))]",
     );
     expect(toastTray?.className).toContain("overflow-y-auto");
+    await act(async () => {
+      root.render(
+        <ArticleReaderContext.Provider value="reader-b">
+          <BadgeProgressToastProvider>{null}</BadgeProgressToastProvider>
+        </ArticleReaderContext.Provider>,
+      );
+    });
+    expect(document.body.textContent).not.toContain("Roman roads");
   });
 
   it("uses special level-up copy and icon when a badge levels up", async () => {

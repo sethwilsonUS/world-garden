@@ -1,6 +1,6 @@
 "use client";
 
-import type { ReactNode } from "react";
+import { useId, useLayoutEffect, useRef, type ReactNode } from "react";
 import Link from "next/link";
 import { SignInButton } from "@clerk/nextjs";
 import { ArticleLink } from "@/components/ArticleLink";
@@ -273,6 +273,21 @@ export const DashboardPlaylistCard = ({
   headingId,
 }: DashboardPlaylistCardProps) => {
   const readyCount = entries.filter((entry) => entry.status === "ready").length;
+  const playlistId = useId();
+  const focusedRetry = useRef<string | null>(null);
+
+  // Wait for the subscribed episode to change. A rejected retry leaves its
+  // button in place, and a reader who moved on keeps their new focus.
+  useLayoutEffect(() => {
+    const id = focusedRetry.current;
+    if (!id) return;
+    const entry = entries.find((item) => item._id === id);
+    if (entry?.status === "failed") return;
+    focusedRetry.current = null;
+    if (entry && document.activeElement === document.body) {
+      document.getElementById(`${playlistId}-${id}`)?.focus();
+    }
+  }, [entries, playlistId]);
 
   return (
     <article className="garden-bed h-full p-6 sm:p-7">
@@ -347,6 +362,7 @@ export const DashboardPlaylistCard = ({
                       </span>
                     </div>
                     <ArticleLink
+                      id={`${playlistId}-${entry._id}`}
                       articleTitle={entry.title}
                       href={`/article/${encodeURIComponent(entry.slug)}`}
                       className="mt-3 block font-display text-[1.05rem] font-semibold leading-[1.3] text-foreground no-underline"
@@ -420,7 +436,16 @@ export const DashboardPlaylistCard = ({
                     {entry.status === "failed" ? (
                       <button
                         type="button"
-                        onClick={() => void retry(entry._id, entry.title)}
+                        aria-label={`Retry generation for ${entry.title}`}
+                        onBlur={() => {
+                          focusedRetry.current = null;
+                        }}
+                        onClick={(event) => {
+                          if (document.activeElement === event.currentTarget) {
+                            focusedRetry.current = entry._id;
+                          }
+                          void retry(entry._id, entry.title);
+                        }}
                         className="btn-secondary inline-flex min-h-[44px] max-w-full flex-wrap items-center justify-center px-4 py-2 text-center text-sm"
                       >
                         Retry

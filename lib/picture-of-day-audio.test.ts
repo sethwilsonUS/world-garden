@@ -4,14 +4,12 @@ import {
   PICTURE_OF_DAY_AUDIO_SCRIPT_VERSION,
   buildPictureOfDayAudioTitle,
   buildPictureOfDaySpeechScript,
+  getPictureOfDayAudioState,
   syncPictureOfDayAudio,
 } from "./picture-of-day-audio";
 import type { WikipediaPictureOfDay } from "./featured-article";
-import {
-  buildTtsMetadataHeaders,
-  getTtsMetadata,
-  getTtsProfile,
-} from "./tts-profile";
+import { ariaMetadata } from "../test-utils/tts-metadata";
+import { edgeMp3, edgeSpeechResponse } from "../test-utils/edge-tts-audio";
 import {
   verifyPublicAudioWriteAttestation,
   type PublicAudioWriteOperation,
@@ -113,8 +111,58 @@ describe("picture of day audio", () => {
     );
   });
 
-  it("invalidates incompatible ready audio when its Edge replacement fails", async () => {
-    vi.stubEnv("TTS_PRIMARY_PROVIDER", "openai");
+  it.each([false, true])(
+    "leaves the same spoken script in its published voice (published during handoff = %s)",
+    async (handoff) => {
+      const { fetchMutation, fetchQuery } = await import("convex/nextjs");
+      vi.stubEnv("TTS_QUOTA_BYPASS_SECRET", PUBLICATION_SECRET);
+      const feedDateIso = "2026-05-08";
+      const existing = {
+        _id: "picture-audio-1",
+        feedDate: feedDateIso,
+        pictureKey: picture.pictureKey,
+        scriptVersion: 1,
+        status: "ready",
+        audioUrl: "https://cdn.example.com/marin.mp3",
+        storageId: "historical",
+        spokenText: buildPictureOfDaySpeechScript({ feedDateIso, picture }),
+        voiceId: "marin",
+        provider: "openai",
+        updatedAt: 123,
+      };
+      vi.mocked(fetchQuery).mockResolvedValue(existing);
+      if (handoff) vi.mocked(fetchQuery).mockResolvedValueOnce(null);
+      const operations: string[] = [];
+      vi.mocked(fetchMutation).mockImplementation(async (...[ref]) => {
+        operations.push(getFunctionName(ref));
+        return { claimed: true, updated: true };
+      });
+      const requests: string[] = [];
+      vi.stubGlobal("fetch", async (url: string) => {
+        requests.push(url);
+        return new Response(edgeMp3());
+      });
+
+      await expect(
+        syncPictureOfDayAudio({
+          baseUrl: "https://curiogarden.org",
+          feedDateIso,
+          picture,
+        }),
+      ).resolves.toMatchObject({ status: "already_exists", audio: existing });
+      expect(operations).toEqual(
+        handoff
+          ? [
+              "pictureOfDay:claimPictureOfDayAudioJob",
+              "pictureOfDay:finalizePictureOfDayAudioJob",
+            ]
+          : [],
+      );
+      expect(requests).toEqual([existing.audioUrl]);
+    },
+  );
+
+  it("keeps the old recording available when replacement speech stops mid-stream", async () => {
     vi.stubEnv("TTS_QUOTA_BYPASS_SECRET", PUBLICATION_SECRET);
     vi.spyOn(console, "error").mockImplementation(() => undefined);
     let persisted: Record<string, unknown> & {
@@ -131,7 +179,7 @@ describe("picture of day audio", () => {
       title: "Picture of the Day: May 8, 2026",
       spokenText: "Existing speech",
       storageId: "openai-storage",
-      ttsCacheKey: getTtsProfile("openai").ttsCacheKey,
+      ttsCacheKey: "historical-marin",
       audioUrl: "https://cdn.example.com/openai.mp3",
       createdAt: 1,
       updatedAt: 1,
@@ -174,7 +222,16 @@ describe("picture of day audio", () => {
           ...(JSON.parse(String(init?.body)) as { provider?: string }),
           source: new Headers(init?.headers).get(TTS_AI_COST_SOURCE_HEADER),
         });
-        return Response.json({ error: "speech unavailable" }, { status: 503 });
+        return edgeSpeechResponse(
+          new ReadableStream({
+            start(controller) {
+              controller.enqueue(edgeMp3().slice(0, 144));
+            },
+            pull(controller) {
+              controller.error(new Error("connection lost"));
+            },
+          }),
+        );
       }),
     );
 
@@ -184,7 +241,7 @@ describe("picture of day audio", () => {
         feedDateIso: "2026-05-08",
         picture,
       }),
-    ).rejects.toThrow("speech unavailable");
+    ).rejects.toThrow("connection lost");
 
     expect(ttsRequests).toEqual([
       expect.objectContaining({
@@ -193,17 +250,21 @@ describe("picture of day audio", () => {
       }),
     ]);
     expect(persisted).toMatchObject({
-      status: "failed",
-      audioUrl: null,
+      status: "ready",
+      audioUrl: "https://cdn.example.com/openai.mp3",
       storageId: "openai-storage",
-      ttsCacheKey: getTtsProfile("openai").ttsCacheKey,
+      ttsCacheKey: "historical-marin",
     });
-    expect(publicationOperations).toEqual([
-      "claim-job",
-      "save-record",
-      "save-record",
-      "finalize-job",
-    ]);
+    expect(publicationOperations).toEqual(["claim-job", "finalize-job"]);
+    await expect(
+      getPictureOfDayAudioState({
+        feedDateIso: "2026-05-08",
+        picture,
+      }),
+    ).resolves.toMatchObject({
+      status: "ready",
+      audioUrl: "https://cdn.example.com/openai.mp3",
+    });
   });
 
   it("signs both failure writes when no prior audio can be preserved", async () => {
@@ -268,7 +329,7 @@ describe("picture of day audio", () => {
     vi.stubEnv("AI_COST_LEDGER_MODE", "observe");
     vi.stubEnv("TTS_QUOTA_BYPASS_SECRET", PUBLICATION_SECRET);
     vi.spyOn(console, "info").mockImplementation(() => undefined);
-    const edgeMetadata = getTtsMetadata(getTtsProfile("edge"));
+    const edgeMetadata = ariaMetadata;
     let persisted: Record<string, unknown> | null = null;
     const publicationOperations: PublicAudioWriteOperation[] = [];
     const { fetchMutation, fetchQuery } = await import("convex/nextjs");
@@ -322,13 +383,7 @@ describe("picture of day audio", () => {
         ttsRequests.push(
           JSON.parse(String(init?.body)) as { provider?: string },
         );
-        return new Response(Uint8Array.of(1, 2, 3), {
-          status: 200,
-          headers: {
-            "Content-Type": "audio/mpeg",
-            ...buildTtsMetadataHeaders(edgeMetadata),
-          },
-        });
+        return edgeSpeechResponse();
       }),
     );
 
@@ -378,7 +433,6 @@ describe("picture of day audio", () => {
     const recordWriteFailure = vi
       .spyOn(audioCacheLedger, "recordAudioCacheWriteFailureBestEffort")
       .mockResolvedValue(undefined);
-    const edgeMetadata = getTtsMetadata(getTtsProfile("edge"));
     const { fetchMutation, fetchQuery } = await import("convex/nextjs");
     vi.mocked(fetchQuery).mockResolvedValue(null as never);
     vi.mocked(fetchMutation).mockImplementation(async (...callArgs) => {
@@ -408,13 +462,7 @@ describe("picture of day audio", () => {
         if (String(input) === "https://uploads.example.com/picture") {
           return Response.json({ storageId: "edge-storage" });
         }
-        return new Response(Uint8Array.of(1, 2, 3), {
-          status: 200,
-          headers: {
-            "Content-Type": "audio/mpeg",
-            ...buildTtsMetadataHeaders(edgeMetadata),
-          },
-        });
+        return edgeSpeechResponse();
       }),
     );
 

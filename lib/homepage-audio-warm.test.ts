@@ -1,4 +1,6 @@
+import type { TtsMetadata } from "./tts-profile";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { edgeMp3 } from "@/test-utils/edge-tts-audio";
 import type { TodayWikipediaData } from "./today-snapshot";
 import {
   isHomepageAudioWarmEnabled,
@@ -9,7 +11,7 @@ import {
   ARTICLE_SECTION_NARRATION_VERSION,
   buildArticleNarrationTracks,
 } from "./section-narration";
-import { getTtsMetadata, getTtsProfile } from "./tts-profile";
+import { ariaMetadata, jennyMetadata } from "../test-utils/tts-metadata";
 
 const snapshot = (titles: string[]): TodayWikipediaData => ({
   tfa: titles[0]
@@ -44,14 +46,14 @@ const warmArticleFixture = (
 const makeDependencies = (
   overrides: Partial<HomepageAudioWarmDependencies> = {},
 ): HomepageAudioWarmDependencies => {
-  const expected = getTtsMetadata(getTtsProfile("edge"));
+  const expected = ariaMetadata;
   return {
     fetchArticle: vi.fn(async (article) => warmArticleFixture(article)),
     getCachedSummary: vi.fn(async () => ({})),
-    verifyAudioUrl: vi.fn(async () => undefined),
+    fetchAudio: vi.fn(async () => new Response(edgeMp3())),
     recordCacheReadResult: vi.fn(async () => undefined),
     generateAudio: vi.fn(async () => ({
-      blob: new Blob(["audio"], { type: "audio/mpeg" }),
+      blob: new Blob([edgeMp3()], { type: "audio/mpeg" }),
       metadata: expected,
     })),
     saveSummary: vi.fn(async () => undefined),
@@ -75,27 +77,26 @@ describe("homepage summary audio warmer", () => {
   });
 
   it("reuses an exact readable cache entry and regenerates an inaccessible one", async () => {
-    const consoleWarn = vi.spyOn(console, "warn").mockImplementation(() => {});
-    const expected = getTtsMetadata(getTtsProfile("edge"));
+    const expected = ariaMetadata;
     const getCachedSummary = vi
       .fn<HomepageAudioWarmDependencies["getCachedSummary"]>()
       .mockResolvedValueOnce({
         url: "https://audio.test/good.mp3",
         metadata: expected,
         durationSeconds: 12,
-        byteLength: 2_048,
+        byteLength: 288,
       })
       .mockResolvedValueOnce({
         url: "https://audio.test/stale.mp3",
         metadata: expected,
         durationSeconds: 12,
-        byteLength: 2_048,
+        byteLength: 288,
       });
-    const verifyAudioUrl = vi
-      .fn<HomepageAudioWarmDependencies["verifyAudioUrl"]>()
-      .mockResolvedValueOnce(undefined)
-      .mockRejectedValueOnce(new Error("404"));
-    const dependencies = makeDependencies({ getCachedSummary, verifyAudioUrl });
+    const fetchAudio = vi
+      .fn<HomepageAudioWarmDependencies["fetchAudio"]>()
+      .mockResolvedValueOnce(new Response(edgeMp3()))
+      .mockResolvedValueOnce(new Response(null, { status: 404 }));
+    const dependencies = makeDependencies({ getCachedSummary, fetchAudio });
 
     const result = await warmHomepageArticleSummaries({
       baseUrl: "https://curiogarden.org",
@@ -117,7 +118,7 @@ describe("homepage summary audio warmer", () => {
       source: "featured_audio_warm",
       provider: "edge",
       hit: true,
-      byteLength: 2_048,
+      byteLength: 288,
       durationSeconds: 12,
     });
     expect(dependencies.recordCacheReadResult).toHaveBeenNthCalledWith(2, {
@@ -127,10 +128,6 @@ describe("homepage summary audio warmer", () => {
       byteLength: 0,
       durationSeconds: 0,
     });
-    expect(consoleWarn).toHaveBeenCalledWith(
-      "[homepage-audio-warm] cached summary unavailable; regenerating",
-      expect.objectContaining({ title: "Stale", error: "404" }),
-    );
     expect(dependencies.saveSummary).toHaveBeenCalledWith(
       expect.objectContaining({
         articleId: "Stale",
@@ -138,11 +135,30 @@ describe("homepage summary audio warmer", () => {
         metadata: expected,
       }),
     );
-    consoleWarn.mockRestore();
+  });
+
+  it("does not authorize a repair of an unrelated voice's recording", async () => {
+    const dependencies = makeDependencies({
+      getCachedSummary: async () => ({
+        storageId: "unrelated",
+        url: "https://audio.test/other.mp3",
+        metadata: jennyMetadata,
+      }),
+    });
+    const result = await warmHomepageArticleSummaries({
+      baseUrl: "https://curiogarden.org",
+      snapshot: snapshot(["Other"]),
+      dependencies,
+    });
+    expect(result.generated).toBe(1);
+    expect(dependencies.fetchAudio).not.toHaveBeenCalled();
+    expect(dependencies.saveSummary).toHaveBeenCalledWith(
+      expect.objectContaining({ expectedExistingStorageId: undefined }),
+    );
   });
 
   it("records a legacy cache hit when its byte length is unknown", async () => {
-    const expected = getTtsMetadata(getTtsProfile("edge"));
+    const expected = ariaMetadata;
     const dependencies = makeDependencies({
       getCachedSummary: vi.fn(async () => ({
         url: "https://audio.test/legacy.mp3",
@@ -167,7 +183,7 @@ describe("homepage summary audio warmer", () => {
       source: "featured_audio_warm",
       provider: "edge",
       hit: true,
-      byteLength: 0,
+      byteLength: 288,
       durationSeconds: 12,
     });
     expect(dependencies.generateAudio).not.toHaveBeenCalled();
@@ -178,7 +194,7 @@ describe("homepage summary audio warmer", () => {
       { slug: "Canonical", title: "Canonical" },
       "  A summary\nwith   uneven spacing.  ",
     );
-    const edge = getTtsMetadata(getTtsProfile("edge"));
+    const edge = ariaMetadata;
     const dependencies = makeDependencies({
       fetchArticle: vi.fn(async () => article),
     });
@@ -198,7 +214,7 @@ describe("homepage summary audio warmer", () => {
       sourceHash,
       edge,
     );
-    expect(dependencies.generateAudio).toHaveBeenCalledWith(text, edge);
+    expect(dependencies.generateAudio).toHaveBeenCalledWith(text);
   });
 
   it("uses the revision-bound summary track identity shared by article playback", async () => {
@@ -246,28 +262,38 @@ describe("homepage summary audio warmer", () => {
     expect(requestedHashes[0]).not.toBe(requestedHashes[1]);
   });
 
-  it("stores unexpected provider audio as degraded so a later run retries Edge", async () => {
-    const unexpected = getTtsMetadata(getTtsProfile("openai"));
-    const dependencies = makeDependencies({
-      generateAudio: vi.fn(async () => ({
-        blob: new Blob(["unexpected"], { type: "audio/mpeg" }),
-        metadata: unexpected,
-      })),
-    });
+  it.each([
+    ["another voice", { voiceId: "en-US-GuyNeural" }, edgeMp3()],
+    ["missing metadata", { model: undefined }, edgeMp3()],
+    ["incomplete speech", {}, edgeMp3().slice(0, -1)],
+  ] as const)(
+    "rejects %s before saving a summary",
+    async (_, override, bytes) => {
+      const dependencies = makeDependencies({
+        generateAudio: vi.fn(async () => ({
+          blob: new Blob([bytes], { type: "audio/mpeg" }),
+          metadata: {
+            ...ariaMetadata,
+            ...override,
+          } as TtsMetadata,
+        })),
+      });
 
-    const result = await warmHomepageArticleSummaries({
-      baseUrl: "https://curiogarden.org",
-      snapshot: snapshot(["Fallback"]),
-      dependencies,
-    });
+      const result = await warmHomepageArticleSummaries({
+        baseUrl: "https://curiogarden.org",
+        snapshot: snapshot(["Gondolin"]),
+        dependencies,
+      });
 
-    expect(result.status).toBe("partial");
-    expect(result.generated).toBe(1);
-    expect(result.degraded).toBe(1);
-    expect(dependencies.saveSummary).toHaveBeenCalledWith(
-      expect.objectContaining({ metadata: unexpected }),
-    );
-  });
+      expect(result).toMatchObject({
+        status: "partial",
+        generated: 0,
+        degraded: 0,
+        failed: 1,
+      });
+      expect(dependencies.saveSummary).not.toHaveBeenCalled();
+    },
+  );
 
   it("isolates failures and sanitizes failure details", async () => {
     const dependencies = makeDependencies({
@@ -393,7 +419,7 @@ describe("homepage summary audio warmer", () => {
     vi.useFakeTimers();
     let finishGeneration!: (result: {
       blob: Blob;
-      metadata: ReturnType<typeof getTtsMetadata>;
+      metadata: TtsMetadata;
     }) => void;
     const dependencies = makeDependencies({
       generateAudio: vi.fn<HomepageAudioWarmDependencies["generateAudio"]>(
@@ -414,7 +440,7 @@ describe("homepage summary audio warmer", () => {
     const result = await pending;
     finishGeneration({
       blob: new Blob(["late"]),
-      metadata: getTtsMetadata(getTtsProfile("edge")),
+      metadata: ariaMetadata,
     });
     await vi.advanceTimersByTimeAsync(0);
     expect(result).toMatchObject({

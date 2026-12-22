@@ -1,20 +1,20 @@
 #!/usr/bin/env bash
-# Ensures the edge-tts Python venv exists, creating it if needed,
-# then execs the venv's python with any arguments passed to this script.
-
+# Prepare the project-owned environment. Never change an external interpreter.
 set -euo pipefail
 
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-PROJECT_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
-
+PROJECT_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 VENV_DIR="${EDGE_TTS_VENV_DIR:-$PROJECT_ROOT/.edge-tts-venv}"
 PYTHON_PATH="${EDGE_TTS_PYTHON_PATH:-$VENV_DIR/bin/python3}"
 
-if [ ! -x "$PYTHON_PATH" ]; then
-  echo "edge-tts venv not found at $VENV_DIR — creating it now..." >&2
-  python3 -m venv "$VENV_DIR"
-  "$VENV_DIR/bin/pip" install --quiet edge-tts
-  echo "edge-tts venv ready." >&2
+if [ -z "${EDGE_TTS_PYTHON_PATH:-}" ]; then
+  if [ ! -x "$PYTHON_PATH" ]; then
+    version="$(cat "$PROJECT_ROOT/.python-version")"
+    python="$(command -v "python$version" || uv python find --system "$version" 2>/dev/null || command -v python3)"
+    "$python" -m venv "$VENV_DIR"
+  fi
+
+  # Also repair an environment created before the Edge release was pinned.
+  "$PYTHON_PATH" -m pip install --disable-pip-version-check --quiet -r "$PROJECT_ROOT/requirements.txt" >&2
 fi
 
 exec "$PYTHON_PATH" "$@"

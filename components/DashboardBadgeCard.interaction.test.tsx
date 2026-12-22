@@ -21,6 +21,7 @@ vi.mock("@clerk/nextjs", () => ({
 }));
 
 vi.mock("convex/react", () => ({
+  useConvex: () => ({ query: vi.fn() }),
   useConvexAuth: () => ({ isAuthenticated: mocks.isAuthenticated }),
   useQuery: () => mocks.liveCredits,
 }));

@@ -1,9 +1,8 @@
 # AI cost ledger runbook
 
-The AI cost ledger is first-party operational accounting. It observes the
-provider, cache, and signed-in listening boundaries that already exist; it does
-not change quotas, provider selection, fallback, playback, or the public audio
-promise. The only runtime modes are `off` and `observe`.
+The AI cost ledger tracks provider calls, cache decisions and signed-in
+listening time. In `observe` mode it records measurements without enforcing
+limits or changing playback. In `off` mode it skips operational writes.
 
 ## Metric dictionary
 
@@ -85,20 +84,28 @@ An unavailable measurement is `null` or `unknown`, never a guessed zero.
 
 ## Authoritative instrumentation seams
 
-- Provider accounting starts immediately before each real dispatch. The OpenAI
-  SDK uses an instrumented `fetch`, so each SDK retry is a distinct attempt.
-  Article-context and trending-brief call sites supply their bounded operation
-  and source context and retain response usage metadata. The central TTS route
-  correlates OpenAI and subsequent Edge fallback attempts without collapsing
-  them. Ordinary public article requests receive the route-owned
-  `interactive_article` source. Background TTS producers send a bounded source
-  with a five-minute server HMAC, matching the bounded generation/retry window;
-  an expired, unsigned, or invalid client-supplied source is recorded as
-  `unknown` and cannot choose a background attribution bucket.
-- TTS inputs are measured before dispatch. Successful speech responses preserve
-  byte length. OpenAI's binary speech response does not report speech token
-  usage, so speech token fields remain `null`; the ledger does not reverse-
-  engineer or invent them.
+- The shared OpenAI client instruments `fetch` for Trending research,
+  writing and repair and optional article context descriptions. Each SDK
+  dispatch counts separately. Call sites supply the operation and source,
+  and retain response usage metadata.
+- The central speech route observes one bounded request to the Edge adapter
+  per chunk. Requested and effective provider are both `edge`. A dispatch
+  opens an `unknown_after_dispatch` record at lifecycle version 0. A result
+  updates the same event key at version 1 with the outcome and, on failure,
+  the failure category. A signing or origin error before dispatch is
+  `failed_before_dispatch`. Python recovery inside a request is invisible
+  at this boundary.
+- Seven producers sign both the exact request and the cost source for each
+  chunk. The separate five-minute attribution proof covers `interactive_article`,
+  `article_audio_export`, `personal_playlist`, `featured_podcast`,
+  `trending_podcast`, `picture_of_day` and `featured_audio_warm`. A missing,
+  expired or invalid proof for a supplied source yields `unknown`. If both
+  attribution headers are absent, the source defaults to `interactive_article`.
+  Neither case authorizes synthesis. Deployed speech handlers independently
+  verify the request signature.
+- Speech inputs contribute word and character counts. Successful calls add
+  the measured number of MP3 bytes and an estimated duration at 2.5 words
+  per second. Token counts and direct speech cost stay unknown.
 - Cache lookup and persistence are measured inside the Convex audio boundary.
   A verified persisted asset is a hit/reuse. A miss is generation only after
   new response bytes exist. The atomic persistence result distinguishes the
@@ -123,9 +130,8 @@ An unavailable measurement is `null` or `unknown`, never a guessed zero.
   generation key to the browser.
 
 Ledger calls are best effort. In `observe`, a ledger error may emit one concise
-server warning, but it cannot reject work, delay fallback, or alter a product
-response. In `off`, provider, cache, generation, and listening ledger writes are
-skipped.
+server warning, but it cannot reject work or alter a product response.
+In `off`, provider, cache, generation, and listening ledger writes are skipped.
 
 ## Privacy and retention
 
@@ -200,14 +206,15 @@ tier; other tiers or longer requests remain
 unknown. All token classes are summed at exact thousandths of a microdollar
 before the total is rounded to an integer microdollar.
 
-The published GPT-4o mini TTS rates are $0.60 per million text input tokens and
-$12.00 per million audio output tokens. The speech endpoint's binary response
-does not provide those counts, so the ledger leaves its local TTS cost unknown;
-it does not convert characters or estimated duration into invented tokens.
+Historical GPT-4o mini TTS rows retain the recorded rates of $0.60 per
+million text input tokens and $12.00 per million audio output tokens.
+Those binary responses lacked token counts, so local estimates remain
+unknown. Historical fallback counts, provider fields, pricing versions
+and `speech` statement scopes remain available for reconciliation.
 
-Microsoft Edge's online TTS adapter is not connected to an Azure billing
-account in this codebase. It therefore has no provider-reported Azure cost and
-must not be described as zero-cost Azure usage; its estimate remains unknown.
+The Microsoft Edge TTS adapter has no Azure billing account in this
+codebase. Its direct cost estimate remains unknown. Do not enter a zero
+cost to stand in for missing measurements.
 
 ## Provider statements and reconciliation
 
@@ -302,7 +309,7 @@ headline totals are never truncated and always refer to the complete requested
 range; an unavailable total remains `null`. `--limit` changes each repeated
 breakdown without changing those totals. JSON is suitable for a private
 downstream accounting workflow. The default terminal view also labels
-attempt lifecycle and fallback counts, estimate and allocation quality,
+attempt lifecycle and historical fallback counts, estimate and allocation quality,
 pipeline generation/reuse, cohort rates, temporal coverage, detected
 instrumentation gaps, and measurement-quality counts.
 
@@ -333,8 +340,9 @@ For a 30-day observe-only rollout:
 1. Set `AI_COST_LEDGER_MODE=observe` in both server environments, confirm the
    existing shared `TTS_QUOTA_BYPASS_SECRET`, and configure a distinct
    `ANALYTICS_REPORT_SECRET` on both sides.
-2. Use synthetic calls to confirm successful dispatch, failure/fallback,
-   idempotent replay, cache hit/miss, and fail-open behavior.
+2. Use synthetic calls to confirm successful Edge dispatch, classified
+   failures, idempotent replay, cache hits and misses, and fail-open behavior.
+   Historical fixtures should still report prior OpenAI speech and fallback.
 3. Confirm the immutable coverage marker exists, verify there has been no
    `off` interval since that marker, and confirm raw cleanup is scheduled and
    bounded. Then review privacy exclusions and report access with the
@@ -432,16 +440,37 @@ generators. Cache measurements use `convex/audio.ts`,
 `convex/badges.ts`. Owner access follows the existing analytics report route
 convention but replaces raw-secret forwarding with payload-bound attestations.
 
-Several prompt assumptions were stale or necessarily narrower after the audit:
+The repository keeps historical provider fields to read older media and
+reconcile earlier costs. The text SDK and `OPENAI_API_KEY` remain in use
+for research, writing, repair and optional descriptions. The transport
+tests in `app/api/tts/route-protection.test.ts` record attempted speech
+calls even if an error is caught. `scripts/speech-dispatch.test.mjs` also
+checks runtime code, including Python and Convex workers, for direct
+OpenAI speech endpoints or SDK calls. Both checks run in `npm run check`.
 
-- OpenAI-to-Edge fallback is sequential, not a provider race.
-- Production rewrites Edge TTS to `_python/tts.py`; the TypeScript route records
-  the internal adapter call, while exact third-party dispatch remains inside the
-  `edge-tts` library.
-- OpenAI SDK text calls can retry internally, so accounting belongs in the
-  client's `fetch` boundary rather than only around the high-level SDK method.
-- The public Convex cache query used directly by the browser cannot authoritatively
-  write a hit counter. Those hits are excluded.
-- Existing rows do not contain an exact generation-to-listen identifier, and
-  adding one to public media responses would be more invasive. V1 therefore
-  uses a conservative aggregate article/section cohort inside Convex.
+## Retired speech settings
+
+After the Edge release, remove these obsolete values wherever present in
+Vercel and the matching Convex deployments, including Preview defaults.
+Rebuild any browser bundles that contained the former public settings.
+
+- `OPENAI_TTS_MODEL`, `OPENAI_TTS_VOICE`, `OPENAI_TTS_PROMPT_VERSION`,
+  `OPENAI_TTS_INSTRUCTIONS`, `EDGE_TTS_VOICE_ID` and `TTS_EDGE_FALLBACK`,
+  including any `NEXT_PUBLIC_` mirrors.
+- `TTS_OPENAI_INTERACTIVE_FALLBACK_MS`, `TTS_PUBLIC_OPENAI_BURST_LIMIT`,
+  `TTS_PUBLIC_OPENAI_BURST_WINDOW_MS`, `TTS_PUBLIC_OPENAI_DAILY_LIMIT`
+  and `TTS_PUBLIC_OPENAI_DAILY_WINDOW_MS`.
+- `ARTICLE_AUDIO_EXPORT_OPENAI_DAILY_LIMIT`,
+  `ARTICLE_AUDIO_EXPORT_OPENAI_DAILY_WINDOW_MS`,
+  `PERSONAL_PLAYLIST_OPENAI_DAILY_LIMIT`,
+  `PERSONAL_PLAYLIST_OPENAI_DAILY_WINDOW_MS` and
+  `PERSONAL_PLAYLIST_OPENAI_ACTIVE_LIMIT`.
+
+Keep `OPENAI_API_KEY` for text work and retain the optional article context
+limits. Keep `TTS_QUOTA_BYPASS_SECRET` on both sides. Despite its name, this
+secret still signs speech, source attribution, cache, rate-limit, private
+media, ledger and account deletion requests. Preserve trusted audio origins,
+Vercel Preview protection and its build helper, cron and reporting secrets,
+ledger mode and the Edge, client and section timeouts listed in the
+[environment guide](../README.md#environment-variables). Leave ready audio,
+historical ledger rows and expiring quota records in place.

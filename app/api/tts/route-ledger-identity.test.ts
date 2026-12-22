@@ -1,7 +1,7 @@
-import { NextRequest } from "next/server";
+import { signedTtsRequest } from "@/test-utils/signed-tts-request";
 import { beforeEach, describe, expect, it, vi } from "vitest";
+import { edgeSpeechResponse } from "@/test-utils/edge-tts-audio";
 
-const auth = vi.hoisted(() => vi.fn());
 const track = vi.hoisted(() => vi.fn(async () => undefined));
 const after = vi.hoisted(() => vi.fn((task: () => void) => task()));
 const recordProviderAttempt = vi.hoisted(() => vi.fn());
@@ -19,7 +19,6 @@ vi.mock("node:crypto", async (importOriginal) => {
   };
 });
 
-vi.mock("@clerk/nextjs/server", () => ({ auth }));
 vi.mock("@vercel/analytics/server", () => ({ track }));
 vi.mock("@/lib/ai-cost-provider-recorder", () => ({
   recordProviderAttemptFailOpen: recordProviderAttempt,
@@ -36,23 +35,17 @@ describe("POST /api/tts ledger identity failure", () => {
     vi.resetModules();
     vi.unstubAllEnvs();
     vi.unstubAllGlobals();
+    vi.stubEnv("TTS_QUOTA_BYPASS_SECRET", "test-signing-secret");
     vi.stubEnv("AI_COST_LEDGER_MODE", "observe");
-    auth.mockResolvedValue({ userId: null });
   });
 
   it("still returns Edge audio when UUID instrumentation is unavailable", async () => {
-    const providerFetch = vi.fn<typeof fetch>(
-      async () =>
-        new Response(new Uint8Array([0xff, 0xfb, 0x89]), {
-          status: 200,
-          headers: { "Content-Type": "audio/mpeg" },
-        }),
-    );
+    const providerFetch = vi.fn<typeof fetch>(async () => edgeSpeechResponse());
     vi.stubGlobal("fetch", providerFetch);
 
     const { POST } = await import("./route");
     const response = await POST(
-      new NextRequest("https://curiogarden.org/api/tts", {
+      await signedTtsRequest("https://curiogarden.org/api/tts", {
         method: "POST",
         body: JSON.stringify({
           text: "This article section text is comfortably long enough.",
@@ -63,7 +56,7 @@ describe("POST /api/tts ledger identity failure", () => {
 
     expect(response.status).toBe(200);
     expect(response.headers.get("X-Curio-TTS-Provider")).toBe("edge");
-    expect(await response.arrayBuffer()).toHaveProperty("byteLength", 3);
+    expect(await response.arrayBuffer()).toHaveProperty("byteLength", 288);
     expect(providerFetch).toHaveBeenCalledOnce();
     expect(randomUUID).toHaveBeenCalledOnce();
     expect(recordProviderAttempt).not.toHaveBeenCalled();
@@ -71,18 +64,12 @@ describe("POST /api/tts ledger identity failure", () => {
 
   it("does not request ledger identity while observation mode is off", async () => {
     vi.stubEnv("AI_COST_LEDGER_MODE", "off");
-    const providerFetch = vi.fn<typeof fetch>(
-      async () =>
-        new Response(new Uint8Array([0xff, 0xfb, 0x90]), {
-          status: 200,
-          headers: { "Content-Type": "audio/mpeg" },
-        }),
-    );
+    const providerFetch = vi.fn<typeof fetch>(async () => edgeSpeechResponse());
     vi.stubGlobal("fetch", providerFetch);
 
     const { POST } = await import("./route");
     const response = await POST(
-      new NextRequest("https://curiogarden.org/api/tts", {
+      await signedTtsRequest("https://curiogarden.org/api/tts", {
         method: "POST",
         body: JSON.stringify({
           text: "This article section text is comfortably long enough.",

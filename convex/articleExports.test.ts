@@ -20,29 +20,23 @@ import {
   completeArticleAudioExport,
   discardArticleAudioExportUpload,
   dismissArticleAudioExport,
-  evaluateArticleAudioExportAllowance,
   canAccessArticleAudioExport,
   failArticleAudioExport,
   findReusableArticleAudioExport,
   getArticleAudioExportById,
   getArticleAudioExportDownloadIdentity,
   getArticleAudioExportForServer,
-  getNextQueuedArticleAudioExportForQueue,
   getRecentArticleAudioExports,
   isArticleAudioExportCompatible,
   isArticleAudioExportReusable,
-  isRequestedTtsMetadataValid,
   markArticleAudioExportRunning,
   MAX_RECENT_EXPORT_CANDIDATES,
   normalizeRecentArticleAudioExportLimit,
   processArticleAudioExport,
   registerArticleAudioExportUpload,
-  resolveRequestedArticleExportTtsMetadata,
   startArticleAudioExport,
   updateArticleAudioExportProgress,
   getArticleAudioExportQueueKey,
-  getArticleAudioExportQuotaConfig,
-  getArticleAudioExportProvider,
   getArticleExportSections,
   resolveArticleAudioExportBaseUrl,
   selectAccessibleArticleAudioExportCandidates,
@@ -51,10 +45,8 @@ import { ACCOUNT_DELETION_IN_PROGRESS } from "./lib/accountDeletionState";
 import { createAccountDeletionQueryChain } from "../test-utils/account-deletion-stubs";
 import {
   buildTtsCacheKey,
-  getTtsMetadata,
-  getTtsProfile,
-  type TtsMetadata,
 } from "../lib/tts-profile";
+import { ariaMetadata, marinMetadata } from "../test-utils/tts-metadata";
 import { TTS_NORM_VERSION } from "../lib/tts-normalize";
 import {
   ARTICLE_SECTION_NARRATION_VERSION,
@@ -65,7 +57,6 @@ import { createTestSection } from "../lib/test-section-narration";
 import { createArticleAudioExportReadAttestation } from "../lib/article-audio-export-attestation";
 import { registeredInvoker } from "./testing/registeredFunctions";
 
-const STALE_TTS_NORM_VERSION = `${TTS_NORM_VERSION}:stale`;
 const ARTICLE_EXPORT_LEASE_MS = 10 * 60 * 1000;
 const ARTICLE_EXPORT_WATCHDOG_GRACE_MS = 1_000;
 
@@ -86,7 +77,7 @@ const createOwnedStorageQueryChain = (
       },
     };
     build(query);
-    return { collect: async () => ledgers };
+    return { collect: async () => ledgers, first: async () => null };
   },
 });
 
@@ -94,7 +85,9 @@ const createEmptyOwnedStorageQueryChain = () => createOwnedStorageQueryChain();
 
 const requireArrayResult = (value: unknown): unknown[] => {
   if (!Array.isArray(value)) {
-    throw new TypeError("Expected the registered Convex function to return an array.");
+    throw new TypeError(
+      "Expected the registered Convex function to return an array.",
+    );
   }
   return value;
 };
@@ -302,6 +295,13 @@ describe("findReusableArticleAudioExport", () => {
         "current-narration",
       ),
     ).toBeUndefined();
+    expect(
+      findReusableArticleAudioExport(
+        [fallbackExport],
+        "produced-fallback-profile",
+        "current-narration",
+      ),
+    ).toEqual(fallbackExport);
   });
 });
 
@@ -333,118 +333,52 @@ describe("isArticleAudioExportCompatible", () => {
   });
 });
 
-describe("isRequestedTtsMetadataValid", () => {
-  const metadata = (() => {
-    const profile = {
-      provider: "edge" as const,
-      model: "edge-tts",
-      voiceId: "en-US-AriaNeural",
-      promptVersion: "edge-default",
-      ttsNormVersion: TTS_NORM_VERSION,
-    };
-    return {
-      ...profile,
-      ttsCacheKey: buildTtsCacheKey(profile),
-    } satisfies TtsMetadata;
-  })();
+describe("startArticleAudioExport access expectation", () => {
+  const account = {
+    tokenIdentifier: "https://clerk.example|user-a",
+    subject: "user-a",
+  };
+  const guest = { kind: "guest" } as const;
+  const owner = { kind: "owner", userId: "user-a" } as const;
 
-  it("accepts a complete profile supplied by the initiating server", () => {
-    expect(isRequestedTtsMetadataValid(metadata)).toBe(true);
-  });
-
-  it("rejects a profile whose cache identity does not match its fields", () => {
-    expect(
-      isRequestedTtsMetadataValid({
-        ...metadata,
-        voiceId: "en-US-GuyNeural",
-      }),
-    ).toBe(false);
-  });
-
-  it("replaces a stale stored profile with the worker's current identity", () => {
-    const resolved = resolveRequestedArticleExportTtsMetadata({
-      ...metadata,
-      ttsNormVersion: STALE_TTS_NORM_VERSION,
-      ttsCacheKey: buildTtsCacheKey({
-        ...metadata,
-        ttsNormVersion: STALE_TTS_NORM_VERSION,
-      }),
-    });
-
-    expect(isRequestedTtsMetadataValid(resolved)).toBe(true);
-    expect(resolved.ttsNormVersion).toBe(TTS_NORM_VERSION);
-    expect(resolved.ttsCacheKey).not.toContain(STALE_TTS_NORM_VERSION);
-  });
-
-  it("retains valid stored metadata only when it matches the resolved provider", () => {
-    const edgeMetadata = getTtsMetadata(getTtsProfile("edge"));
-
-    expect(resolveRequestedArticleExportTtsMetadata(edgeMetadata, "edge")).toBe(
-      edgeMetadata,
-    );
-    expect(
-      resolveRequestedArticleExportTtsMetadata(edgeMetadata, "openai"),
-    ).toEqual(getTtsMetadata(getTtsProfile("openai")));
-  });
-});
-
-describe("startArticleAudioExport provider expectation", () => {
   it.each([
+    { reason: "missing credentials", expectedAccess: owner, identity: null },
+    { reason: "stale guest tab", expectedAccess: guest, identity: account },
     {
-      expectedTtsProvider: "openai" as const,
-      identity: null,
+      reason: "switched accounts",
+      expectedAccess: { kind: "owner" as const, userId: "user-b" },
+      identity: account,
     },
+    { reason: "old client", expectedAccess: undefined, identity: null },
+    { reason: "unknown access", expectedAccess: undefined, identity: account },
     {
-      expectedTtsProvider: "edge" as const,
-      identity: { tokenIdentifier: "https://clerk.example|user-a" },
+      reason: "missing token identifier",
+      expectedAccess: owner,
+      identity: { ...account, tokenIdentifier: "" },
     },
   ])(
-    "rejects an $expectedTtsProvider request when current auth resolves differently",
-    async ({ expectedTtsProvider, identity }) => {
-      const collect = vi.fn(async () => []);
-      const query = vi.fn((tableName: string) => {
-        if (tableName === "accountDeletionRequests") {
-          return createAccountDeletionQueryChain();
-        }
-        const chain = {
-          withIndex: vi.fn(() => chain),
-          collect,
-        };
-        return chain;
-      });
-      const insert = vi.fn(async () => "export-1");
+    "declines $reason with an explicit refresh instruction",
+    async ({ identity, expectedAccess }) => {
+      const insert = vi.fn();
       const handler = registeredInvoker(startArticleAudioExport);
-
       await expect(
         handler(
           {
+            auth: { getUserIdentity: async () => identity },
             db: {
-              get: vi.fn(async () => ({
-                _id: "article-1",
-                title: "A quiet article",
-                slug: "a-quiet-article",
-                sections: [],
-              })),
-              query,
+              query: () => createAccountDeletionQueryChain(),
+              get: vi.fn(),
               insert,
             },
-            auth: { getUserIdentity: vi.fn(async () => identity) },
-            scheduler: { runAfter: vi.fn() },
           },
           {
-            clientId: "client-1",
             articleId: "article-1" as Id<"articles">,
-            expectedTtsProvider,
+            clientId: "client-1",
+            expectedAccess,
+            ...(expectedAccess ? {} : { expectedTtsProvider: "edge" as const }),
           },
         ),
-      ).rejects.toThrow(/voice access changed/i);
-
-      if (identity) {
-        expect(query).toHaveBeenCalledOnce();
-        expect(query).toHaveBeenCalledWith("accountDeletionRequests");
-      } else {
-        expect(query).not.toHaveBeenCalled();
-      }
+      ).rejects.toThrow(/refresh/i);
       expect(insert).not.toHaveBeenCalled();
     },
   );
@@ -464,7 +398,7 @@ describe("startArticleAudioExport provider expectation", () => {
         summary: "Enough narration to make this export reusable.",
         sections: [],
       };
-      const metadata = getTtsMetadata(getTtsProfile("edge"));
+      const metadata = ariaMetadata;
       const existing = {
         _id: "export-1",
         clientId: "client-1",
@@ -492,6 +426,7 @@ describe("startArticleAudioExport provider expectation", () => {
         return chain;
       });
       const insert = vi.fn();
+      const patch = vi.fn();
       const runAfter = vi.fn();
       const handler = registeredInvoker(startArticleAudioExport);
 
@@ -502,6 +437,7 @@ describe("startArticleAudioExport provider expectation", () => {
               get: vi.fn(async () => article),
               query,
               insert,
+              patch,
             },
             auth: { getUserIdentity: vi.fn(async () => null) },
             scheduler: { runAfter },
@@ -509,12 +445,13 @@ describe("startArticleAudioExport provider expectation", () => {
           {
             clientId: "client-1",
             articleId: article._id as Id<"articles">,
-            expectedTtsProvider: "edge",
+            expectedAccess: guest,
           },
         ),
       ).resolves.toEqual({
         exportId: "export-1" as Id<"articleAudioExports">,
         status,
+        access: "guest",
         ttsProvider: "edge",
         reused: true,
       });
@@ -522,6 +459,7 @@ describe("startArticleAudioExport provider expectation", () => {
       expect(runAfter).toHaveBeenCalledOnce();
       expect(runAfter.mock.calls[0]?.[0]).toBe(0);
       expect(runAfter.mock.calls[0]?.[2]).toEqual({ exportId: "export-1" });
+      expect(patch).toHaveBeenCalledWith("export-1", { updatedAt: 10_000 });
       expect(insert).not.toHaveBeenCalled();
     },
   );
@@ -596,6 +534,7 @@ describe("article audio export account deletion barriers", () => {
               _id: "export-1",
               clientId: "client-1",
               ttsProvider: "edge",
+              ttsCacheKey: "tts:edge:profile",
             })),
             patch,
             query,
@@ -605,6 +544,7 @@ describe("article audio export account deletion barriers", () => {
         {
           exportId: "export-1" as Id<"articleAudioExports">,
           clientId: "client-1",
+          expectedAccess: { kind: "guest" },
         },
       ),
     ).resolves.toEqual({ dismissed: true });
@@ -616,7 +556,7 @@ describe("article audio export account deletion barriers", () => {
 
 describe("article audio export worker leases", () => {
   const now = 1_000_000;
-  const edgeMetadata = getTtsMetadata(getTtsProfile("edge"));
+  const edgeMetadata = ariaMetadata;
 
   const getHandler = (registeredFunction: unknown) =>
     (
@@ -628,13 +568,17 @@ describe("article audio export worker leases", () => {
   const createClaimContext = ({
     record,
     queueRecords = [],
-    legacyRecords = [],
   }: {
     record: Record<string, unknown>;
     queueRecords?: Array<Record<string, unknown>>;
-    legacyRecords?: Array<Record<string, unknown>>;
   }) => {
-    const collections = [queueRecords, legacyRecords];
+    const records = [record, ...queueRecords];
+    const running = records.filter((entry) => entry.status === "running");
+    const collections = [
+      running.filter((entry) => Number(entry.leaseExpiresAt) > now),
+      records.filter((entry) => entry.status === "queued"),
+      running,
+    ];
     const query = vi.fn(() => {
       const records = collections.shift() ?? [];
       const chain = {
@@ -650,7 +594,15 @@ describe("article audio export worker leases", () => {
     return {
       ctx: {
         db: {
-          get: vi.fn(async () => record),
+          get: vi.fn(async (id: string) =>
+            id === "article-1"
+              ? {
+                  title: "A quiet article",
+                  summary: "Enough narration to make this export reusable.",
+                  sections: [],
+                }
+              : record,
+          ),
           query,
           patch,
         },
@@ -663,6 +615,8 @@ describe("article audio export worker leases", () => {
   };
 
   const queuedRecord = {
+    articleId: "article-1",
+    ttsCacheKey: edgeMetadata.ttsCacheKey,
     _id: "export-1",
     clientId: "client-1",
     queueKey: "client:client-1",
@@ -682,13 +636,13 @@ describe("article audio export worker leases", () => {
     completion: "false" | "already-discarded" | "throw" | "commit-then-throw";
   }) => {
     const viewerTokenIdentifier = "https://clerk.example|upload-owner";
-    const metadata = getTtsMetadata(getTtsProfile("openai"));
+    const metadata = edgeMetadata;
     let currentRecord: Record<string, unknown> = {
       ...queuedRecord,
       articleId: "article-1",
       slug: "upload-lifecycle",
       status: "queued",
-      ttsProvider: "openai",
+      ttsProvider: "edge",
       ownerTokenIdentifier: viewerTokenIdentifier,
       queueKey: `owner:${viewerTokenIdentifier}`,
       requestedTtsMetadata: metadata,
@@ -704,6 +658,12 @@ describe("article audio export worker leases", () => {
     const db = {
       get: vi.fn(async () => currentRecord),
       query: vi.fn((tableName: string) => {
+        if (
+          tableName === "personalPlaylistEpisodes" ||
+          tableName === "sectionAudio" ||
+          tableName === "articleAudioExports"
+        )
+          return createEmptyOwnedStorageQueryChain();
         if (tableName === "accountOwnedStorage") {
           return createEmptyOwnedStorageQueryChain();
         }
@@ -717,14 +677,9 @@ describe("article audio export worker leases", () => {
     const discardArgs: Array<Record<string, unknown>> = [];
     const failureArgs: Array<Record<string, unknown>> = [];
     const pipelineArgs: Array<Record<string, unknown>> = [];
-    let nextQueueLookups = 0;
     const discardHandler = getHandler(discardArticleAudioExportUpload);
     const runQuery = vi.fn(async (_reference: unknown, args: object) => {
       if ("articleId" in args) return article;
-      if ("queueKey" in args) {
-        nextQueueLookups += 1;
-        return null;
-      }
       if ("exportId" in args) return currentRecord;
       throw new Error("Unexpected article export worker query.");
     });
@@ -732,14 +687,18 @@ describe("article audio export worker leases", () => {
       async (_reference: unknown, args: Record<string, unknown>) => {
         // These argument shapes overlap, so dispatch order is intentional:
         // completion before registration before discard.
-        if ("sectionCount" in args) {
+        if ("owner" in args && Object.keys(args).length === 2) {
           currentRecord = {
             ...currentRecord,
             status: "running",
             leaseOwner: args.owner,
             leaseExpiresAt: now + ARTICLE_EXPORT_LEASE_MS,
           };
-          return { claimed: true };
+          return {
+            claimed: true,
+            article,
+            ownerTokenIdentifier: viewerTokenIdentifier,
+          };
         }
         if (Object.keys(args).length === 0) return "upload-url";
         if ("generatedSections" in args) {
@@ -830,7 +789,6 @@ describe("article audio export worker leases", () => {
       failureArgs,
       pipelineArgs,
       getCurrentRecord: () => currentRecord,
-      getNextQueueLookups: () => nextQueueLookups,
     };
   };
 
@@ -848,17 +806,15 @@ describe("article audio export worker leases", () => {
     await expect(
       getHandler(markArticleAudioExportRunning)(ctx, {
         exportId: "export-1",
-        owner: "replacement-worker",
-        sectionCount: 2,
-        ttsMetadata: edgeMetadata,
+        owner: "aria:replacement-worker",
       }),
-    ).resolves.toEqual({ claimed: true });
+    ).resolves.toMatchObject({ claimed: true });
 
     expect(patch).toHaveBeenCalledWith(
       "export-1",
       expect.objectContaining({
         status: "running",
-        leaseOwner: "replacement-worker",
+        leaseOwner: "aria:replacement-worker",
         leaseExpiresAt: now + ARTICLE_EXPORT_LEASE_MS,
       }),
     );
@@ -869,7 +825,7 @@ describe("article audio export worker leases", () => {
     );
   });
 
-  it("leaves an active worker alone and schedules a retry at lease expiry", async () => {
+  it("leaves an active worker and its existing watchdog alone", async () => {
     vi.spyOn(Date, "now").mockReturnValue(now);
     const leaseExpiresAt = now + 5_000;
     const { ctx, patch, query, runAfter } = createClaimContext({
@@ -884,22 +840,16 @@ describe("article audio export worker leases", () => {
     await expect(
       getHandler(markArticleAudioExportRunning)(ctx, {
         exportId: "export-1",
-        owner: "second-worker",
-        sectionCount: 2,
-        ttsMetadata: edgeMetadata,
+        owner: "aria:second-worker",
       }),
     ).resolves.toEqual({ claimed: false });
 
     expect(patch).not.toHaveBeenCalled();
     expect(query).not.toHaveBeenCalled();
-    expect(runAfter).toHaveBeenCalledWith(
-      5_000 + ARTICLE_EXPORT_WATCHDOG_GRACE_MS,
-      expect.anything(),
-      { exportId: "export-1" },
-    );
+    expect(runAfter).not.toHaveBeenCalled();
   });
 
-  it("ignores an expired sibling lease when claiming queued work", async () => {
+  it("keeps a queued export ahead of a later expired sibling", async () => {
     vi.spyOn(Date, "now").mockReturnValue(now);
     const { ctx, patch } = createClaimContext({
       record: queuedRecord,
@@ -907,6 +857,7 @@ describe("article audio export worker leases", () => {
         {
           ...queuedRecord,
           _id: "stale-sibling",
+          createdAt: 2,
           status: "running",
           leaseOwner: "dead-worker",
           leaseExpiresAt: now - 1,
@@ -917,19 +868,17 @@ describe("article audio export worker leases", () => {
     await expect(
       getHandler(markArticleAudioExportRunning)(ctx, {
         exportId: "export-1",
-        owner: "new-worker",
-        sectionCount: 2,
-        ttsMetadata: edgeMetadata,
+        owner: "aria:new-worker",
       }),
-    ).resolves.toEqual({ claimed: true });
+    ).resolves.toMatchObject({ claimed: true });
 
     expect(patch).toHaveBeenCalledWith(
       "export-1",
-      expect.objectContaining({ leaseOwner: "new-worker" }),
+      expect.objectContaining({ leaseOwner: "aria:new-worker" }),
     );
   });
 
-  it("honors an active sibling lease and retries when that lease expires", async () => {
+  it("honors an active sibling lease without duplicating its watchdog", async () => {
     vi.spyOn(Date, "now").mockReturnValue(now);
     const leaseExpiresAt = now + 5_000;
     const { ctx, patch, runAfter } = createClaimContext({
@@ -948,86 +897,12 @@ describe("article audio export worker leases", () => {
     await expect(
       getHandler(markArticleAudioExportRunning)(ctx, {
         exportId: "export-1",
-        owner: "new-worker",
-        sectionCount: 2,
-        ttsMetadata: edgeMetadata,
+        owner: "aria:new-worker",
       }),
     ).resolves.toEqual({ claimed: false });
 
     expect(patch).not.toHaveBeenCalled();
-    expect(runAfter).toHaveBeenCalledWith(
-      5_000 + ARTICLE_EXPORT_WATCHDOG_GRACE_MS,
-      expect.anything(),
-      { exportId: "export-1" },
-    );
-  });
-
-  it("takes one indexed running sibling and bounds the legacy lock fallback", async () => {
-    vi.spyOn(Date, "now").mockReturnValue(now);
-    const activeSibling = {
-      ...queuedRecord,
-      _id: "active-sibling",
-      status: "running",
-      leaseOwner: "active-worker",
-      leaseExpiresAt: now + 5_000,
-    };
-    const indexedTake = vi.fn(async () => [activeSibling]);
-    const legacyTake = vi.fn(async () => []);
-    const indexedWithIndex = vi.fn();
-    const legacyWithIndex = vi.fn();
-    const query = vi
-      .fn()
-      .mockImplementationOnce(() => {
-        const chain = {
-          withIndex: indexedWithIndex,
-          filter: vi.fn(() => chain),
-          order: vi.fn(() => chain),
-          take: indexedTake,
-        };
-        indexedWithIndex.mockReturnValue(chain);
-        return chain;
-      })
-      .mockImplementationOnce(() => {
-        const chain = {
-          withIndex: legacyWithIndex,
-          filter: vi.fn(() => chain),
-          order: vi.fn(() => chain),
-          take: legacyTake,
-        };
-        legacyWithIndex.mockReturnValue(chain);
-        return chain;
-      });
-    const runAfter = vi.fn();
-
-    await expect(
-      getHandler(markArticleAudioExportRunning)(
-        {
-          db: {
-            get: vi.fn(async () => queuedRecord),
-            query,
-            patch: vi.fn(),
-          },
-          scheduler: { runAfter },
-        },
-        {
-          exportId: "export-1",
-          owner: "new-worker",
-          sectionCount: 2,
-          ttsMetadata: edgeMetadata,
-        },
-      ),
-    ).resolves.toEqual({ claimed: false });
-
-    expect(indexedWithIndex).toHaveBeenCalledWith(
-      "by_queueKey_status",
-      expect.any(Function),
-    );
-    expect(indexedTake).toHaveBeenCalledWith(1);
-    expect(legacyWithIndex).toHaveBeenCalledWith(
-      "by_clientId",
-      expect.any(Function),
-    );
-    expect(legacyTake).toHaveBeenCalledWith(MAX_RECENT_EXPORT_CANDIDATES);
+    expect(runAfter).not.toHaveBeenCalled();
   });
 
   it("renews progress only for the current lease owner", async () => {
@@ -1096,7 +971,7 @@ describe("article audio export worker leases", () => {
         exportId: "export-1",
         owner: "current-worker",
         sectionCount: 1,
-        ttsMetadata: getTtsMetadata(getTtsProfile("openai")),
+        ttsMetadata: marinMetadata,
       }),
     ).resolves.toEqual({ claimed: false });
     await expect(
@@ -1183,6 +1058,12 @@ describe("article audio export worker leases", () => {
       if (tableName === "accountDeletionRequests") {
         return createAccountDeletionQueryChain([viewerTokenIdentifier]);
       }
+      if (
+        tableName === "personalPlaylistEpisodes" ||
+        tableName === "sectionAudio" ||
+        tableName === "articleAudioExports"
+      )
+        return createEmptyOwnedStorageQueryChain();
       if (tableName === "accountOwnedStorage") {
         return createOwnedStorageQueryChain([
           {
@@ -1237,6 +1118,12 @@ describe("article audio export worker leases", () => {
   it("registers owned combined audio before publishing the export as ready", async () => {
     vi.spyOn(Date, "now").mockReturnValue(now);
     const viewerTokenIdentifier = "https://clerk.example|active-user";
+    const metadata = marinMetadata;
+    const article = {
+      title: "Test article",
+      summary: "A short test article.",
+      sections: [],
+    };
     const patch = vi.fn();
     const insert = vi.fn(async () => "ledger-1");
     const deleteStorage = vi.fn();
@@ -1244,8 +1131,22 @@ describe("article audio export worker leases", () => {
       if (tableName === "accountDeletionRequests") {
         return createAccountDeletionQueryChain();
       }
-      if (tableName === "accountOwnedStorage") {
+      if (
+        tableName === "personalPlaylistEpisodes" ||
+        tableName === "sectionAudio" ||
+        tableName === "accountOwnedStorage"
+      ) {
         return createEmptyOwnedStorageQueryChain();
+      }
+      if (tableName === "articleAudioExports") {
+        const chain = {
+          withIndex: () => chain,
+          order: () => chain,
+          filter: () => chain,
+          take: async () => [],
+          first: async () => null,
+        };
+        return chain;
       }
       throw new Error(`Unexpected table: ${tableName}`);
     });
@@ -1254,14 +1155,28 @@ describe("article audio export worker leases", () => {
       getHandler(completeArticleAudioExport)(
         {
           db: {
-            get: vi.fn(async () => ({
-              ...queuedRecord,
-              status: "running",
-              ttsProvider: "openai",
-              ownerTokenIdentifier: viewerTokenIdentifier,
-              leaseOwner: "current-worker",
-              leaseExpiresAt: now + ARTICLE_EXPORT_LEASE_MS,
-            })),
+            system: {
+              get: async () => ({
+                size: 10,
+                contentType: "application/vnd.curiogarden.account-audio",
+              }),
+            },
+            get: vi.fn(async (id: string) =>
+              id === "article-1"
+                ? article
+                : {
+                    ...queuedRecord,
+                    status: "running",
+                    stage: "packaging",
+                    completedSectionCount: 1,
+                    queueKey: undefined,
+                    ttsProvider: "openai",
+                    ttsCacheKey: metadata.ttsCacheKey,
+                    ownerTokenIdentifier: viewerTokenIdentifier,
+                    leaseOwner: "current-worker",
+                    leaseExpiresAt: now + ARTICLE_EXPORT_LEASE_MS,
+                  },
+            ),
             query,
             patch,
             insert,
@@ -1274,8 +1189,9 @@ describe("article audio export worker leases", () => {
           owner: "current-worker",
           storageId: "owned-storage",
           byteLength: 10,
-          producedTtsCacheKey: "tts-openai",
-          narrationHash: "narration-1",
+          expectedViewerTokenIdentifier: viewerTokenIdentifier,
+          producedTtsCacheKey: metadata.ttsCacheKey,
+          narrationHash: buildArticleNarrationHash(article),
         },
       ),
     ).resolves.toEqual({ completed: true });
@@ -1462,6 +1378,12 @@ describe("article audio export worker leases", () => {
       if (tableName === "accountDeletionRequests") {
         return createAccountDeletionQueryChain([viewerTokenIdentifier]);
       }
+      if (
+        tableName === "personalPlaylistEpisodes" ||
+        tableName === "sectionAudio" ||
+        tableName === "articleAudioExports"
+      )
+        return createEmptyOwnedStorageQueryChain();
       if (tableName === "accountOwnedStorage") {
         return createEmptyOwnedStorageQueryChain();
       }
@@ -1761,7 +1683,7 @@ describe("article audio export worker leases", () => {
           /^opaque:pipeline-article-export:[a-f0-9]{64}$/,
         ),
         source: "article_audio_export",
-        provider: "openai",
+        provider: "edge",
         operation: "tts",
         generatedSections: 1,
         reusedSections: 0,
@@ -1799,156 +1721,6 @@ describe("article audio export worker leases", () => {
     });
     expect(result.deleteStorage).not.toHaveBeenCalled();
     expect(result.failureArgs).toEqual([]);
-    expect(result.getNextQueueLookups()).toBe(1);
-  });
-
-  it("allows a recovery worker to fail a running export after its old lease expires", async () => {
-    vi.spyOn(Date, "now").mockReturnValue(now);
-    const patch = vi.fn();
-
-    await expect(
-      getHandler(failArticleAudioExport)(
-        {
-          db: {
-            get: vi.fn(async () => ({
-              ...queuedRecord,
-              status: "running",
-              leaseOwner: "dead-worker",
-              leaseExpiresAt: now - 1,
-            })),
-            patch,
-          },
-        },
-        {
-          exportId: "export-1",
-          owner: "recovery-worker",
-          lastError: "Article not found.",
-        },
-      ),
-    ).resolves.toEqual({ failed: true });
-
-    expect(patch).toHaveBeenCalledWith(
-      "export-1",
-      expect.objectContaining({
-        status: "failed",
-        leaseOwner: undefined,
-        leaseExpiresAt: undefined,
-      }),
-    );
-  });
-
-  it.each([undefined, "future-provider"])(
-    "fails a %s provider row without treating it as Edge",
-    async (ttsProvider) => {
-      const record = {
-        _id: "export-1",
-        articleId: "article-1",
-        clientId: "client-1",
-        queueKey: "client:client-1",
-        slug: "legacy-article",
-        status: "queued",
-        ttsProvider,
-      };
-      const runQuery = vi.fn(async (_reference: unknown, args: object) => {
-        if ("exportId" in args) return record;
-        if ("articleId" in args) {
-          throw new Error("Unsupported providers must not read the article.");
-        }
-        if ("queueKey" in args) return null;
-        throw new Error("Unexpected worker query.");
-      });
-      const runMutation = vi.fn(async () => ({ failed: true }));
-      const handler = registeredInvoker(processArticleAudioExport);
-
-      await expect(
-        handler(
-          {
-            runQuery,
-            runMutation,
-            scheduler: { runAfter: vi.fn() },
-          },
-          { exportId: "export-1" as Id<"articleAudioExports"> },
-        ),
-      ).resolves.toBeUndefined();
-
-      expect(runQuery).not.toHaveBeenCalledWith(
-        expect.anything(),
-        expect.objectContaining({ articleId: "article-1" }),
-      );
-      expect(runMutation).toHaveBeenCalledWith(
-        expect.anything(),
-        expect.objectContaining({
-          exportId: "export-1",
-          lastError: "Audio voice provider is missing or unsupported.",
-        }),
-      );
-    },
-  );
-});
-
-describe("getNextQueuedArticleAudioExportForQueue", () => {
-  it("takes one indexed queue row and bounds the legacy client fallback", async () => {
-    const queueRecord = {
-      _id: "indexed-export",
-      clientId: "client-1",
-      queueKey: "client:client-1",
-      status: "queued",
-      createdAt: 20,
-    };
-    const legacyRecord = {
-      _id: "legacy-export",
-      clientId: "client-1",
-      status: "queued",
-      createdAt: 10,
-    };
-    const indexedTake = vi.fn(async () => [queueRecord]);
-    const legacyTake = vi.fn(async () => [legacyRecord]);
-    const indexedWithIndex = vi.fn();
-    const legacyWithIndex = vi.fn();
-    const query = vi
-      .fn()
-      .mockImplementationOnce(() => {
-        const chain = {
-          withIndex: indexedWithIndex,
-          filter: vi.fn(() => chain),
-          order: vi.fn(() => chain),
-          take: indexedTake,
-        };
-        indexedWithIndex.mockReturnValue(chain);
-        return chain;
-      })
-      .mockImplementationOnce(() => {
-        const chain = {
-          withIndex: legacyWithIndex,
-          filter: vi.fn(() => chain),
-          order: vi.fn(() => chain),
-          take: legacyTake,
-        };
-        legacyWithIndex.mockReturnValue(chain);
-        return chain;
-      });
-    const handler = registeredInvoker(getNextQueuedArticleAudioExportForQueue);
-
-    await expect(
-      handler(
-        { db: { query } },
-        {
-          queueKey: "client:client-1",
-          legacyClientId: "client-1",
-        },
-      ),
-    ).resolves.toEqual(legacyRecord);
-
-    expect(indexedWithIndex).toHaveBeenCalledWith(
-      "by_queueKey_status",
-      expect.any(Function),
-    );
-    expect(indexedTake).toHaveBeenCalledWith(1);
-    expect(legacyWithIndex).toHaveBeenCalledWith(
-      "by_clientId",
-      expect.any(Function),
-    );
-    expect(legacyTake).toHaveBeenCalledWith(MAX_RECENT_EXPORT_CANDIDATES);
   });
 });
 
@@ -1991,7 +1763,7 @@ describe("getRecentArticleAudioExports", () => {
         sectionCount: 1,
         completedSectionCount: 1,
         narrationHash: currentNarrationHash,
-        ttsCacheKey: "current-tts",
+        ttsCacheKey: "tts:edge:current-tts",
         dismissedAt: 10,
         createdAt: 1,
         updatedAt: 4,
@@ -2005,7 +1777,7 @@ describe("getRecentArticleAudioExports", () => {
         sectionCount: 1,
         completedSectionCount: 1,
         narrationHash: "old-narration",
-        ttsCacheKey: "current-tts",
+        ttsCacheKey: "tts:edge:current-tts",
         createdAt: 1,
         updatedAt: 3,
       },
@@ -2018,7 +1790,7 @@ describe("getRecentArticleAudioExports", () => {
         sectionCount: 1,
         completedSectionCount: 1,
         narrationHash: currentNarrationHash,
-        ttsCacheKey: "current-tts",
+        ttsCacheKey: "tts:edge:current-tts",
         createdAt: 1,
         updatedAt: 2,
       },
@@ -2031,11 +1803,15 @@ describe("getRecentArticleAudioExports", () => {
         sectionCount: 1,
         completedSectionCount: 1,
         narrationHash: currentNarrationHash,
-        ttsCacheKey: "current-tts",
+        ttsCacheKey: "tts:edge:current-tts",
         createdAt: 1,
         updatedAt: 1,
       },
-    ].map((record) => ({ ...record, ttsProvider: "edge" }));
+    ].map((record) => ({
+      ...record,
+      ttsProvider: "edge",
+      storageId: "ready-recording",
+    }));
     const take = vi.fn(async () => records);
     const query = vi.fn((tableName: string) => {
       if (tableName === "accountDeletionRequests") {
@@ -2055,24 +1831,16 @@ describe("getRecentArticleAudioExports", () => {
       throw new Error(`Unexpected article read: ${id}`);
     });
     const invokeRecentExports = registeredInvoker(getRecentArticleAudioExports);
-    const handler = async (
-      ...call: Parameters<typeof invokeRecentExports>
-    ) =>
-      requireExportIdResults(
-        await invokeRecentExports(...call),
-      );
+    const handler = async (...call: Parameters<typeof invokeRecentExports>) =>
+      requireExportIdResults(await invokeRecentExports(...call));
 
     const result = await handler(
       {
         db: { query, get },
-        auth: {
-          getUserIdentity: vi.fn(async () => ({
-            tokenIdentifier: "https://clerk.example|user-a",
-          })),
-        },
+        auth: { getUserIdentity: vi.fn(async () => null) },
         storage: { getUrl: vi.fn() },
       },
-      { clientId: "client-1", limit: 1.5, ttsCacheKey: "current-tts" },
+      { clientId: "client-1", limit: 1.5, expectedAccess: { kind: "guest" } },
     );
 
     expect(result.map((record) => record._id)).toEqual(["current-export"]);
@@ -2082,7 +1850,7 @@ describe("getRecentArticleAudioExports", () => {
     expect(get).not.toHaveBeenCalledWith("article-after-limit");
   });
 
-  it("returns raw storage only for exact Edge exports", async () => {
+  it("limits account history to known owned recordings without raw storage", async () => {
     const article = {
       _id: "article-1",
       title: "Mixed voice article",
@@ -2105,6 +1873,7 @@ describe("getRecentArticleAudioExports", () => {
         ...baseRecord,
         _id: "openai-export",
         storageId: "storage-openai",
+        ttsCacheKey: "tts:openai:marin",
         ttsProvider: "openai",
         ownerTokenIdentifier: "https://clerk.example|user-a",
         updatedAt: 4,
@@ -2127,6 +1896,7 @@ describe("getRecentArticleAudioExports", () => {
         ...baseRecord,
         _id: "edge-export",
         storageId: "storage-edge",
+        ttsCacheKey: "tts:edge:aria",
         ttsProvider: "edge",
         updatedAt: 1,
       },
@@ -2150,9 +1920,8 @@ describe("getRecentArticleAudioExports", () => {
         : `https://storage.example/${storageId}.mp3`,
     );
     const invokeRecentExports = registeredInvoker(getRecentArticleAudioExports);
-    const handler = async (
-      ...call: Parameters<typeof invokeRecentExports>
-    ) => requireArrayResult(await invokeRecentExports(...call));
+    const handler = async (...call: Parameters<typeof invokeRecentExports>) =>
+      requireArrayResult(await invokeRecentExports(...call));
 
     const result = await handler(
       {
@@ -2160,24 +1929,24 @@ describe("getRecentArticleAudioExports", () => {
         auth: {
           getUserIdentity: vi.fn(async () => ({
             tokenIdentifier: "https://clerk.example|user-a",
+            subject: "user-a",
           })),
         },
         storage: { getUrl },
       },
-      { clientId: "client-1", limit: 4 },
+      {
+        clientId: "client-1",
+        limit: 4,
+        expectedAccess: { kind: "owner", userId: "user-a" },
+      },
     );
 
     expect(result).toEqual([
-      expect.objectContaining({ _id: "openai-export", audioUrl: null }),
-      expect.objectContaining({
-        _id: "edge-export",
-        storageId: "storage-edge",
-        audioUrl: "https://storage.example/edge.mp3",
-      }),
+      expect.objectContaining({ _id: "openai-export", access: "owner" }),
     ]);
     expect(result[0]).not.toHaveProperty("storageId");
-    expect(getUrl).toHaveBeenCalledOnce();
-    expect(getUrl).toHaveBeenCalledWith("storage-edge");
+    expect(result[0]).not.toHaveProperty("audioUrl");
+    expect(getUrl).not.toHaveBeenCalled();
   });
 });
 
@@ -2247,6 +2016,7 @@ describe("getArticleAudioExportForServer", () => {
       articleId: article._id,
       clientId: "client-1",
       title: article.title,
+      byteLength: 123,
       status: "ready",
       storageId: "storage-openai",
       narrationHash: buildArticleNarrationHash(article as never),
@@ -2287,7 +2057,9 @@ describe("getArticleAudioExportForServer", () => {
     ).resolves.toEqual({
       _id: "export-1",
       title: "Owner-only article",
+      byteLength: 123,
       status: "ready",
+      access: "owner",
       ttsProvider: "openai",
       audioUrl: "https://storage.example/protected.mp3",
     });
@@ -2465,6 +2237,7 @@ describe("getArticleAudioExportDownloadIdentity", () => {
       ),
     ).resolves.toEqual({
       exportId: "export-1",
+      access: "guest",
       ttsCacheKey: "tts:edge:profile:ttsNorm:3",
       ttsProvider: "edge",
     });
@@ -2511,6 +2284,7 @@ describe("getArticleAudioExportDownloadIdentity", () => {
     await expect(readAs("https://clerk.example|user-b")).resolves.toBeNull();
     await expect(readAs("https://clerk.example|user-a")).resolves.toEqual({
       exportId: "export-1",
+      access: "owner",
       ttsCacheKey: "tts:openai:profile:ttsNorm:3",
       ttsProvider: "openai",
     });
@@ -2558,12 +2332,7 @@ describe("getArticleAudioExportDownloadIdentity", () => {
   );
 });
 
-describe("article audio export voice entitlement", () => {
-  it("selects Edge for guests and OpenAI for authenticated viewers", () => {
-    expect(getArticleAudioExportProvider(false)).toBe("edge");
-    expect(getArticleAudioExportProvider(true)).toBe("openai");
-  });
-
+describe("article audio export ownership", () => {
   it("keeps guest Edge exports public", () => {
     expect(
       canAccessArticleAudioExport(
@@ -2573,7 +2342,7 @@ describe("article audio export voice entitlement", () => {
     ).toBe(true);
   });
 
-  it("requires the owning identity for new OpenAI exports", () => {
+  it("requires the owning identity for historical OpenAI exports", () => {
     const record = {
       ttsProvider: "openai",
       ttsCacheKey: "tts:openai:profile",
@@ -2618,12 +2387,14 @@ describe("article audio export voice entitlement", () => {
     const previousAccountJobs = Array.from({ length: 50 }, (_, index) => ({
       _id: `previous-${index}`,
       ttsProvider: "openai",
+      ttsCacheKey: "tts:openai:profile",
       ownerTokenIdentifier: "https://clerk.example|previous-user",
       updatedAt: 1_000 - index,
     }));
     const currentAccountJob = {
       _id: "current-user-job",
       ttsProvider: "openai",
+      ttsCacheKey: "tts:openai:profile",
       ownerTokenIdentifier: "https://clerk.example|current-user",
       updatedAt: 1,
     };
@@ -2686,114 +2457,5 @@ describe("article audio export queue isolation", () => {
         "https://attacker.example",
       ),
     ).toBe("https://trusted.example");
-  });
-});
-
-describe("article audio export OpenAI allowance", () => {
-  const dayMs = 24 * 60 * 60 * 1000;
-
-  it("starts a fresh 24-hour allowance window", () => {
-    expect(
-      evaluateArticleAudioExportAllowance({
-        existing: null,
-        now: 1_000,
-        limit: 5,
-        windowMs: dayMs,
-      }),
-    ).toEqual({
-      allowed: true,
-      nextCount: 1,
-      windowStart: 1_000,
-      expiresAt: 1_000 + dayMs,
-      remaining: 4,
-    });
-  });
-
-  it("allows work below the limit without shifting the existing window", () => {
-    expect(
-      evaluateArticleAudioExportAllowance({
-        existing: {
-          count: 3,
-          windowStart: 500,
-          expiresAt: 500 + dayMs,
-        },
-        now: 2_000,
-        limit: 5,
-        windowMs: dayMs,
-      }),
-    ).toEqual({
-      allowed: true,
-      nextCount: 4,
-      windowStart: 500,
-      expiresAt: 500 + dayMs,
-      remaining: 1,
-    });
-  });
-
-  it("rejects work at the limit without incrementing it", () => {
-    expect(
-      evaluateArticleAudioExportAllowance({
-        existing: {
-          count: 5,
-          windowStart: 500,
-          expiresAt: 500 + dayMs,
-        },
-        now: 2_000,
-        limit: 5,
-        windowMs: dayMs,
-      }),
-    ).toEqual({
-      allowed: false,
-      nextCount: 5,
-      windowStart: 500,
-      expiresAt: 500 + dayMs,
-      remaining: 0,
-    });
-  });
-
-  it("resets an expired allowance window", () => {
-    expect(
-      evaluateArticleAudioExportAllowance({
-        existing: {
-          count: 5,
-          windowStart: 500,
-          expiresAt: 1_500,
-        },
-        now: 2_000,
-        limit: 5,
-        windowMs: dayMs,
-      }),
-    ).toEqual({
-      allowed: true,
-      nextCount: 1,
-      windowStart: 2_000,
-      expiresAt: 2_000 + dayMs,
-      remaining: 4,
-    });
-  });
-
-  it("uses conservative defaults and accepts positive configuration", () => {
-    expect(getArticleAudioExportQuotaConfig({})).toEqual({
-      dailyLimit: 5,
-      dailyWindowMs: dayMs,
-    });
-    expect(
-      getArticleAudioExportQuotaConfig({
-        ARTICLE_AUDIO_EXPORT_OPENAI_DAILY_LIMIT: "9",
-        ARTICLE_AUDIO_EXPORT_OPENAI_DAILY_WINDOW_MS: "7200000",
-      }),
-    ).toEqual({
-      dailyLimit: 9,
-      dailyWindowMs: 7_200_000,
-    });
-    expect(
-      getArticleAudioExportQuotaConfig({
-        ARTICLE_AUDIO_EXPORT_OPENAI_DAILY_LIMIT: "0",
-        ARTICLE_AUDIO_EXPORT_OPENAI_DAILY_WINDOW_MS: "not-a-number",
-      }),
-    ).toEqual({
-      dailyLimit: 5,
-      dailyWindowMs: dayMs,
-    });
   });
 });

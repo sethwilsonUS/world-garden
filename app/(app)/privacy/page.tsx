@@ -2,7 +2,9 @@ import type { Metadata } from "next";
 import Link from "next/link";
 import { LegalPageLayout, LegalSection } from "@/components/LegalPageLayout";
 
-const LAST_UPDATED = "August 11, 2026";
+const LAST_UPDATED = "December 21, 2026";
+
+export const dynamic = "force-dynamic";
 
 export const metadata: Metadata = {
   title: "Privacy Policy — Curio Garden",
@@ -58,9 +60,15 @@ export default function PrivacyPage() {
             topic-badge credit earned from qualifying listening.
           </li>
           <li>
-            Signed-in article-audio export records and generated files, plus
-            account-linked generation quota windows used to limit repeated or
-            unusually heavy audio-generation requests.
+            Signed-in article-audio export records and generated files, plus any
+            remaining account records from former daily audio limits. Those
+            records are removed after they expire or when you delete your
+            account.
+          </li>
+          <li>
+            For article sections that need new audio, Curio Garden uses a hash
+            of your network address to limit requests over a ten-minute window.
+            This check also applies when you are signed out.
           </li>
           <li>
             Browser-stored data for signed-out use, such as guest bookmarks,
@@ -227,11 +235,22 @@ export default function PrivacyPage() {
             Wikipedia content is displayed under its own licenses and policies.
           </li>
           <li>
-            Audio generation may use Microsoft Edge TTS or OpenAI synthetic
-            speech services. OpenAI speech is reserved for signed-in listening
-            and trusted personal audio generation.
+            To narrate new audio, Curio Garden sends the text to Microsoft Edge
+            TTS for its synthetic Aria voice. Older recordings may use other
+            voices.
+          </li>
+          <li>
+            OpenAI helps research and write Trending briefs using pageview data
+            and public reporting. Curio Garden may also send an article title,
+            revision number, and source details to OpenAI to improve article
+            context descriptions.
           </li>
         </ul>
+        <p>
+          Guest downloads are shared and anyone with a download link can use it.
+          Downloads you request while signed in belong to your account. Curio
+          Garden can reuse individual article sections across listeners.
+        </p>
         <p>
           Shared article and audio caches and aggregated analytics are not
           treated as account-owned data. They may remain when an individual
@@ -262,13 +281,13 @@ export default function PrivacyPage() {
             , you can download a portable JSON copy of your server-side account
             data. It includes bookmarks, Personal Playlist order and episode
             status, listening progress, topic-badge credit, personal feed state,
-            and metadata about article-audio exports and generation quota
-            windows. The exported listening progress includes the latest saved
-            section and position. While the feed URL is active, the active
-            private RSS feed token is included and remains a bearer credential,
-            so keep the export private. Revoked feed tokens are not included.
-            The export contains metadata about article-audio exports, not the
-            generated audio files themselves. Device-local history and
+            metadata about article-audio exports, and any remaining records from
+            former daily audio limits. The exported listening progress includes
+            the latest saved section and position. While the feed URL is active,
+            the active private RSS feed token is included and remains a bearer
+            credential, so keep the export private. Revoked feed tokens are not
+            included. The export contains metadata about article-audio exports,
+            not the generated audio files themselves. Device-local history and
             preferences, anonymous feedback, shared caches, and aggregated
             analytics are excluded.
           </li>
@@ -279,10 +298,10 @@ export default function PrivacyPage() {
             records and account-linked generated episode files, private RSS feed
             access, signed-in listening progress, topic-badge credit,
             account-linked article-audio export records and generated files, and
-            related generation quota windows. Deletion also removes the latest
-            saved listening section and position. Private RSS access is turned
-            off as the deletion is accepted. Some removal may finish in the
-            background after sign-in ends.
+            any remaining records from former daily audio limits. Deletion also
+            removes the latest saved listening section and position. Private RSS
+            access is turned off as the deletion is accepted. Some removal may
+            finish in the background after sign-in ends.
           </li>
           <li>
             A limited technical deletion record is retained while account-owned
