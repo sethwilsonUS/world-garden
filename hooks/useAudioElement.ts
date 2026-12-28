@@ -11,6 +11,7 @@ type UseAudioElementOptions = {
   url: string | null;
   onEnded?: () => void;
   onPlayingChange?: (playing: boolean) => void;
+  playingEvent?: "play" | "playing";
   playbackRate?: PlaybackRate;
 };
 
@@ -18,6 +19,7 @@ export const useAudioElement = ({
   url,
   onEnded,
   onPlayingChange,
+  playingEvent = "play",
   playbackRate = 1,
 }: UseAudioElementOptions) => {
   const audioRef = useRef<HTMLAudioElement>(null);
@@ -66,21 +68,21 @@ export const useAudioElement = ({
       if (isFinite(audio.duration)) setDuration(audio.duration);
     };
 
-    audio.addEventListener("play", onPlay);
+    audio.addEventListener(playingEvent, onPlay);
     audio.addEventListener("pause", onPause);
     audio.addEventListener("ended", onEndedEvt);
     audio.addEventListener("timeupdate", onTimeUpdate);
     audio.addEventListener("durationchange", onMeta);
     audio.addEventListener("loadedmetadata", onMeta);
     return () => {
-      audio.removeEventListener("play", onPlay);
+      audio.removeEventListener(playingEvent, onPlay);
       audio.removeEventListener("pause", onPause);
       audio.removeEventListener("ended", onEndedEvt);
       audio.removeEventListener("timeupdate", onTimeUpdate);
       audio.removeEventListener("durationchange", onMeta);
       audio.removeEventListener("loadedmetadata", onMeta);
     };
-  }, [url, setPlaying]);
+  }, [url, setPlaying, playingEvent]);
 
   const playbackRateRef = useRef(playbackRate);
   useEffect(() => {

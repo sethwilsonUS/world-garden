@@ -228,6 +228,8 @@ export const TableOfContents = ({
 
   const activeSectionIndex = playback?.sectionIdx;
   const isGenerating = playback?.status === "loading";
+  // The persistent player announces Play all, including any failure.
+  const listenLive = playback?.mode === "play_all" ? "off" : "polite";
   const isPaused = playback?.status === "paused";
   const isSpeaking = playback?.status === "playing" || isPaused;
 
@@ -339,7 +341,7 @@ export const TableOfContents = ({
                   playing={isSummaryPlaying}
                   paused={isSummaryPaused}
                 />
-                <span aria-live="polite">
+                <span aria-live={listenLive}>
                   {listenStateText(
                     isSummaryLoading,
                     isSummaryPlaying,
@@ -514,7 +516,7 @@ export const TableOfContents = ({
                       playing={isPlaying}
                       paused={isSectionPaused}
                     />
-                    <span aria-live="polite">
+                    <span aria-live={listenLive}>
                       {listenStateText(isLoading, isPlaying, isSectionPaused)}
                     </span>
                   </button>

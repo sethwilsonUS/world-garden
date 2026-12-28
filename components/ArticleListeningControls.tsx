@@ -1,6 +1,12 @@
 "use client";
 
-import { useMemo, type Ref } from "react";
+import {
+  useCallback,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  type RefObject,
+} from "react";
 import type { Section, WikipediaRevisionIdentity } from "@/lib/data-context";
 import { buildArticleNarrationTracks } from "@/lib/section-narration";
 import type { PlaybackRate } from "@/hooks/usePlaybackRate";
@@ -23,7 +29,7 @@ import {
 } from "@/components/TableOfContents";
 
 type ArticleListeningControlsProps = {
-  playAllButtonRef?: Ref<HTMLButtonElement>;
+  playAllButtonRef?: RefObject<HTMLButtonElement | null>;
   identity: Pick<WikipediaRevisionIdentity, "title" | "revisionId"> & {
     narrationVersion: number;
   };
@@ -36,6 +42,7 @@ type ArticleListeningControlsProps = {
   downloadStatus?: "queued" | "running" | "ready" | "failed" | null;
   downloadStage?: "queued" | "rendering_audio" | "packaging" | null;
   onPlayAll: () => void;
+  onRetry?: () => void;
   onWarmPlayAll?: () => void;
   onStopPlayAll: () => void;
   onTogglePlayAll?: () => void;
@@ -44,7 +51,6 @@ type ArticleListeningControlsProps = {
   downloadHref?: string;
   playbackRate?: number;
   onPlaybackRateChange?: (rate: PlaybackRate) => void;
-  fallbackVoiceNotice?: string | null;
 };
 
 const countWords = (text: string): number =>
@@ -82,6 +88,23 @@ const SkipNextIcon = () => (
   </svg>
 );
 
+// Read focus just before React removes the button. Wait for its replacement
+// to have the new accessible name before handing off keyboard focus.
+const useFocusAfterRemoval = (target: RefObject<HTMLElement | null>) => {
+  const hadFocus = useRef(false);
+  useLayoutEffect(() => {
+    if (!hadFocus.current) return;
+    hadFocus.current = false;
+    if (document.activeElement === document.body) target.current?.focus();
+  });
+  return useCallback((button: HTMLButtonElement | null) => {
+    if (!button) return;
+    return () => {
+      if (document.activeElement === button) hadFocus.current = true;
+    };
+  }, []);
+};
+
 /**
  * The article's primary listening bar: Play all (with the total playtime),
  * Stop/Skip while a Play all queue runs, Download, and Speed. It sits directly
@@ -99,6 +122,7 @@ export const ArticleListeningControls = ({
   downloadStatus = null,
   downloadStage = null,
   onPlayAll,
+  onRetry,
   onWarmPlayAll,
   onStopPlayAll,
   onTogglePlayAll,
@@ -107,18 +131,24 @@ export const ArticleListeningControls = ({
   downloadHref,
   playbackRate = 1,
   onPlaybackRateChange,
-  fallbackVoiceNotice,
 }: ArticleListeningControlsProps) => {
   const articleTitle = identity.title;
+  const localPlayAllRef = useRef<HTMLButtonElement>(null);
+  const primaryRef = playAllButtonRef ?? localPlayAllRef;
+  const retainActionFocus = useFocusAfterRemoval(primaryRef);
+  const downloadLinkRef = useRef<HTMLAnchorElement>(null);
+  const retainDownloadFocus = useFocusAfterRemoval(downloadLinkRef);
 
   const isGenerating = playback.status === "loading";
   const isPaused = playback.status === "paused";
-  const isSpeaking =
-    playback.status === "playing" || playback.status === "paused";
   const isPlayingAll =
-    playback.mode === "play_all" &&
-    playback.status !== "idle" &&
-    playback.status !== "error";
+    playback.mode === "play_all" && playback.status !== "idle";
+  const failedSection =
+    isPlayingAll && playback.status === "error"
+      ? playback.sectionIdx === null
+        ? "Summary"
+        : (sections[playback.sectionIdx]?.title ?? "section")
+      : null;
 
   const narrationTracks = useMemo(
     () =>
@@ -143,7 +173,6 @@ export const ArticleListeningControls = ({
   const playableCount = narrationTracks.length;
   const summaryOnly = sectionTracks.length === 0;
   const isPlayAllLoading = isPlayingAll && isGenerating;
-  const canSkipSection = isPlayingAll && (isSpeaking || isGenerating);
   const playAllBlocked = !isPlayingAll && (isGenerating || downloading);
 
   let totalSeconds = 0;
@@ -234,7 +263,7 @@ export const ArticleListeningControls = ({
       <h2 className="sr-only">Listen to this article</h2>
       <div className="flex min-w-0 flex-wrap items-center gap-[8px]">
         <button
-          ref={playAllButtonRef}
+          ref={primaryRef}
           type="button"
           onMouseEnter={onWarmPlayAll}
           onFocus={onWarmPlayAll}
@@ -242,7 +271,9 @@ export const ArticleListeningControls = ({
           onTouchStart={onWarmPlayAll}
           onClick={(e) => {
             if (playAllBlocked) return;
-            if (isPlayingAll) {
+            if (failedSection) {
+              onRetry?.();
+            } else if (isPlayingAll) {
               if (isPlayAllLoading) {
                 onStopPlayAll();
               } else {
@@ -254,7 +285,7 @@ export const ArticleListeningControls = ({
             e.currentTarget.focus();
           }}
           aria-disabled={playAllBlocked || undefined}
-          aria-label={playAllLabel}
+          aria-label={failedSection ? `Retry ${failedSection}` : playAllLabel}
           className={`inline-flex min-h-[48px] max-w-full flex-wrap items-center justify-center gap-[10px] rounded-xl px-[22px] py-[12px] text-center text-base font-semibold leading-snug transition-colors duration-200 motion-reduce:transition-none focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent focus-visible:ring-offset-2 focus-visible:ring-offset-background ${
             isPlayingAll
               ? "cursor-pointer border border-border bg-surface-3 text-foreground"
@@ -263,7 +294,7 @@ export const ArticleListeningControls = ({
                 : "search-submit cursor-pointer border-0 bg-btn-primary text-btn-primary-text"
           }`}
         >
-          {playAllContent}
+          {failedSection ? "Retry" : playAllContent}
         </button>
         {!isPlayingAll && !isGenerating && (
           <span
@@ -275,9 +306,26 @@ export const ArticleListeningControls = ({
           </span>
         )}
 
+        {isPlayingAll && (!summaryOnly || failedSection) && onSkipSection && (
+          <button
+            key={failedSection ? playback.sectionKey : "skip"}
+            type="button"
+            ref={retainActionFocus}
+            onClick={onSkipSection}
+            className={`${secondaryButtonClass} cursor-pointer`}
+            aria-label={
+              failedSection ? `Skip ${failedSection}` : "Skip section"
+            }
+          >
+            <SkipNextIcon />
+            <span>{failedSection ? "Skip" : "Skip section"}</span>
+          </button>
+        )}
+
         {isPlayingAll && !isPlayAllLoading && (
           <button
             type="button"
+            ref={retainActionFocus}
             onClick={onStopPlayAll}
             className={`${secondaryButtonClass} cursor-pointer`}
             aria-label={
@@ -289,24 +337,10 @@ export const ArticleListeningControls = ({
           </button>
         )}
 
-        {isPlayingAll && !summaryOnly && onSkipSection && (
-          <button
-            type="button"
-            onClick={onSkipSection}
-            disabled={!canSkipSection}
-            className={`${secondaryButtonClass} ${
-              !canSkipSection ? "cursor-not-allowed" : "cursor-pointer"
-            }`}
-            aria-label="Skip section"
-          >
-            <SkipNextIcon />
-            <span>Skip section</span>
-          </button>
-        )}
-
         {(onDownloadAll || downloadHref) &&
           (downloadHref && !downloading ? (
             <ManagedAudioDownloadButton
+              controlRef={downloadLinkRef}
               href={downloadHref}
               title={articleTitle}
               label={downloadLabel}
@@ -314,6 +348,7 @@ export const ArticleListeningControls = ({
             />
           ) : onDownloadAll ? (
             <AudioDownloadButton
+              controlRef={retainDownloadFocus}
               onClick={onDownloadAll}
               disabled={downloading || isGenerating}
               label={downloadLabel}
@@ -360,15 +395,6 @@ export const ArticleListeningControls = ({
           : `${playableCount} audio items, including the summary. `}
         Audio is generated with synthetic speech.
       </p>
-      {fallbackVoiceNotice ? (
-        <p
-          className="mb-0 mt-3 rounded-xl border border-border bg-surface-2 px-3 py-2 text-sm leading-normal text-foreground-2"
-          role="status"
-          aria-live="polite"
-        >
-          {fallbackVoiceNotice}
-        </p>
-      ) : null}
       {playback.status === "loading" && playback.slowLoading ? (
         <p
           className="mb-0 mt-3 rounded-xl border border-border bg-surface-2 px-3 py-2 text-sm leading-normal text-foreground-2"

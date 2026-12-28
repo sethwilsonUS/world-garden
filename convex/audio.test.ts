@@ -1,6 +1,13 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
+import {
+  ACCOUNT_OWNED_AUDIO_STORAGE_CONTENT_TYPE,
+  GUEST_ARTICLE_EXPORT_CONTENT_TYPE,
+} from "../lib/account-owned-audio-storage";
 import { getFunctionName } from "convex/server";
 import type { Id } from "./_generated/dataModel";
+import { api, internal } from "./_generated/api";
+import { createTestConvex } from "../test-utils/convex";
+import { edgeMp3 } from "../test-utils/edge-tts-audio";
 import {
   assertCurrentSectionAudioCacheContract,
   assertSectionAudioCacheAccess,
@@ -8,17 +15,17 @@ import {
   assertSectionAudioCacheWriteAccess,
   assertSectionAudioKeyCanBeSaved,
   assertSectionAudioLedgerMetadata,
-  assertSectionAudioMetadataMatchesCacheKey,
-  getSectionAudioWriteDisposition,
   getSectionAudioWriteCounters,
   hasExternalConsumptionUnknown,
+  getAllSectionAudio,
   getAllSectionAudioForServer,
+  getAllSectionAudioInternal,
   isQuarantinedContextAudioKey,
   recordSectionAudioCacheReadResult,
   recordSectionAudioCacheWriteFailure,
+  saveSectionAudioRecord,
   saveSectionAudioRecordInternal,
-  selectSectionAudioVariant,
-  selectSupersededSectionAudioRecords,
+  matchingSectionAudioVariants,
   summarizeSectionAudioCacheRead,
 } from "./audio";
 import {
@@ -27,12 +34,14 @@ import {
   AUDIO_CACHE_SAVE_ATTESTATION_SCOPE,
   AUDIO_CACHE_UPLOAD_ATTESTATION_SCOPE,
   AUDIO_CACHE_WRITE_FAILURE_ATTESTATION_SCOPE,
+  buildAudioCacheSaveAttestationPayload,
   buildAudioCacheReadAttestationPayload,
   buildAudioCacheReadResultAttestationPayload,
   buildAudioCacheWriteFailureAttestationPayload,
   buildAudioCacheUploadAttestationPayload,
 } from "../lib/audio-cache-attestation";
 import { createServerAttestation } from "../lib/server-attestation";
+import { buildArticleNarrationTracks } from "../lib/section-narration";
 import { registeredInvoker } from "./testing/registeredFunctions";
 
 const openAiKey =
@@ -44,17 +53,217 @@ const trustedCacheContract = {
   ttsNormVersion: "ttsNorm:3",
 };
 
+const article = {
+  title: "The Shire",
+  revisionId: "12",
+  summary: "The Shire was home to the hobbits.",
+  sections: [
+    { title: "History", level: 2, content: "The Shire was founded in 1601." },
+  ],
+};
+const [summaryTrack, historyTrack] = buildArticleNarrationTracks(article);
+const aria = {
+  provider: "edge",
+  model: "edge-tts",
+  voiceId: "en-US-AriaNeural",
+  promptVersion: "edge-default",
+  ttsNormVersion: "ttsNorm:3",
+  ttsCacheKey: edgeKey,
+};
+const articleId = "article-1" as Id<"articles">;
+const sharedSummary = {
+  ...aria,
+  articleId,
+  sectionKey: "summary",
+  sourceHash: summaryTrack.sourceHash,
+  cacheContractVersion: 1,
+  storageId: "good",
+  ledgerAssetKey: "00000000-0000-4000-8000-000000000001",
+};
+const readArgs = {
+  articleId,
+  ttsNormVersion: "ttsNorm:3",
+  ttsCacheKey: edgeKey,
+  sourceHashes: [
+    { sectionKey: "summary", sourceHash: summaryTrack.sourceHash },
+    { sectionKey: "section-0", sourceHash: historyTrack.sourceHash },
+  ],
+};
+const readContext = (
+  rows: unknown[],
+  currentArticle: typeof article | null = article,
+) => ({
+  db: {
+    get: async () => currentArticle,
+    system: {
+      get: async (_table: string, id: string) => ({
+        size: 288,
+        contentType:
+          id === "private-file"
+            ? ACCOUNT_OWNED_AUDIO_STORAGE_CONTENT_TYPE
+            : id === "guest-export"
+              ? GUEST_ARTICLE_EXPORT_CONTENT_TYPE
+              : "audio/mpeg",
+      }),
+    },
+    query: () => ({ withIndex: () => ({ collect: async () => rows }) }),
+  },
+  storage: {
+    getUrl: vi.fn(async (id: string) =>
+      id === "missing" ? null : "https://stored.example/" + id,
+    ),
+  },
+});
+
+describe("public Section Audio", () => {
+  it("never resolves a guest or private combined upload or a restricted alias mislabeled as Aria", async () => {
+    const ctx = readContext([
+      { ...sharedSummary, storageId: "private-file" },
+      { ...sharedSummary, storageId: "guest-export" },
+      { ...sharedSummary, storageId: "restricted-alias" },
+      {
+        ...sharedSummary,
+        storageId: "restricted-alias",
+        ttsCacheKey: openAiKey,
+        provider: "openai",
+      },
+      sharedSummary,
+    ]);
+    for (const result of [
+      await registeredInvoker(getAllSectionAudio)(ctx, readArgs),
+      await registeredInvoker(getAllSectionAudioInternal)(ctx, readArgs),
+    ]) {
+      expect(result.urls).toEqual({ summary: "https://stored.example/good" });
+    }
+    expect(ctx.storage.getUrl.mock.calls).toEqual([["good"], ["good"]]);
+  });
+
+  it("gives trusted callers the exact repair target even for a missing object", async () => {
+    vi.stubEnv("TTS_QUOTA_BYPASS_SECRET", "server-secret");
+    const attestation = await createServerAttestation({
+      scope: AUDIO_CACHE_READ_ATTESTATION_SCOPE,
+      payload: buildAudioCacheReadAttestationPayload(readArgs),
+      secret: "server-secret",
+    });
+    const ctx = readContext([
+      { ...sharedSummary, voiceId: "marin", storageId: "bad" },
+      { ...sharedSummary, storageId: "missing" },
+      {
+        ...sharedSummary,
+        sectionKey: "section-0",
+        sourceHash: historyTrack.sourceHash,
+        storageId: "history",
+      },
+    ]);
+    for (const result of [
+      await registeredInvoker(getAllSectionAudioInternal)(ctx, readArgs),
+      await registeredInvoker(getAllSectionAudioForServer)(ctx, {
+        ...readArgs,
+        attestation,
+      }),
+    ]) {
+      expect(result).toMatchObject({
+        urls: { "section-0": "https://stored.example/history" },
+        storageIds: { summary: "missing", "section-0": "history" },
+        ledgerAssetKeys: { summary: sharedSummary.ledgerAssetKey },
+      });
+    }
+    expect(ctx.storage.getUrl).not.toHaveBeenCalledWith("bad");
+  });
+
+  it("withholds stale sources and missing articles from every Aria read", async () => {
+    vi.stubEnv("TTS_QUOTA_BYPASS_SECRET", "server-secret");
+    const attestation = await createServerAttestation({
+      scope: AUDIO_CACHE_READ_ATTESTATION_SCOPE,
+      payload: buildAudioCacheReadAttestationPayload(readArgs),
+      secret: "server-secret",
+    });
+    for (const current of [null, { ...article, revisionId: "13" }]) {
+      const ctx = readContext([sharedSummary], current);
+      for (const result of [
+        await registeredInvoker(getAllSectionAudio)(ctx, readArgs),
+        await registeredInvoker(getAllSectionAudioInternal)(ctx, readArgs),
+        await registeredInvoker(getAllSectionAudioForServer)(ctx, {
+          ...readArgs,
+          attestation,
+        }),
+      ]) {
+        expect(result.urls).toEqual({});
+      }
+      expect(ctx.storage.getUrl).not.toHaveBeenCalled();
+    }
+  });
+  it("accepts only the fixed Aria key publicly", async () => {
+    const ctx = readContext([sharedSummary]);
+    for (const key of [openAiKey, edgeKey.replace("Aria", "Guy")]) {
+      await expect(
+        registeredInvoker(getAllSectionAudio)(ctx, {
+          ...readArgs,
+          ttsCacheKey: key,
+        }),
+      ).rejects.toThrow();
+    }
+    expect(ctx.storage.getUrl).not.toHaveBeenCalled();
+  });
+  it("resolves only attested Aria clips for current public tracks, even with contradictory duplicates", async () => {
+    const context = readContext([
+      ...[
+        { provider: "openai", voiceId: "marin", ttsCacheKey: openAiKey },
+        { provider: "openai" },
+        { model: "gpt-4o-mini-tts" },
+        { promptVersion: undefined },
+        { voiceId: "marin" },
+        { ttsNormVersion: "ttsNorm:2" },
+        { cacheContractVersion: undefined },
+        { sectionKey: "context-summary-map" },
+        { sourceHash: "old" },
+      ].map((overrides) => ({
+        ...sharedSummary,
+        ...overrides,
+        storageId: "restricted",
+      })),
+      { ...sharedSummary, storageId: "missing" },
+      sharedSummary,
+      {
+        ...sharedSummary,
+        sectionKey: "section-0",
+        sourceHash: historyTrack.sourceHash,
+        storageId: "history",
+        byteLength: 288,
+        durationSeconds: 15,
+      },
+    ]);
+    const result = await registeredInvoker(getAllSectionAudio)(context, {
+      ...readArgs,
+      sourceHashes: [
+        ...readArgs.sourceHashes,
+        {
+          sectionKey: "context-summary-map",
+          sourceHash: summaryTrack.sourceHash,
+        },
+      ],
+    });
+    expect(result).toEqual({
+      urls: {
+        summary: "https://stored.example/good",
+        "section-0": "https://stored.example/history",
+      },
+      metadata: { summary: aria, "section-0": aria },
+      byteLengths: { "section-0": 288 },
+      durations: { "section-0": 15 },
+    });
+    expect(context.storage.getUrl).not.toHaveBeenCalledWith("restricted");
+  });
+});
+
 afterEach(() => {
   vi.restoreAllMocks();
   vi.unstubAllEnvs();
 });
 
 describe("section audio provider access", () => {
-  it("keeps Edge cache variants publicly readable and writable", () => {
+  it("allows public reads of canonical Edge audio", () => {
     expect(() => assertSectionAudioCacheAccess(edgeKey)).not.toThrow();
-    expect(() =>
-      assertSectionAudioMetadataMatchesCacheKey("edge", edgeKey),
-    ).not.toThrow();
   });
 
   it("keeps raw OpenAI cache URLs server-only", () => {
@@ -168,20 +377,11 @@ describe("section audio provider access", () => {
       "Unsupported TTS cache version.",
     );
   });
-
-  it("rejects provider metadata that disagrees with the cache key", () => {
-    expect(() =>
-      assertSectionAudioMetadataMatchesCacheKey("edge", openAiKey),
-    ).toThrow("TTS provider does not match its cache key.");
-    expect(() =>
-      assertSectionAudioMetadataMatchesCacheKey("openai", edgeKey),
-    ).toThrow("TTS provider does not match its cache key.");
-  });
 });
 
-describe("selectSectionAudioVariant", () => {
+describe("matchingSectionAudioVariants", () => {
   it("prefers the requested provider variant over legacy normalization matches", () => {
-    const selected = selectSectionAudioVariant(
+    const selected = matchingSectionAudioVariants(
       [
         {
           ...trustedCacheContract,
@@ -212,11 +412,13 @@ describe("selectSectionAudioVariant", () => {
       },
     );
 
-    expect(selected?.storageId).toBe("openai-storage");
+    expect(selected.map(({ storageId }) => storageId)).toEqual([
+      "openai-storage",
+    ]);
   });
 
   it("does not use legacy audio when a provider cache key is requested", () => {
-    const selected = selectSectionAudioVariant(
+    const selected = matchingSectionAudioVariants(
       [
         {
           sectionKey: "summary",
@@ -233,11 +435,11 @@ describe("selectSectionAudioVariant", () => {
       },
     );
 
-    expect(selected).toBeNull();
+    expect(selected).toEqual([]);
   });
 
   it("does not trust a matching cache row from before attestations", () => {
-    const selected = selectSectionAudioVariant(
+    const selected = matchingSectionAudioVariants(
       [
         {
           sectionKey: "summary",
@@ -255,13 +457,13 @@ describe("selectSectionAudioVariant", () => {
       },
     );
 
-    expect(selected).toBeNull();
+    expect(selected).toEqual([]);
   });
 
   it.each(["context-summary-map-hash", "context-description-timeline-hash"])(
     "quarantines legacy context narration reads for %s",
     (sectionKey) => {
-      const selected = selectSectionAudioVariant(
+      const selected = matchingSectionAudioVariants(
         [
           {
             sectionKey,
@@ -279,7 +481,7 @@ describe("selectSectionAudioVariant", () => {
         },
       );
 
-      expect(selected).toBeNull();
+      expect(selected).toEqual([]);
       expect(isQuarantinedContextAudioKey(sectionKey)).toBe(true);
     },
   );
@@ -293,7 +495,7 @@ describe("selectSectionAudioVariant", () => {
   );
 
   it("rejects audio rendered from different narration text", () => {
-    const selected = selectSectionAudioVariant(
+    const selected = matchingSectionAudioVariants(
       [
         {
           sectionKey: "summary",
@@ -311,7 +513,7 @@ describe("selectSectionAudioVariant", () => {
       },
     );
 
-    expect(selected).toBeNull();
+    expect(selected).toEqual([]);
   });
 
   it.each(["context-summary-map-hash", "context-description-timeline-hash"])(
@@ -322,63 +524,6 @@ describe("selectSectionAudioVariant", () => {
       );
     },
   );
-});
-
-describe("selectSupersededSectionAudioRecords", () => {
-  it("reclaims only legacy and duplicate rows from the current profile", () => {
-    const records = [
-      {
-        _id: "saved",
-        sectionKey: "section-0",
-        sourceHash: "new",
-        ttsCacheKey: openAiKey,
-        storageId: "saved-storage",
-      },
-      { _id: "legacy", sectionKey: "section-0", storageId: "legacy-storage" },
-      {
-        _id: "stale",
-        sectionKey: "section-0",
-        sourceHash: "old",
-        ttsCacheKey: edgeKey,
-        storageId: "stale-storage",
-      },
-      {
-        _id: "duplicate",
-        sectionKey: "section-0",
-        sourceHash: "new",
-        ttsCacheKey: openAiKey,
-        storageId: "duplicate-storage",
-      },
-      {
-        _id: "other-profile",
-        sectionKey: "section-0",
-        sourceHash: "new",
-        ttsCacheKey: edgeKey,
-        storageId: "other-storage",
-      },
-    ];
-
-    expect(
-      selectSupersededSectionAudioRecords(records, {
-        savedId: "saved",
-        sourceHash: "new",
-        ttsCacheKey: openAiKey,
-      }).map((record) => record._id),
-    ).toEqual(["legacy", "duplicate"]);
-  });
-});
-
-describe("getSectionAudioWriteDisposition", () => {
-  it("distinguishes a first insert from an idempotent retry and a competing generation", () => {
-    expect(getSectionAudioWriteDisposition(null, "asset-a")).toBe("inserted");
-    expect(getSectionAudioWriteDisposition({}, "asset-a")).toBe("inserted");
-    expect(
-      getSectionAudioWriteDisposition({ ledgerAssetKey: "asset-a" }, "asset-a"),
-    ).toBe("idempotent_retry");
-    expect(
-      getSectionAudioWriteDisposition({ ledgerAssetKey: "asset-a" }, "asset-b"),
-    ).toBe("competing_generation");
-  });
 });
 
 describe("getSectionAudioWriteCounters", () => {
@@ -462,6 +607,190 @@ describe("hasExternalConsumptionUnknown", () => {
     expect(hasExternalConsumptionUnknown("trending_podcast")).toBe(true);
     expect(hasExternalConsumptionUnknown("picture_of_day")).toBe(true);
     expect(hasExternalConsumptionUnknown("unknown")).toBe(true);
+  });
+});
+
+const newSummary = {
+  articleId,
+  ...aria,
+  sectionKey: "summary",
+  sourceHash: summaryTrack.sourceHash,
+  storageId: "storage-new" as Id<"_storage">,
+};
+const writeContext = (rows: unknown[] = [], size = 288) => {
+  const read = readContext(rows);
+  return {
+    db: {
+      ...read.db,
+      query: () => ({
+        withIndex: () => ({
+          first: async () => rows[0] ?? null,
+          collect: async () => rows,
+        }),
+      }),
+      system: {
+        get: async (table: string, id: string) =>
+          id === "missing"
+            ? null
+            : {
+                ...(await read.db.system.get(table, id)),
+                size,
+              },
+      },
+      insert: vi.fn(async (_table: string, row: Record<string, unknown>) => {
+        rows.push({ ...row, _id: "audio-new" });
+        return "audio-new";
+      }),
+      patch: vi.fn(async (id: string, patch: Record<string, unknown>) => {
+        const index = rows.findIndex(
+          (row) => (row as { _id: string })._id === id,
+        );
+        rows[index] = { ...(rows[index] as object), ...patch };
+      }),
+      delete: vi.fn(),
+    },
+    storage: { ...read.storage, delete: vi.fn() },
+    scheduler: { runAfter: vi.fn().mockResolvedValue("scheduled") },
+  };
+};
+
+describe("writing Section Audio", () => {
+  it.each(["attested", "internal"])(
+    "repairs a deleted object on an %s cache miss without an observed ID and preserves the racing winner",
+    async (caller) => {
+      vi.stubEnv("AI_COST_LEDGER_MODE", "off");
+      vi.stubEnv("TTS_QUOTA_BYPASS_SECRET", "server-secret");
+      const t = createTestConvex();
+      const clip = new Blob([edgeMp3()], { type: "audio/mpeg" });
+      const { articleId, rowId, privateId, replacementId, late } = await t.run(
+        async (ctx) => {
+          const articleId = await ctx.db.insert("articles", {
+            ...article,
+            language: "en",
+            wikiPageId: "123",
+            lastFetchedAt: Date.now(),
+          });
+          const privateId = await ctx.storage.store(
+            new Blob([edgeMp3()], {
+              type: ACCOUNT_OWNED_AUDIO_STORAGE_CONTENT_TYPE,
+            }),
+          );
+          const row = { ...sharedSummary, articleId, createdAt: Date.now() };
+          await ctx.db.insert("sectionAudio", { ...row, storageId: privateId });
+          const missing = await ctx.storage.store(clip);
+          const rowId = await ctx.db.insert("sectionAudio", {
+            ...row,
+            storageId: missing,
+          });
+          await ctx.storage.delete(missing);
+          // Both callers finish uploading before either saves a cache record.
+          const replacementId = await ctx.storage.store(clip);
+          const late = await ctx.storage.store(clip);
+          return { articleId, rowId, privateId, replacementId, late };
+        },
+      );
+      const read = { ...readArgs, articleId };
+      expect((await t.query(api.audio.getAllSectionAudio, read)).urls).toEqual(
+        {},
+      );
+      const args = { ...newSummary, articleId, storageId: replacementId };
+      const saved =
+        caller === "attested"
+          ? await t.mutation(api.audio.saveSectionAudioRecord, {
+              ...args,
+              attestation: await createServerAttestation({
+                scope: AUDIO_CACHE_SAVE_ATTESTATION_SCOPE,
+                payload: buildAudioCacheSaveAttestationPayload(args),
+                secret: "server-secret",
+              }),
+            })
+          : await t.mutation(
+              internal.audio.saveSectionAudioRecordInternal,
+              args,
+            );
+      expect(saved).toBe(rowId);
+      expect(
+        await t.run((ctx) => ctx.db.get("sectionAudio", rowId)),
+      ).toMatchObject({
+        storageId: replacementId,
+        byteLength: clip.size,
+      });
+
+      expect(
+        await t.mutation(internal.audio.saveSectionAudioRecordInternal, {
+          ...args,
+          storageId: late,
+        }),
+      ).toBe(rowId);
+      const winner = await t.run((ctx) => ctx.storage.getUrl(replacementId));
+      expect(winner).toBeTruthy();
+      expect((await t.query(api.audio.getAllSectionAudio, read)).urls).toEqual({
+        summary: winner,
+      });
+      expect(await t.run((ctx) => ctx.storage.getUrl(late))).toBeNull();
+      expect(
+        await t.run((ctx) => ctx.db.system.get("_storage", privateId)),
+      ).toMatchObject({
+        contentType: ACCOUNT_OWNED_AUDIO_STORAGE_CONTENT_TYPE,
+      });
+    },
+  );
+
+  it("keeps a stored file if its URL is unavailable and no repair target was specified", async () => {
+    const ctx = writeContext([{ ...sharedSummary, _id: "live" }]);
+    ctx.storage.getUrl.mockResolvedValueOnce(null);
+    await registeredInvoker(saveSectionAudioRecordInternal)(ctx, newSummary);
+    expect(ctx.db.patch).not.toHaveBeenCalled();
+    expect(
+      (await registeredInvoker(getAllSectionAudio)(ctx, readArgs)).urls,
+    ).toEqual({
+      summary: "https://stored.example/good",
+    });
+  });
+
+  it("does not let a stale repair claim a different missing file", async () => {
+    const ctx = writeContext([
+      { ...sharedSummary, _id: "other", storageId: "missing" },
+    ]);
+    await registeredInvoker(saveSectionAudioRecordInternal)(ctx, {
+      ...newSummary,
+      expectedExistingStorageId: "different" as Id<"_storage">,
+    });
+    expect(ctx.db.patch).not.toHaveBeenCalled();
+    expect(ctx.storage.delete.mock.calls).toEqual([["storage-new"]]);
+  });
+
+  it("rejects wrong voice, incomplete metadata, stale narration, combined uploads and mismatched bytes on either save path", async () => {
+    vi.stubEnv("TTS_QUOTA_BYPASS_SECRET", "server-secret");
+    const ctx = writeContext();
+    for (const change of [
+      { provider: "openai", ttsCacheKey: openAiKey, voiceId: "marin" },
+      { voiceId: "marin" },
+      { model: undefined },
+      { promptVersion: "" },
+      { sourceHash: "old" },
+      { sectionKey: "section-100" },
+      { byteLength: 576 },
+      { storageId: "private-file" as Id<"_storage"> },
+      { storageId: "guest-export" as Id<"_storage"> },
+    ]) {
+      const args = { ...newSummary, ...change };
+      const attestation = await createServerAttestation({
+        scope: AUDIO_CACHE_SAVE_ATTESTATION_SCOPE,
+        payload: buildAudioCacheSaveAttestationPayload(args),
+        secret: "server-secret",
+      });
+      await expect(
+        registeredInvoker(saveSectionAudioRecord)(ctx, {
+          ...args,
+          attestation,
+        }),
+      ).rejects.toThrow();
+      await expect(
+        registeredInvoker(saveSectionAudioRecordInternal)(ctx, args),
+      ).rejects.toThrow();
+    }
+    expect(ctx.db.insert).not.toHaveBeenCalled();
   });
 });
 
@@ -575,57 +904,29 @@ describe("section audio ledger scheduling", () => {
     });
   });
 
+  const incoming = {
+    ...newSummary,
+    durationSeconds: 12,
+    byteLength: 288,
+    ledgerAssetKey: "00000000-0000-4000-8000-000000000002",
+    ledgerSource: "interactive_article" as const,
+  };
+
   it("commits a section save result even when ledger enqueueing fails", async () => {
     vi.stubEnv("AI_COST_LEDGER_MODE", "observe");
-    const rows: Array<Record<string, unknown>> = [];
-    const runAfter = vi
-      .fn()
-      .mockRejectedValue(new Error("scheduler unavailable"));
-    const handler = registeredInvoker(saveSectionAudioRecordInternal);
-
+    const ctx = writeContext();
+    ctx.scheduler.runAfter.mockRejectedValue(
+      new Error("scheduler unavailable"),
+    );
     await expect(
-      handler(
-        {
-          db: {
-            query: vi.fn(() => ({
-              withIndex: vi.fn(() => ({
-                first: async () => null,
-                collect: async () => rows,
-              })),
-            })),
-            insert: vi.fn(
-              async (_table: string, value: Record<string, unknown>) => {
-                rows.push({ _id: "audio-saved", ...value });
-                return "audio-saved";
-              },
-            ),
-            patch: vi.fn(),
-            delete: vi.fn(),
-          },
-          storage: { delete: vi.fn() },
-          scheduler: { runAfter },
-        },
-        {
-          articleId: "article-1" as Id<"articles">,
-          sectionKey: "summary",
-          sourceHash,
-          storageId: "storage-1" as Id<"_storage">,
-          ttsNormVersion: "ttsNorm:3",
-          ttsCacheKey: openAiKey,
-          provider: "openai",
-          model: "gpt-4o-mini-tts",
-          voiceId: "marin",
-          promptVersion: "curio-warm-narrator-v1",
-          durationSeconds: 12,
-          byteLength: 2_048,
-          ledgerAssetKey: "00000000-0000-4000-8000-000000000001",
-          ledgerSource: "interactive_article",
-        },
-      ),
-    ).resolves.toBe("audio-saved");
-
-    expect(rows).toHaveLength(1);
-    expect(runAfter).toHaveBeenCalledTimes(2);
+      registeredInvoker(saveSectionAudioRecordInternal)(ctx, incoming),
+    ).resolves.toBe("audio-new");
+    expect(
+      (await registeredInvoker(getAllSectionAudio)(ctx, readArgs)).urls,
+    ).toEqual({
+      summary: "https://stored.example/storage-new",
+    });
+    const { runAfter } = ctx.scheduler;
     expect(runAfter.mock.calls.map((call) => getFunctionName(call[1]))).toEqual(
       [
         "aiCostLedger:recordGenerationAssetInternal",
@@ -633,88 +934,49 @@ describe("section audio ledger scheduling", () => {
       ],
     );
     expect(runAfter.mock.calls[0][2]).toMatchObject({
-      eventKey: "00000000-0000-4000-8000-000000000001",
+      eventKey: incoming.ledgerAssetKey,
       source: "interactive_article",
-      provider: "openai",
-      byteLength: 2_048,
+      provider: "edge",
+      byteLength: 288,
     });
     expect(runAfter.mock.calls[1][2]).toMatchObject({
-      eventKey: "cache-write:00000000-0000-4000-8000-000000000001:inserted",
+      eventKey: "cache-write:00000000-0000-4000-8000-000000000002:inserted",
       source: "interactive_article",
-      provider: "openai",
+      provider: "edge",
       uniqueGeneratedAssets: 1,
     });
   });
 
-  it("preserves last-write cache semantics while retaining one aggregate generation cohort", async () => {
+  it("counts a repeated save without deleting its own live upload", async () => {
     vi.stubEnv("AI_COST_LEDGER_MODE", "observe");
-    const existing = {
-      _id: "audio-winner",
-      ...trustedCacheContract,
-      articleId: "article-1",
-      sectionKey: "summary",
-      sourceHash,
-      storageId: "storage-winner",
-      ttsCacheKey: openAiKey,
-      provider: "openai",
-      model: "winner-model",
-      voiceId: "winner-voice",
-      promptVersion: "winner-prompt",
-      durationSeconds: 12,
-      byteLength: 2_048,
-      ledgerAssetKey: "00000000-0000-4000-8000-000000000001",
-    };
-    const patch = vi.fn();
-    const deleteStorage = vi.fn();
-    const runAfter = vi.fn().mockResolvedValue("scheduled-race");
-    const handler = registeredInvoker(saveSectionAudioRecordInternal);
+    const ctx = writeContext();
+    const save = registeredInvoker(saveSectionAudioRecordInternal);
+    await save(ctx, incoming);
+    await save(ctx, incoming);
+    expect(ctx.storage.delete).not.toHaveBeenCalled();
+    expect(ctx.db.insert).toHaveBeenCalledOnce();
+    expect(ctx.db.patch).not.toHaveBeenCalled();
+    expect(ctx.scheduler.runAfter.mock.calls.at(-1)?.[2]).toMatchObject({
+      uniqueGeneratedAssets: 0,
+      idempotentRetryWrites: 1,
+    });
+  });
 
+  it("preserves the winner and its generation cohort when two requests fill the same gap", async () => {
+    vi.stubEnv("AI_COST_LEDGER_MODE", "observe");
+    const ctx = writeContext([{ ...sharedSummary, _id: "audio-winner" }]);
     await expect(
-      handler(
-        {
-          db: {
-            query: vi.fn(() => ({
-              withIndex: vi.fn(() => ({
-                first: async () => existing,
-                collect: async () => [existing],
-              })),
-            })),
-            insert: vi.fn(),
-            patch,
-            delete: vi.fn(),
-          },
-          storage: { delete: deleteStorage },
-          scheduler: { runAfter },
-        },
-        {
-          articleId: "article-1" as Id<"articles">,
-          sectionKey: "summary",
-          sourceHash,
-          storageId: "storage-loser" as Id<"_storage">,
-          ttsNormVersion: "ttsNorm:3",
-          ttsCacheKey: openAiKey,
-          provider: "openai",
-          model: "loser-model",
-          voiceId: "loser-voice",
-          promptVersion: "loser-prompt",
-          durationSeconds: 15,
-          byteLength: 3_072,
-          ledgerAssetKey: "00000000-0000-4000-8000-000000000002",
-          ledgerSource: "interactive_article",
-        },
-      ),
+      registeredInvoker(saveSectionAudioRecordInternal)(ctx, incoming),
     ).resolves.toBe("audio-winner");
-
-    expect(patch).toHaveBeenCalledWith(
-      "audio-winner",
-      expect.objectContaining({
-        storageId: "storage-loser",
-        model: "loser-model",
-        byteLength: 3_072,
-        ledgerAssetKey: "00000000-0000-4000-8000-000000000001",
-      }),
-    );
-    expect(deleteStorage).not.toHaveBeenCalled();
+    expect(
+      await registeredInvoker(getAllSectionAudioInternal)(ctx, readArgs),
+    ).toMatchObject({
+      urls: { summary: "https://stored.example/good" },
+      storageIds: { summary: "good" },
+      ledgerAssetKeys: { summary: sharedSummary.ledgerAssetKey },
+    });
+    expect(ctx.storage.delete).toHaveBeenCalledWith("storage-new");
+    const { runAfter } = ctx.scheduler;
     expect(runAfter).toHaveBeenCalledOnce();
     expect(getFunctionName(runAfter.mock.calls[0][1])).toBe(
       "aiCostLedger:recordCacheDecisionInternal",
@@ -727,74 +989,26 @@ describe("section audio ledger scheduling", () => {
     });
   });
 
-  it("replaces an unusable cached asset when the save names the version it observed", async () => {
+  it("replaces an unusable cached asset only when the save names the version it observed", async () => {
     vi.stubEnv("AI_COST_LEDGER_MODE", "observe");
-    const existing = {
-      _id: "audio-broken",
-      ...trustedCacheContract,
-      articleId: "article-1",
-      sectionKey: "summary",
-      sourceHash,
-      storageId: "storage-broken",
-      ttsCacheKey: openAiKey,
-      provider: "openai",
-      model: "broken-model",
-      durationSeconds: 12,
-      byteLength: 2_048,
-      ledgerAssetKey: "00000000-0000-4000-8000-000000000001",
-    };
-    const patch = vi.fn();
-    const deleteStorage = vi.fn();
-    const runAfter = vi.fn().mockResolvedValue("scheduled-repair");
-    const handler = registeredInvoker(saveSectionAudioRecordInternal);
-
-    await handler(
-      {
-        db: {
-          query: vi.fn(() => ({
-            withIndex: vi.fn(() => ({
-              first: async () => existing,
-              collect: async () => [existing],
-            })),
-          })),
-          insert: vi.fn(),
-          patch,
-          delete: vi.fn(),
-        },
-        storage: { delete: deleteStorage },
-        scheduler: { runAfter },
-      },
-      {
-        articleId: "article-1" as Id<"articles">,
-        sectionKey: "summary",
-        sourceHash,
-        storageId: "storage-repaired" as Id<"_storage">,
-        ttsNormVersion: "ttsNorm:3",
-        ttsCacheKey: openAiKey,
-        provider: "openai",
-        model: "repaired-model",
-        durationSeconds: 13,
-        byteLength: 3_072,
-        ledgerAssetKey: "00000000-0000-4000-8000-000000000002",
-        expectedExistingLedgerAssetKey: "00000000-0000-4000-8000-000000000001",
-        ledgerSource: "interactive_article",
-      },
-    );
-
-    expect(patch).toHaveBeenCalledWith(
-      "audio-broken",
-      expect.objectContaining({
-        storageId: "storage-repaired",
-        model: "repaired-model",
-        byteLength: 3_072,
-        ledgerAssetKey: "00000000-0000-4000-8000-000000000002",
-      }),
-    );
-    expect(deleteStorage).not.toHaveBeenCalled();
+    const ctx = writeContext([{ ...sharedSummary, _id: "audio-broken" }]);
+    await registeredInvoker(saveSectionAudioRecordInternal)(ctx, {
+      ...incoming,
+      expectedExistingStorageId: "good" as Id<"_storage">,
+      expectedExistingLedgerAssetKey: sharedSummary.ledgerAssetKey,
+    });
+    expect(
+      await registeredInvoker(getAllSectionAudioInternal)(ctx, readArgs),
+    ).toMatchObject({
+      storageIds: { summary: "storage-new" },
+      ledgerAssetKeys: { summary: incoming.ledgerAssetKey },
+      byteLengths: { summary: 288 },
+    });
+    const { runAfter } = ctx.scheduler;
     expect(runAfter).toHaveBeenCalledTimes(2);
     expect(runAfter.mock.calls[0]?.[2]).toMatchObject({
-      eventKey: "00000000-0000-4000-8000-000000000002",
-      byteLength: 3_072,
+      eventKey: incoming.ledgerAssetKey,
+      byteLength: 288,
     });
     expect(runAfter.mock.calls[1]?.[2]).toMatchObject({
       uniqueGeneratedAssets: 1,
@@ -802,67 +1016,61 @@ describe("section audio ledger scheduling", () => {
     });
   });
 
-  it("preserves replacement behavior while ledger observation is off", async () => {
+  it("repairs a legacy clip once with the ledger off and ignores a stale repair", async () => {
     vi.stubEnv("AI_COST_LEDGER_MODE", "off");
-    const existing = {
-      _id: "audio-existing-off",
-      ...trustedCacheContract,
-      articleId: "article-1",
-      sectionKey: "summary",
-      sourceHash,
-      storageId: "storage-existing-off",
-      ttsCacheKey: openAiKey,
-      provider: "openai",
-      model: "old-model",
-      ledgerAssetKey: "00000000-0000-4000-8000-000000000001",
-    };
-    const patch = vi.fn();
-    const deleteStorage = vi.fn();
-    const runAfter = vi.fn();
-    const handler = registeredInvoker(saveSectionAudioRecordInternal);
-
-    await handler(
+    vi.stubEnv("TTS_QUOTA_BYPASS_SECRET", "server-secret");
+    const ctx = writeContext([
       {
-        db: {
-          query: vi.fn(() => ({
-            withIndex: vi.fn(() => ({
-              first: async () => existing,
-              collect: async () => [existing],
-            })),
-          })),
-          insert: vi.fn(),
-          patch,
-          delete: vi.fn(),
-        },
-        storage: { delete: deleteStorage },
-        scheduler: { runAfter },
+        ...sharedSummary,
+        _id: "old",
+        ledgerAssetKey: undefined,
+        storageId: "missing",
       },
       {
-        articleId: "article-1" as Id<"articles">,
-        sectionKey: "summary",
-        sourceHash,
-        storageId: "storage-new-off" as Id<"_storage">,
-        ttsNormVersion: "ttsNorm:3",
+        ...sharedSummary,
+        _id: "private",
         ttsCacheKey: openAiKey,
         provider: "openai",
-        model: "new-model",
-        durationSeconds: 13,
-        byteLength: 3_072,
-        ledgerAssetKey: "00000000-0000-4000-8000-000000000002",
-        ledgerSource: "interactive_article",
+        storageId: "private",
       },
-    );
-
-    expect(patch).toHaveBeenCalledWith(
-      "audio-existing-off",
-      expect.objectContaining({
-        storageId: "storage-new-off",
-        model: "new-model",
-        ledgerAssetKey: "00000000-0000-4000-8000-000000000001",
+      {
+        ...sharedSummary,
+        _id: "unknown",
+        ttsCacheKey: undefined,
+        storageId: "unknown",
+      },
+    ]);
+    const save = registeredInvoker(saveSectionAudioRecord);
+    const args = {
+      ...newSummary,
+      expectedExistingStorageId: "missing" as Id<"_storage">,
+    };
+    const attestation = await createServerAttestation({
+      scope: AUDIO_CACHE_SAVE_ATTESTATION_SCOPE,
+      payload: buildAudioCacheSaveAttestationPayload(args),
+      secret: "server-secret",
+    });
+    await expect(
+      save(ctx, {
+        ...args,
+        expectedExistingStorageId: "other" as Id<"_storage">,
+        attestation,
       }),
-    );
-    expect(deleteStorage).not.toHaveBeenCalled();
-    expect(runAfter).not.toHaveBeenCalled();
+    ).rejects.toThrow("attestation");
+    await save(ctx, { ...args, attestation });
+    await registeredInvoker(saveSectionAudioRecordInternal)(ctx, {
+      ...args,
+      storageId: "late" as Id<"_storage">,
+    });
+    expect(
+      await registeredInvoker(getAllSectionAudio)(ctx, readArgs),
+    ).toMatchObject({
+      urls: { summary: "https://stored.example/storage-new" },
+      byteLengths: { summary: 288 },
+    });
+    expect(ctx.db.delete).not.toHaveBeenCalled();
+    expect(ctx.storage.delete.mock.calls).toEqual([["late"]]);
+    expect(ctx.scheduler.runAfter).not.toHaveBeenCalled();
   });
 
   it("schedules an idempotent cache-write-failure event after attestation", async () => {

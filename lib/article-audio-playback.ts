@@ -3,15 +3,15 @@ import {
   buildArticleNarrationTracks,
   type ArticleNarrationTrack,
 } from "@/lib/section-narration";
+import { readStoredEdgeSectionAudio } from "./edge-tts-audio";
+import { createRequestDeadline, runWithAbortSignal } from "./request-deadline";
 import type { TtsAudioUrlResult } from "@/lib/tts-client";
-import { normalizeTtsProvider, type TtsMetadata } from "@/lib/tts-profile";
+import { ARIA_TTS_METADATA, doesTtsMetadataMatch } from "@/lib/tts-profile";
+
+export const ARTICLE_AUDIO_PROFILE = ARIA_TTS_METADATA;
 
 export type AudioPlaybackStatus =
-  | "idle"
-  | "loading"
-  | "playing"
-  | "paused"
-  | "error";
+  "idle" | "loading" | "playing" | "paused" | "error";
 
 export type AudioPlaybackMode = "single" | "play_all";
 
@@ -81,36 +81,65 @@ export const getAudioRetryTarget = (
   };
 };
 
-const textOrFallback = (
-  value: string | undefined,
-  fallback: string,
-): string => {
-  const trimmed = value?.trim();
-  return trimmed || fallback;
+const storedOrigins = new WeakMap<TtsAudioUrlResult, string>();
+const failedClips = new WeakSet<TtsAudioUrlResult>();
+const failedStorage = new Set<string>();
+
+export const rejectArticleAudio = (clip: TtsAudioUrlResult) => {
+  failedClips.add(clip);
+  const key = storedOrigins.get(clip);
+  if (key) failedStorage.add(key);
 };
+
+export const isReusableArticleAudio = (
+  result: TtsAudioUrlResult | null | undefined,
+): result is TtsAudioUrlResult =>
+  !!result &&
+  !failedClips.has(result) &&
+  result.url.startsWith("blob:") &&
+  doesTtsMetadataMatch(result?.metadata, ARTICLE_AUDIO_PROFILE);
+
+const storageRequests = new Map<string, Promise<TtsAudioUrlResult | null>>();
 
 export const buildCachedTtsResult = (
   url: string | undefined,
   metadata: CachedTtsMetadata,
-  fallback: TtsMetadata,
-): TtsAudioUrlResult | null => {
-  if (!url) return null;
-
-  return {
-    url,
-    metadata: {
-      provider: normalizeTtsProvider(metadata?.provider) ?? fallback.provider,
-      model: textOrFallback(metadata?.model, fallback.model),
-      voiceId: textOrFallback(metadata?.voiceId, fallback.voiceId),
-      promptVersion: textOrFallback(
-        metadata?.promptVersion,
-        fallback.promptVersion,
-      ),
-      ttsNormVersion: textOrFallback(
-        metadata?.ttsNormVersion,
-        fallback.ttsNormVersion,
-      ),
-      ttsCacheKey: textOrFallback(metadata?.ttsCacheKey, fallback.ttsCacheKey),
-    },
-  };
+  sourceHash: string | undefined,
+  byteLength?: number,
+): Promise<TtsAudioUrlResult | null> | null => {
+  if (
+    !url ||
+    !sourceHash ||
+    !doesTtsMetadataMatch(metadata, ARTICLE_AUDIO_PROFILE)
+  )
+    return null;
+  const origin = JSON.stringify([sourceHash, url]);
+  if (failedStorage.has(origin)) return null;
+  const key = JSON.stringify([sourceHash, url, byteLength]);
+  const pending = storageRequests.get(key);
+  if (pending) return pending;
+  const deadline = createRequestDeadline(5_000, "Storage timeout");
+  const request = runWithAbortSignal(deadline.signal, async () =>
+    readStoredEdgeSectionAudio(
+      await fetch(url, { signal: deadline.signal }),
+      byteLength,
+    ),
+  )
+    .then((blob) => {
+      if (!blob) failedStorage.add(origin);
+      if (!blob || failedStorage.has(origin)) return null;
+      const result = {
+        url: URL.createObjectURL(blob),
+        metadata: ARTICLE_AUDIO_PROFILE,
+      };
+      storedOrigins.set(result, origin);
+      return result;
+    })
+    .catch(() => null)
+    .finally(() => {
+      deadline.dispose();
+      storageRequests.delete(key);
+    });
+  storageRequests.set(key, request);
+  return request;
 };

@@ -1,9 +1,10 @@
 import sharp from "sharp";
-import { describe, expect, it, vi } from "vitest";
+import { beforeAll, describe, expect, it, vi } from "vitest";
 import {
   buildShareCardAttributionLine,
   ON_THIS_DAY_OG_SIZE,
   type OnThisDayOgPlate,
+  type RenderOnThisDayOgImageOptions,
 } from "@/app/(app)/on-this-day/og-card";
 import { ARTWORK_IMAGE_USER_AGENT } from "@/lib/artwork-image";
 import {
@@ -256,8 +257,14 @@ describe("fetchNormalizedShareCardPlate", () => {
 });
 
 describe("renderOnThisDayShareCardJpeg", () => {
-  it("renders valid 1200x630 baseline JPEGs for 5-plate, 3-plate, 1-plate, and 0-plate layouts", async () => {
-    const samplePlates = await Promise.all([
+  let samplePlates: OnThisDayOgPlate[];
+  const galleryOptions = {
+    dayLabel: "September 28",
+    subtitle: "54 events · 258 births · 127 deaths · 10 holidays",
+  };
+
+  beforeAll(async () => {
+    samplePlates = await Promise.all([
       createSamplePlate({
         width: 480,
         height: 360,
@@ -294,87 +301,80 @@ describe("renderOnThisDayShareCardJpeg", () => {
         color: { r: 78, g: 56, b: 42 },
       }),
     ]);
+  }, 30_000);
 
-    const cases = [
-      {
-        label: "5-plate with long day name and BCE pill",
-        options: {
-          dayLabel: "September 28",
-          subtitle: "54 events · 258 births · 127 deaths · 10 holidays",
-          plates: samplePlates,
-        },
-      },
-      {
-        label: "4-plate adaptive layout",
-        options: {
-          dayLabel: "November 23",
-          plates: samplePlates.slice(0, 4),
-        },
-      },
-      {
-        label: "3-plate adaptive layout",
-        options: {
-          dayLabel: "October 18",
-          plates: samplePlates.slice(0, 3),
-        },
-      },
-      {
-        label: "2-plate adaptive layout",
-        options: {
-          dayLabel: "July 4",
-          plates: samplePlates.slice(0, 2),
-        },
-      },
-      {
-        label: "1-plate portrait spotlight with BCE pill",
-        options: {
-          dayLabel: "March 15",
-          plates: [{ ...samplePlates[2], yearLabel: "44 BCE" }],
-        },
-      },
-      {
-        label: "1-plate landscape spotlight",
-        options: {
-          dayLabel: "May 1",
-          plates: [samplePlates[0]],
-        },
-      },
-      {
-        label: "0-plate timeline fallback",
-        options: {
-          dayLabel: "September 28",
-          plates: [],
-        },
-      },
-      {
-        label: "omitted plates evergreen timeline fallback",
-        options: {},
-      },
-    ];
+  async function expectBaselineJpeg(jpegBytes: Uint8Array) {
+    const metadata = await sharp(Buffer.from(jpegBytes)).metadata();
 
-    const outputs = new Map<string, Uint8Array>();
+    expect(jpegBytes.byteLength).toBeGreaterThan(10_000);
+    expect(metadata.format).toBe("jpeg");
+    expect(metadata.width).toBe(ON_THIS_DAY_OG_SIZE.width);
+    expect(metadata.height).toBe(ON_THIS_DAY_OG_SIZE.height);
+    expect(metadata.isProgressive).toBe(false);
+    expect(metadata.hasAlpha).toBe(false);
+  }
 
-    for (const testCase of cases) {
-      const jpegBytes = await renderOnThisDayShareCardJpeg(testCase.options);
-      const metadata = await sharp(Buffer.from(jpegBytes)).metadata();
+  const layouts: {
+    label: string;
+    options: (plates: OnThisDayOgPlate[]) => RenderOnThisDayOgImageOptions;
+  }[] = [
+    {
+      label: "4-plate adaptive layout",
+      options: (plates) => ({
+        dayLabel: "November 23",
+        plates: plates.slice(0, 4),
+      }),
+    },
+    {
+      label: "3-plate adaptive layout",
+      options: (plates) => ({
+        dayLabel: "October 18",
+        plates: plates.slice(0, 3),
+      }),
+    },
+    {
+      label: "2-plate adaptive layout",
+      options: (plates) => ({ dayLabel: "July 4", plates: plates.slice(0, 2) }),
+    },
+    {
+      label: "1-plate portrait spotlight with a BCE pill",
+      options: (plates) => ({
+        dayLabel: "March 15",
+        plates: [{ ...plates[2], yearLabel: "44 BCE" }],
+      }),
+    },
+    {
+      label: "1-plate landscape spotlight",
+      options: (plates) => ({ dayLabel: "May 1", plates: [plates[0]] }),
+    },
+    {
+      label: "evergreen timeline fallback with omitted plates",
+      options: () => ({}),
+    },
+  ];
 
-      expect(jpegBytes.byteLength).toBeGreaterThan(10_000);
-      expect(metadata.format).toBe("jpeg");
-      expect(metadata.width).toBe(ON_THIS_DAY_OG_SIZE.width);
-      expect(metadata.height).toBe(ON_THIS_DAY_OG_SIZE.height);
-      expect(metadata.isProgressive).toBe(false);
-      expect(metadata.hasAlpha).toBe(false);
+  it.each(layouts)(
+    "renders a baseline JPEG for the $label",
+    async ({ options }) => {
+      const jpeg = await renderOnThisDayShareCardJpeg(options(samplePlates));
+      await expectBaselineJpeg(jpeg);
+    },
+    30_000,
+  );
 
-      outputs.set(testCase.label, jpegBytes);
-    }
-
-    // Confirm gallery layout produces a distinct render from the 0-plate timeline fallback.
-    const galleryBytes = outputs.get("5-plate with long day name and BCE pill");
-    const fallbackBytes = outputs.get("0-plate timeline fallback");
-    expect(galleryBytes).toBeDefined();
-    expect(fallbackBytes).toBeDefined();
+  it("renders distinct gallery and timeline JPEGs and credits licensed plates", async () => {
+    const galleryBytes = await renderOnThisDayShareCardJpeg({
+      ...galleryOptions,
+      plates: samplePlates,
+    });
+    const fallbackBytes = await renderOnThisDayShareCardJpeg({
+      dayLabel: galleryOptions.dayLabel,
+      plates: [],
+    });
+    await expectBaselineJpeg(galleryBytes);
+    await expectBaselineJpeg(fallbackBytes);
     expect(
-      Buffer.from(galleryBytes ?? []).equals(Buffer.from(fallbackBytes ?? [])),
+      Buffer.from(galleryBytes).equals(Buffer.from(fallbackBytes)),
     ).toBe(false);
 
     // PD/CC0-only plates stay byte-identical while CC BY plates render an unobtrusive credit line.
@@ -384,14 +384,11 @@ describe("renderOnThisDayShareCardJpeg", () => {
       creator: "Archive Creator",
     }));
     const pdBytes = await renderOnThisDayShareCardJpeg({
-      dayLabel: "September 28",
-      subtitle: "54 events · 258 births · 127 deaths · 10 holidays",
+      ...galleryOptions,
       plates: pdLabeledPlates,
       creditPath: "/api/on-this-day/share-card-credits?day=09-28",
     });
-    expect(Buffer.from(pdBytes).equals(Buffer.from(galleryBytes ?? []))).toBe(
-      true,
-    );
+    expect(Buffer.from(pdBytes).equals(Buffer.from(galleryBytes))).toBe(true);
 
     const ccByPlates = pdLabeledPlates.map((plate, index) =>
       index === 1
@@ -404,15 +401,11 @@ describe("renderOnThisDayShareCardJpeg", () => {
         : plate,
     );
     const ccByBytes = await renderOnThisDayShareCardJpeg({
-      dayLabel: "September 28",
-      subtitle: "54 events · 258 births · 127 deaths · 10 holidays",
+      ...galleryOptions,
       plates: ccByPlates,
       creditPath: "/api/on-this-day/share-card-credits?day=09-28",
     });
-    const ccByMeta = await sharp(Buffer.from(ccByBytes)).metadata();
-    expect(ccByMeta.format).toBe("jpeg");
-    expect(ccByMeta.width).toBe(ON_THIS_DAY_OG_SIZE.width);
-    expect(ccByMeta.height).toBe(ON_THIS_DAY_OG_SIZE.height);
+    await expectBaselineJpeg(ccByBytes);
     expect(Buffer.from(ccByBytes).equals(Buffer.from(pdBytes))).toBe(false);
   }, 30_000);
 });

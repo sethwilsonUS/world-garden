@@ -14,13 +14,13 @@ Your Wikipedia listening library and personal podcast queue — an accessibility
 
 **Audio playback** — Listen to any Wikipedia article section by section. Play a single section, or hit Play All for the full lean-back experience with automatic progression. Audio continues while you search or browse other articles. Now Playing shows which section you are on (for example, “Section 4 of 23”) and, during Play All, about how long is left. Previous section and Next section work for single sections and Play All, including from lock-screen, headphone, and car controls. Use “Jump to section” in Now Playing to return to the passage you are hearing. Open “Keyboard shortcuts” in the player to see or disable the playback keys. Turtle (slower) and rabbit (faster) buttons adjust speed in 0.1× steps from 0.5× to 4×, the range where browsers keep audio, and your preference is saved between sessions. Resume from where you left off when you return to an article. Download full articles as MP3 for offline listening.
 
-**Audio** — Public and signed-out article listening uses Microsoft Edge TTS, while signed-in article listening and personal playlists use OpenAI `gpt-4o-mini-tts` with Edge fallback. The daily Trending podcast is a pinned public exception: Mini/Marin narration must succeed or the job retries without publishing. Generated synthetic speech is cached in Convex by provider, model, voice, prompt version, and normalization version so narration changes can regenerate cleanly without breaking existing audio.
+**Narration** — Microsoft Edge TTS uses its synthetic Aria voice for new audio, including downloads and podcasts. Older recordings keep their original voices. If a section fails, Play All pauses so you can retry or skip it without losing your place.
 
 **Podcasts** — Curio Garden publishes multiple RSS podcast feeds. The featured-article feed turns Wikipedia's featured article into a full listening session, the trending-brief feed turns the daily AI-generated trend briefing into a podcast episode with episode-specific collage artwork, and signed-in users get a private-by-token personal playlist feed that mirrors their dashboard queue.
 
 **Discovery** — Search Wikipedia, browse today's Featured Article (with thumbnail), or tap "Surprise me" for a random article. A cron-cached "Today on Wikipedia" section gathers the full Did You Know list, editor-curated In the News items, an accessible Picture of the Day with cached spoken description audio, three On This Day highlights, and a compact Trending teaser. The dedicated On This Day page expands the daily edition into accessible timelines for highlights, events, births, deaths, and holidays. The dedicated Trending page keeps the full pageview-driven list and daily audio brief. NSFW category filtering keeps random and trending results safe. After finishing an article, related articles are surfaced as "Listen next" suggestions.
 
-**Trending briefing** — The Trending page can generate a daily AI-written audio briefing that summarizes why those articles are spiking and links out to recent news sources. GPT-6 Luna with high reasoning performs bounded high-context research for each of ten topics, then writes a 300–420-word sourced script with explicit uncertainty. The brief is generated once per trending date, narrated with OpenAI Mini/Marin, and cached in Convex with model and prompt-version provenance.
+**Trending briefing** — The Trending page can generate a daily AI-written audio briefing that summarizes why those articles are spiking and links out to recent news sources. GPT-6 Luna with high reasoning performs bounded high-context research for each of ten topics, then writes a 300–420-word sourced script with explicit uncertainty. The brief is generated once per trending date, narrated with Edge TTS, and cached in Convex with model and prompt-version provenance.
 
 **Accessible article context** — Articles can add revision-matched maps, timelines, charts, and diagrams when Wikipedia's structured source supports them. Every visual has a useful text equivalent, descriptive caption, keyboard-operable controls, and downloadable source data where appropriate. Visual context stays out of article narration and the Play All queue.
 
@@ -41,7 +41,7 @@ Your Wikipedia listening library and personal podcast queue — an accessibility
 - **Framework:** Next.js (App Router) with TypeScript
 - **Backend/Data:** Convex (queries, mutations, actions, file storage) — optional, runs without it in local mode
 - **Auth:** Clerk for sign-in and account sessions, bridged into Convex auth for viewer-scoped data
-- **TTS:** Edge TTS for general public audio; authenticated OpenAI `gpt-4o-mini-tts` with Edge fallback; strict Mini/Marin for the daily Trending podcast; Convex-backed variant caching
+- **Narration** — Microsoft Edge TTS with `en-US-AriaNeural` and Convex-backed section caching
 - **AI:** Direct OpenAI Responses API for daily trend brief generation, web search, and optional context-description enhancement
 - **Rich context:** MapLibre GL and Apache ECharts as progressive visual enhancements over semantic HTML views
 - **Styling:** Tailwind CSS 4 + CSS custom properties
@@ -61,24 +61,19 @@ The live product stays focused on listening. The [/about](https://curiogarden.or
 1. Wikipedia Action and REST APIs provide revisioned article text, section structure, citations, daily discovery data, and per-file media metadata.
 2. The app builds revision-matched narration tracks from prose, lists, and tables while preserving revision links, contributor history, and Wikimedia media licensing.
 3. Convex caches articles, parsed page data, generated audio variants, account libraries, personal queues, and podcast publication state. Local mode swaps this layer for browser storage and direct Wikipedia requests.
-4. Edge TTS narrates general public and signed-out audio. Signed-in article listening and personal playlists use OpenAI speech with Edge fallback. The Trending podcast uses strict Mini/Marin narration and fails cleanly instead of publishing an Edge fallback; the next cron can reuse already-researched prose. Section audio is cached by provider, model, voice, prompt, and normalization version.
+4. Edge TTS narrates new audio. OpenAI researches and writes Trending briefs and can improve optional article context descriptions. A failed narration can reuse saved prose on the next scheduled attempt.
 5. The same article/audio model powers accessible browser playback, downloads, public featured-article podcasts, AI-labeled trending briefings, and private playlist feeds.
 
 This design deliberately keeps the app useful without an account, distinguishes Wikipedia text from Curio Garden-generated material, and makes source revision and media provenance part of the data model rather than footer-only copy.
 
 ## Audio Architecture
 
-Text is normalized before synthesis — stripping citation markers and expanding abbreviations (St. → Saint, Dr. → Doctor, etc.) for cleaner pronunciation.
+The [narration decision](docs/adr/0004-edge-for-new-narration.md) covers every new recording. Curio Garden normalizes speech text, removes citation markers and expands abbreviations before sending chunks to Microsoft Edge TTS through the Python [`edge-tts`](https://pypi.org/project/edge-tts/) package. The fixed cache key is `tts:edge:edge-tts:en-US-AriaNeural:edge-default:ttsNorm:3`.
 
-**Edge TTS** is the default public provider for `/api/tts`, using Microsoft neural voices through the Python [`edge-tts`](https://pypi.org/project/edge-tts/) package. The default voice is `en-US-AriaNeural`. Newly generated Featured, Picture of the Day, homepage-warmed audio, signed-out playback, and local mode request Edge explicitly. Historical Trending episodes already narrated with Edge remain unchanged.
-
-**OpenAI TTS** is available to authenticated readers and trusted background work. It uses direct `POST https://api.openai.com/v1/audio/speech`, model `gpt-4o-mini-tts`, voice `marin`, and prompt version `curio-warm-narrator-v1`. Interactive playback falls back per request and announces the voice change; assembled article exports and Personal Playlist episodes restart the whole pass with Edge so a single MP3 never mixes voices. Trending is the strict public exception: a signed background request bypasses the interactive quota, uses the full upstream timeout, and forbids Edge fallback so the second daily cron can retry cleanly.
-
-Generated audio is cached per-section in Convex file storage by `tts:${provider}:${model}:${voice}:${promptVersion}:${TTS_NORM_VERSION}`. Changing normalization or narration prompt versions changes the cache key and regenerates audio on demand. Cache rows from before the signed cache contract are quarantined and rebuilt rather than trusted.
-
-Featured podcast episodes use Edge, while authenticated Personal Playlist episodes use OpenAI first and fall back as a whole to Edge. Both reuse the same provider-qualified section cache where possible, then run through the shared full-article assembly pipeline used by Download All before storing a podcast-ready MP3. Trending brief episodes use Luna plus per-topic web research, carry `briefPromptVersion` provenance, are narrated strictly with Mini/Marin, and are tagged with embedded collage artwork before storage. Picture of the Day descriptions are generated once per featured-feed date with Edge and cached in Convex storage so the first listener gets ready audio. Vercel cron routes can generate the public feeds on a schedule.
-
-> **Note:** ElevenLabs integration was previously available but has been removed. It may return in a future update.
+- **Listening** — A deployed browser asks `/api/article/audio/section` for an article, section and source hash. The server resolves the text from its own snapshot and checks for reusable audio before counting a request against the rate limit. Scrolling or focusing a control can preload an existing recording. Starting playback can request new audio. Play All can prepare the next two tracks.
+- **Synthesis** — The app signs each request to `/api/tts` and signs the next hop to `/api/tts/edge` separately. Each proof binds the URL, body and source. Only explicit, undeployed local mode permits unsigned speech. A conflicting voice, provider or cache key returns HTTP 409 so an old tab can refresh. A complete response must match the Aria metadata, advertised byte count and MP3 frame format.
+- **Downloads and playlists** — Guest downloads are shared by link. Signed-in downloads belong to their owner, and private playlist media requires the feed token. Both export types, Personal Playlist and Featured can reuse matching public sections. The worker assembles all tracks in order before making a file available.
+- **Daily audio** — Picture of the Day stores its description once per feed date. Homepage warming prepares article summaries. Trending saves validated OpenAI prose before narration and adds the disclosure version to its publication key. A failed generation leaves completed files available. Existing podcast episodes, private downloads and playlist recordings retain their original metadata and access rules.
 
 ## Quick Start (Local Mode)
 
@@ -93,7 +88,7 @@ Open [http://localhost:3000](http://localhost:3000). You can browse, search, and
 
 Local mode skips Clerk and Convex entirely, so account-only features such as the synced dashboard, personal playlist, and personal RSS feed are intentionally unavailable there.
 
-Local audio uses Edge TTS and needs the one-time Python setup described in [Local Audio Setup](#local-audio-setup). `OPENAI_API_KEY` is only needed for authenticated OpenAI speech and OpenAI-generated features.
+Local audio uses Edge TTS and needs the one-time Python setup described in [Local Audio Setup](#local-audio-setup). `OPENAI_API_KEY` is only needed for Trending text and optional article context descriptions.
 
 ## Full Setup (with Convex)
 
@@ -214,9 +209,15 @@ This starts both the Next.js frontend and the Convex backend in parallel.
 
 ## Local Audio Setup
 
-Edge speech uses Microsoft neural voices via the Python [`edge-tts`](https://pypi.org/project/edge-tts/) package. On Vercel, this runs as a serverless function automatically behind `/api/tts/edge`.
+Edge speech uses Microsoft’s Aria voice via the Python [`edge-tts`](https://pypi.org/project/edge-tts/) package. On Vercel, this runs as a serverless function automatically behind `/api/tts/edge`.
 
-For local development, you just need Python 3 installed. The venv is created automatically the first time you run `npm run dev:python` — no manual setup required. The venv lives at `.edge-tts-venv/` in the project root (gitignored) so it survives reboots.
+Use Python 3.12 to match CI and Vercel. For `npm run local`, run the following command once to create or update the project’s ignored `.edge-tts-venv/` environment. The subprocess and the standalone server both check the installed release against [requirements.txt](requirements.txt).
+
+```bash
+bash scripts/ensure-edge-tts.sh -c "from _python.tts import EDGE_TTS_VERSION; print(EDGE_TTS_VERSION)"
+```
+
+`npm run dev:python` prepares that environment automatically. For an external interpreter set with `EDGE_TTS_PYTHON_PATH`, install the same requirements manually with `"$EDGE_TTS_PYTHON_PATH" -m pip install -r requirements.txt`. The setup script leaves external environments alone.
 
 If you want to run the standalone Python TTS server (useful for testing the Vercel function locally):
 
@@ -248,28 +249,12 @@ EDGE_TTS_PYTHON_PATH=/path/to/your/python3 npm run local
 | `CLERK_WEBHOOK_SIGNING_SECRET`                 | Account deletion        | Signing secret for the matching Clerk `/api/webhooks/clerk` endpoint; subscribe that endpoint to `user.deleted`                                                                                                 |
 | `LOCAL_MODE`                                   | No                      | Server-only flag used by `npm run local` to bypass Clerk middleware outside production                                                                                                                          |
 | `NEXT_PUBLIC_LOCAL_MODE`                       | No                      | Public client/server-render flag used by `npm run local` to run without Convex or account UI                                                                                                                    |
-| `OPENAI_API_KEY`                               | Yes for OpenAI features | Direct OpenAI API key for speech, Trending generation, and optional context-description enhancement                                                                                                             |
-| `OPENAI_TTS_MODEL`                             | No                      | General OpenAI speech model; defaults to `gpt-4o-mini-tts`; mirror custom values in Convex and `NEXT_PUBLIC_OPENAI_TTS_MODEL`; Trending remains pinned to Mini                                                  |
-| `OPENAI_TTS_VOICE`                             | No                      | General OpenAI voice; defaults to `marin`; mirror custom values in Convex and `NEXT_PUBLIC_OPENAI_TTS_VOICE`; Trending remains pinned to Marin                                                                  |
-| `OPENAI_TTS_PROMPT_VERSION`                    | No                      | General cache-busting narration prompt version; defaults to `curio-warm-narrator-v1`; mirror in Convex and `NEXT_PUBLIC_OPENAI_TTS_PROMPT_VERSION`; Trending uses the pinned current default                    |
-| `OPENAI_TTS_INSTRUCTIONS`                      | No                      | Optional instructions for general OpenAI speech requests; the Trending publication profile is pinned in code                                                                                                    |
-| `TTS_EDGE_FALLBACK`                            | No                      | Set to `"false"` to disable normal OpenAI-to-Edge fallback; trusted Trending narration always forbids fallback regardless of this value                                                                         |
-| `EDGE_TTS_VOICE_ID`                            | No                      | Public/default Edge voice; defaults to `en-US-AriaNeural`; mirror custom values in Convex and `NEXT_PUBLIC_EDGE_TTS_VOICE_ID`                                                                                   |
-| `TTS_UPSTREAM_TIMEOUT_MS`                      | No                      | Per-provider TTS request timeout; defaults to `45000` ms                                                                                                                                                        |
-| `TTS_OPENAI_INTERACTIVE_FALLBACK_MS`           | No                      | Interactive OpenAI request budget before the route stops waiting and falls back sequentially to Edge; defaults to `25000` ms                                                                                    |
-| `EDGE_TTS_TIMEOUT_MS`                          | No                      | Local Edge TTS subprocess timeout; defaults to `60000` ms                                                                                                                                                       |
+| `OPENAI_API_KEY`                               | For text features       | Direct OpenAI API key for Trending research, writing, repair and optional article context descriptions                                                                                                          |
+| `TTS_UPSTREAM_TIMEOUT_MS`                      | No                      | Timeout for the Edge adapter request, in milliseconds (default 60000)                                                                                                                                           |
+| `EDGE_TTS_TIMEOUT_MS`                          | No                      | Edge defaults to `55000` ms. Python uses 90% of the shortest Edge, upstream or client budget (`49500` ms by default), including one possible retry. Local Next.js allows 95%.                                   |
 | `VERCEL_AUTOMATION_BYPASS_SECRET`              | Protected previews      | System environment variable Vercel injects after Protection Bypass for Automation is enabled; trusted self-calls forward it, and the build securely copies it into the exact isolated Convex Preview            |
-| `TTS_PUBLIC_OPENAI_BURST_LIMIT`                | No                      | Authenticated OpenAI TTS burst quota per IP (legacy variable name); defaults to `120` requests                                                                                                                  |
-| `TTS_PUBLIC_OPENAI_BURST_WINDOW_MS`            | No                      | Authenticated OpenAI TTS burst window (legacy variable name); defaults to `600000` ms                                                                                                                           |
-| `TTS_PUBLIC_OPENAI_DAILY_LIMIT`                | No                      | Authenticated OpenAI TTS daily quota per IP (legacy variable name); defaults to `800` requests                                                                                                                  |
-| `TTS_PUBLIC_OPENAI_DAILY_WINDOW_MS`            | No                      | Authenticated OpenAI TTS daily window (legacy variable name); defaults to `86400000` ms                                                                                                                         |
-| `TTS_QUOTA_BYPASS_SECRET`                      | Audio/account deletion  | Shared root secret for signed quota/cache, private-feed, strict Trending TTS, trusted OpenAI, and account-deletion attestations; never sent as a bearer header                                                  |
+| `TTS_QUOTA_BYPASS_SECRET`                      | Outside local mode      | Shared server signing secret for speech, source attribution, quotas, cache, private media, cost records and account deletion. Set the same value in Next.js and Convex.                                         |
 | `AUDIO_GENERATION_BASE_URL`                    | Convex audio workers    | Trusted HTTPS app origin used by Convex audio workers; Vercel Preview builds set the exact isolated Preview origin automatically, while other worker deployments default to production                          |
-| `ARTICLE_AUDIO_EXPORT_OPENAI_DAILY_LIMIT`      | No                      | New signed-in OpenAI article exports allowed per account window; defaults to `5` (reused exports do not count)                                                                                                  |
-| `ARTICLE_AUDIO_EXPORT_OPENAI_DAILY_WINDOW_MS`  | No                      | Rolling account allowance window for new OpenAI article exports; defaults to `86400000` ms                                                                                                                      |
-| `PERSONAL_PLAYLIST_OPENAI_DAILY_LIMIT`         | No                      | Metered Personal Playlist OpenAI attempts per account window; defaults to `10` (new episodes count, each episode gets one free retry, and later retries normally count again; exact reuse does not)             |
-| `PERSONAL_PLAYLIST_OPENAI_DAILY_WINDOW_MS`     | No                      | Rolling account allowance window for new Personal Playlist OpenAI episodes; defaults to `86400000` ms                                                                                                           |
-| `PERSONAL_PLAYLIST_OPENAI_ACTIVE_LIMIT`        | No                      | Queued or running Personal Playlist episodes allowed per account; defaults to `5`                                                                                                                               |
 | `HOMEPAGE_AUDIO_WARM_ENABLED`                  | No                      | Pre-generate homepage article summary audio; defaults to enabled in production and disabled elsewhere                                                                                                           |
 | `HOMEPAGE_AUDIO_WARM_MAX_ARTICLES`             | No                      | Maximum homepage summaries warmed per run; defaults to and is capped at `30`                                                                                                                                    |
 | `HOMEPAGE_AUDIO_WARM_CONCURRENCY`              | No                      | Concurrent homepage summary jobs; defaults to `3` and is capped at `6`                                                                                                                                          |
@@ -277,8 +262,8 @@ EDGE_TTS_PYTHON_PATH=/path/to/your/python3 npm run local
 | `TTS_PORT`                                     | No                      | Port for the standalone Python TTS server (default: `3001`)                                                                                                                                                     |
 | `NEXT_PUBLIC_TTS_MAX_WORDS_PER_REQUEST`        | No                      | Client-visible override for the per-request TTS chunk size limit, useful for forcing chunking locally                                                                                                           |
 | `TTS_MAX_WORDS_PER_REQUEST`                    | No                      | Server-side override for the per-request TTS chunk size limit; falls back to `NEXT_PUBLIC_TTS_MAX_WORDS_PER_REQUEST`                                                                                            |
-| `NEXT_PUBLIC_TTS_CLIENT_TIMEOUT_MS`            | No                      | Browser timeout for each TTS request; defaults to `65000` ms                                                                                                                                                    |
-| `NEXT_PUBLIC_TTS_CHUNK_CONCURRENCY`            | No                      | Maximum concurrent browser TTS chunks; defaults to `2`                                                                                                                                                          |
+| `NEXT_PUBLIC_TTS_CLIENT_TIMEOUT_MS`            | No                      | Per-request timeout for browser and background speech clients. Defaults to `65000` ms.                                                                                                                          |
+| `NEXT_PUBLIC_TTS_CHUNK_CONCURRENCY`            | No                      | Maximum concurrent TTS chunks per synthesis call (default `2`)                                                                                                                                                  |
 | `NEXT_PUBLIC_ARTICLE_SECTION_AUDIO_TIMEOUT_MS` | No                      | Browser timeout for canonical cached article-section requests; defaults to `180000` ms                                                                                                                          |
 | `CRON_SECRET`                                  | Scheduled jobs          | Bearer token expected by scheduled routes, including account-deletion retries, and manual podcast sync routes                                                                                                   |
 | `ARTICLE_CONTEXT_WRITE_SECRET`                 | Context persistence     | Dedicated production secret for context caches, reports, and moderation; use a value distinct from `CRON_SECRET` and set it identically in Vercel and Convex (development alone may fall back to `CRON_SECRET`) |
@@ -304,27 +289,13 @@ See [`.env.example`](.env.example) for a copy-paste template with descriptions.
 
 ## Traffic Spike Runbook
 
-Curio Garden keeps public browsing cheap and cacheable by using Edge TTS for guests and most newly generated public-feed narration. Trending is the narrow public exception: its once-daily episode uses strict Mini/Marin and never publishes an Edge fallback. Historical episode files remain untouched. Interactive requests retain per-IP quotas and fall back to Edge when exhausted.
+Before a traffic spike, check that the deployment and its Convex workers agree on `TTS_QUOTA_BYPASS_SECRET` and the trusted app origin. Verify a cold article section and a subsequent cache hit. Keep the OpenAI text key in place. See [retired speech settings](docs/ai-cost-ledger-runbook.md#retired-speech-settings) for the one-time deployment cleanup.
 
-Before a boost or public post:
-
-1. Top up OpenAI credits and confirm project budget alerts.
-2. Confirm `OPENAI_API_KEY`, `TTS_EDGE_FALLBACK=true`, and `EDGE_TTS_VOICE_ID` are set in Vercel.
-3. Confirm `TTS_QUOTA_BYPASS_SECRET` is set to the same value in Vercel and Convex so strict Trending narration and trusted Personal Playlist/export jobs can request OpenAI speech.
-4. Confirm the quota defaults are acceptable: `120` interactive requests per `10` minutes and `800` per `24` hours per IP, plus `5` new OpenAI article exports and `10` metered Personal Playlist attempts per signed-in account per `24` hours. A new Personal Playlist episode counts once, its first retry is free, and later retries normally count again. Personal Playlist also caps queued/running episodes at `5` per account.
-
-During the spike:
-
-1. Watch OpenAI usage and rate-limit dashboards.
-2. Watch Vercel logs and Analytics for `TTS Route` events, especially `fallbackReason=openai_quota`.
-3. Watch Convex storage, egress, function calls, and quota mutation health.
-4. Check user reports for fallback-voice notices near article audio controls.
-
-Emergency OpenAI speech cutoff:
-
-1. Keep `TTS_EDGE_FALLBACK=true` so authenticated speech remains available.
-2. Remove `OPENAI_API_KEY` from the serving environment and redeploy; authenticated speech will fall back to Edge, while Trending generation will fail closed and preserve the previous ready episode.
-3. Restore the key after spend and rate pressure settle. Trending text generation and strict Mini narration both require this key, so monitor both scheduled attempts during the cutoff.
+1. Watch `TTS Route` events in Vercel for errors and duration buckets. Check the Edge adapter version, timeouts and completion errors. Watch Convex storage, egress, cache failures and queue depth.
+2. A network address can request up to 120 uncached article sections in ten minutes. For 429 responses, respect `Retry-After`. A 503 during a cache or rate-limit check calls for checking Convex availability and signing configuration. For a 409, refresh the article before retrying.
+3. Each guest browser and signed-in account has its own Article Export queue. Each account has a separate Personal Playlist queue. Each queue accepts up to five queued or running jobs, including retries, and runs one worker at a time. Existing work and ready files can be reused at capacity.
+4. If Edge is unavailable, keep completed media online and let listeners retry or skip failed sections. Pause optional homepage warming with `HOMEPAGE_AUDIO_WARM_ENABLED=false` if needed. Check the next scheduled run for incomplete daily jobs. Trending can reuse saved research and prose.
+5. Review the [cost ledger](docs/ai-cost-ledger-runbook.md) for cache reuse, failed speech attempts by source and OpenAI text usage. Keep missing Edge costs marked unknown.
 
 ## Accessible Analytics Reports
 
@@ -358,7 +329,7 @@ What is available immediately from Vercel logs:
 - cache buckets such as `HIT`, `MISS`, and `PRERENDER` when Vercel includes them
 - source type, deployment, and domain coverage
 - notable short error summaries, with server errors first and a notice when the 12-entry display omits additional errors
-- TTS structured logs, including provider mix, fallback reasons, quota fallback count, word-count buckets, duration buckets, and slow generation buckets
+- TTS structured logs with status, word count and duration buckets. Reports also recognize provider changes and quota fallback in historical logs
 
 What requires the Vercel Analytics Drain:
 
@@ -383,8 +354,8 @@ If the local Vercel CLI is too old for `vercel logs --json --environment`, the r
 The first-party AI/audio cost ledger is operational accounting, separate from
 browser analytics. In `observe` mode it records idempotent provider attempts,
 authoritative cache decisions, unique persisted audio, and aggregate signed-in
-unique heard time. It does not change quotas, provider selection, fallback,
-cache behavior, or playback, and a ledger failure is fail-open.
+unique heard time. A ledger outage leaves playback, publication and cache
+behavior unchanged.
 
 Run an aggregate owner report over a half-open UTC range of at most 90 days:
 
@@ -491,7 +462,7 @@ Trending Brief:
 - Each episode points at a stable enclosure URL under `/api/podcast/media/trending/[briefId]`, which redirects to the stored MP3 in Convex.
 - Each episode also gets local collage artwork generated from up to four trending-article thumbnails, with the trending date rendered into the image and embedded into the MP3 metadata.
 - The default uses `gpt-6-luna` with high reasoning for research, writing, and script repair, one bounded high-context research pass per topic, and prompt version `trending-brief-deep-research-v1`. Scripts outside 300–420 words get one writing-only repair and otherwise fail before publication. Research is cached under the active job lease before that repair, so a failed length repair can retry writing without repeating the paid search fan-out.
-- Narration is pinned to OpenAI `gpt-4o-mini-tts` with the `marin` voice. Trusted requests forbid Edge fallback; provider or timeout failures leave the job failed with validated prose preserved for the second cron attempt.
+- Every chunk must match the fixed Aria identity. The published recording’s key includes `:trending-script:ai-disclosure-v2`. Failures preserve validated prose for the next cron attempt.
 - Model and brief-prompt versions participate in content reuse. Changing either invalidates old prose and audio eligibility without rewriting historical ready episodes.
 - `POST /api/podcast/trending/sync` is a manual trigger for generating the latest trending brief episode and is protected by `CRON_SECRET`.
 - `GET /api/podcast/trending/cron` is the scheduled trigger used by Vercel cron and is protected by `CRON_SECRET`.
@@ -507,10 +478,10 @@ Personal Playlist:
 To enable scheduled generation in production:
 
 1. Set `CRON_SECRET` in Vercel project environment variables.
-2. Deploy the app.
-3. Set `TTS_QUOTA_BYPASS_SECRET` to the same value in Vercel and production Convex so signed quota checks, shared cache writes, strict Trending Mini narration, and trusted Personal Playlist/export generation work. The Preview build securely copies the Vercel value into only its named Convex Preview.
+2. Set `TTS_QUOTA_BYPASS_SECRET` to the same value in Vercel and production Convex for signed speech, quota checks, private media and cache writes. The Preview build securely copies the Vercel value into only its named Convex Preview.
+3. Set `OPENAI_API_KEY` in Vercel for Trending research and writing.
 4. For a protected Preview, enable Vercel's **Protection Bypass for Automation**. Vercel automatically injects the `VERCEL_AUTOMATION_BYPASS_SECRET` system environment variable; do not create a separate ordinary variable with that name. The Preview build copies it into the named Convex Preview and sets that worker deployment's `AUDIO_GENERATION_BASE_URL` to the exact generated Vercel hostname.
-5. Vercel will call `/api/featured/cron`, `/api/on-this-day/cron`, `/api/podcast/featured/cron`, `/api/picture-of-day/audio/cron`, `/api/featured/audio-warm/cron`, `/api/podcast/trending/cron`, and `/api/account/delete/cron` using the schedules in `vercel.json`.
+5. Deploy the app. Vercel will call `/api/featured/cron`, `/api/on-this-day/cron`, `/api/podcast/featured/cron`, `/api/picture-of-day/audio/cron`, `/api/featured/audio-warm/cron`, `/api/podcast/trending/cron`, and `/api/account/delete/cron` using the schedules in `vercel.json`.
 
 The default schedules are:
 
@@ -522,11 +493,11 @@ The default schedules are:
 - `45 4 * * *` and `15 5 * * *` for the trending podcast (`04:45 UTC` primary run, `05:15 UTC` retry)
 - `17 * * * *` for durable account-deletion retries (`17` minutes past each UTC hour)
 
-Homepage audio warming shares a four-minute budget across quota checks, snapshot lookup, and article processing, leaving time to respond before Vercel's five-minute limit. Expiry aborts outgoing requests and stops subsequent work; completed audio remains cached for the scheduled retry. A partial result reports `deadlineExceeded` and `deadlineSkipped`, and the cron logs completion counts and elapsed time. Remote operations already accepted may still finish after the outgoing request is cancelled.
+Homepage audio warming shares a four-minute budget across quota checks, snapshot lookup, and article processing, leaving time to respond before Vercel's five-minute limit. Expiry aborts outgoing requests and stops subsequent work. Completed audio remains cached for the scheduled retry. A partial result reports `deadlineExceeded` and `deadlineSkipped`, and the cron logs completion counts and elapsed time. Remote operations already accepted may still finish after the outgoing request is cancelled.
 
 ### Local podcast testing
 
-With `npm run dev` running locally:
+Run `npm run dev` with a matching development Convex deployment, shared signing secret, configured `CRON_SECRET` and [local audio setup](#local-audio-setup). Trending also requires the OpenAI text key. For Convex workers, set `AUDIO_GENERATION_BASE_URL` to a trusted HTTPS deployment serving the same environment.
 
 1. Generate the latest featured episode:
    `curl -X POST -H "Authorization: Bearer $CRON_SECRET" http://127.0.0.1:3000/api/podcast/featured/sync`
@@ -592,14 +563,23 @@ production build, unit tests, browser accessibility tests, and Python checks
 for every pull request. The `Required CI` check passes only when all eight
 gates succeed.
 
-Changes to the Edge TTS Python function should match CI's import, unit-test,
-and Ruff checks:
+The Vitest suite checks both signed speech handlers and fails if the transport
+attempts OpenAI speech, even if another handler catches the failure. It also
+checks the OpenAI text workflows with offline Responses fixtures. With
+`npm run local` running and Playwright Chromium installed, run
+`node scripts/play-all-stress.mjs --fixture` to exercise slow and failed audio,
+keyboard Retry and Skip, saved progress and scrolling without new synthesis.
+Omit `--fixture` to exercise live article data including the two DYK regressions.
+The browser runner intercepts both speech routes and supplies valid MP3 frames.
+
+For changes to the Edge TTS Python function, match CI's import, unit-test,
+and Ruff checks.
 
 ```bash
 python -m venv .venv
 . .venv/bin/activate
 python -m pip install -r requirements.txt ruff
-python -c "from _python.tts import handler, _generate, _VOICE_RE; print('_python/tts.py OK')"
+python -c "from _python.tts import handler, _generate, EDGE_TTS_VERSION; print('Edge TTS', EDGE_TTS_VERSION)"
 python -m unittest discover _python -p 'test_*.py'
 python -m ruff check _python/
 ```

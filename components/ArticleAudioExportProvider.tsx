@@ -15,14 +15,15 @@ import { useAuth } from "@clerk/nextjs";
 import { useConvexAuth, useMutation, useQuery } from "convex/react";
 import { api } from "@/convex/_generated/api";
 import { type Id } from "@/convex/_generated/dataModel";
-import { useTtsProfile } from "@/lib/tts-audience";
-import type { TtsProvider } from "@/lib/tts-profile";
+import { ConvexError } from "convex/values";
+import { AUDIO_QUEUE_CAPACITY } from "@/lib/audio-queue";
 import {
   ArticleAudioExportTray,
   type TrayJob,
 } from "@/components/ArticleAudioExportTray";
-import { getTtsMetadata } from "@/lib/tts-profile";
 
+const ACCESS_CHANGED =
+  "We couldn't verify the account for this export. Refresh the page and try again.";
 const CLIENT_ID_STORAGE_KEY = "cg-article-audio-export-client-id";
 
 type ArticleAudioExportJob = {
@@ -35,17 +36,17 @@ type ArticleAudioExportJob = {
   completedSectionCount: number;
   narrationHash?: string;
   ttsCacheKey?: string;
-  ttsProvider?: TtsProvider;
-  lastError?: string;
-  audioUrl?: string | null;
+  ttsProvider?: string;
+  producedTtsCacheKey?: string;
+  matchesCurrentRequest: boolean;
   createdAt: number;
   updatedAt: number;
 };
 
 type StartingJob = {
   articleId: string;
+  retryExportId?: string;
   title: string;
-  ttsProvider: TtsProvider;
   startedAt: number;
 };
 
@@ -58,13 +59,14 @@ type DirectDownloadToast = {
 };
 
 type ArticleAudioExportContextValue = {
+  exportSession: number;
   jobs: ArticleAudioExportJob[];
   queueExport: (args: {
     articleId: string;
     title: string;
   }) => Promise<{ exportId: string; status: ArticleAudioExportJob["status"] }>;
   dismissExport: (exportId: string) => Promise<void>;
-  isStartingArticle: (articleId: string, ttsProvider: TtsProvider) => boolean;
+  isStartingArticle: (articleId: string) => boolean;
   registerDirectDownload: (args: { title: string; href: string }) => void;
 };
 
@@ -117,11 +119,15 @@ export const ArticleAudioExportProvider = ({
 }: {
   children: ReactNode;
 }) => {
-  const ttsProfile = useTtsProfile();
-  const { isLoaded: isClerkLoaded, isSignedIn } = useAuth();
-  const { isLoading: isConvexAuthLoading } = useConvexAuth();
-  const isAuthBridgePending =
-    !isClerkLoaded || (isSignedIn === true && isConvexAuthLoading);
+  const { isLoaded, isSignedIn, userId, sessionId } = useAuth();
+  const { isLoading, isAuthenticated } = useConvexAuth();
+  const isAuthBridgePending = !isLoaded || isLoading;
+  const expectedAccess = useMemo(() => {
+    if (isAuthBridgePending || isSignedIn !== isAuthenticated) return null;
+    if (isSignedIn && userId) return { kind: "owner", userId } as const;
+    if (isSignedIn === false && !userId) return { kind: "guest" } as const;
+    return null;
+  }, [isAuthBridgePending, isSignedIn, isAuthenticated, userId]);
   const hasMounted = useSyncExternalStore(
     emptySubscribe,
     () => true,
@@ -133,15 +139,34 @@ export const ArticleAudioExportProvider = ({
     [],
   );
   const [announcements, setAnnouncements] = useState({
+    sessionVersion: 0,
     polite: "",
-    assertive: "",
+    failedId: "",
   });
-  const previousStatusesRef = useRef<Record<string, string>>({});
-  const activeTtsMetadata = useMemo(
-    () => getTtsMetadata(ttsProfile),
-    [ttsProfile],
-  );
-  const activeTtsCacheKey = activeTtsMetadata.ttsCacheKey;
+  const previousTrayRef = useRef<TrayJob[]>([]);
+  const access = expectedAccess?.kind;
+  const [session, setSession] = useState({
+    access,
+    userId,
+    sessionId,
+    version: 0,
+  });
+  // Only the tray remounts. The controller uses this local version to discard
+  // late replies, including after the same reader signs back in.
+  if (
+    session.access !== access ||
+    session.userId !== userId ||
+    session.sessionId !== sessionId
+  ) {
+    const version = session.version + 1;
+    setSession({ access, userId, sessionId, version });
+    setStartingJobs([]);
+    setDirectDownloads([]);
+    setAnnouncements({ sessionVersion: version, polite: "", failedId: "" });
+  }
+  useEffect(() => {
+    previousTrayRef.current = [];
+  }, [session]);
 
   useEffect(() => {
     let cancelled = false;
@@ -157,29 +182,33 @@ export const ArticleAudioExportProvider = ({
 
   const queriedJobs = useQuery(
     api.articleExports.getRecentArticleAudioExports,
-    clientId ? { clientId, limit: 4, ttsCacheKey: activeTtsCacheKey } : "skip",
+    clientId && expectedAccess
+      ? { clientId, limit: AUDIO_QUEUE_CAPACITY, expectedAccess }
+      : "skip",
   );
-  const jobs = useMemo(
-    () =>
-      (queriedJobs ?? []).filter(
-        (job) =>
-          job.ttsCacheKey === activeTtsCacheKey &&
-          job.ttsProvider === ttsProfile.provider,
-      ),
-    [activeTtsCacheKey, queriedJobs, ttsProfile.provider],
-  );
-  const mergedJobs = useMemo(() => {
-    const activeJobKeys = new Set<string>(
-      jobs.map(
-        (job) => `${job.articleId as string}::${job.ttsProvider ?? "legacy"}`,
-      ),
+  const mergedJobs = useMemo<ArticleAudioExportJob[]>(() => {
+    if (!expectedAccess) return [];
+    const jobs = (queriedJobs ?? []).filter(
+      (job) =>
+        job.access === expectedAccess.kind &&
+        (expectedAccess.kind === "guest" ||
+          job.ownerUserId === expectedAccess.userId),
     );
+    const activeArticleIds = new Set<string>(
+      jobs
+        .filter((job) => job.matchesCurrentRequest && job.status !== "failed")
+        .map((job) => job.articleId),
+    );
+    const activeCount = jobs.filter(
+      (job) => job.status === "running" || job.status === "queued",
+    ).length;
+    // A second pending card could push the focused Retry control out of a
+    // full tray before the reply.
     const optimisticJobs = startingJobs
       .filter(
-        (job) =>
-          job.ttsProvider === ttsProfile.provider &&
-          !activeJobKeys.has(`${job.articleId}::${job.ttsProvider}`),
+        (job) => !job.retryExportId && !activeArticleIds.has(job.articleId),
       )
+      .slice(0, Math.max(0, AUDIO_QUEUE_CAPACITY - activeCount))
       .map(
         (job) =>
           ({
@@ -190,23 +219,28 @@ export const ArticleAudioExportProvider = ({
             stage: "queued",
             sectionCount: 0,
             completedSectionCount: 0,
-            ttsCacheKey: activeTtsCacheKey,
-            ttsProvider: job.ttsProvider,
+            matchesCurrentRequest: true,
             createdAt: job.startedAt,
             updatedAt: job.startedAt,
           }) satisfies ArticleAudioExportJob,
       );
 
-    return [...optimisticJobs, ...(jobs as ArticleAudioExportJob[])]
-      .sort((a, b) => b.createdAt - a.createdAt)
-      .slice(0, 4);
-  }, [activeTtsCacheKey, jobs, startingJobs, ttsProfile.provider]);
+    return [...optimisticJobs, ...jobs]
+      .sort((a, b) => b.updatedAt - a.updatedAt)
+      .slice(0, AUDIO_QUEUE_CAPACITY);
+  }, [expectedAccess, queriedJobs, startingJobs]);
   const trayJobs = useMemo<TrayJob[]>(() => {
     const exportJobs = mergedJobs.map(
       (job) =>
         ({
           ...job,
           kind: "export",
+          ...(job._id.startsWith("pending-")
+            ? {
+                statusLabelOverride: "Requesting export",
+                progressLabelOverride: "Checking for an existing download.",
+              }
+            : {}),
           downloadHref:
             job.status === "ready"
               ? `/api/article/audio-export/${job._id}?download=1`
@@ -232,58 +266,75 @@ export const ArticleAudioExportProvider = ({
     );
 
     return [...downloadJobs, ...exportJobs]
-      .sort((a, b) => b.createdAt - a.createdAt)
-      .slice(0, 4);
+      .sort((a, b) => b.updatedAt - a.updatedAt)
+      .slice(0, AUDIO_QUEUE_CAPACITY);
   }, [directDownloads, mergedJobs]);
 
   const startExport = useMutation(api.articleExports.startArticleAudioExport);
   const dismissExportMutation = useMutation(
     api.articleExports.dismissArticleAudioExport,
   );
+  const announcedFailure = trayJobs.find(
+    (job) => job._id === announcements.failedId && job.status === "failed",
+  );
 
   useEffect(() => {
-    if (trayJobs.length === 0) {
-      previousStatusesRef.current = {};
-      return;
-    }
-
     let nextPolite = "";
-    let nextAssertive = "";
-    const nextStatuses: Record<string, string> = {};
+    let failedId = "";
+    const previous = previousTrayRef.current;
+    const oldest =
+      previous.length === AUDIO_QUEUE_CAPACITY
+        ? previous.at(-1)?.updatedAt
+        : undefined;
+    let retained = false;
 
     for (const job of trayJobs) {
-      nextStatuses[job._id] = job.status;
-      const previousStatus = previousStatusesRef.current[job._id];
+      const previousStatus = previous.find(
+        (item) => item._id === job._id,
+      )?.status;
+      // Removing a card from a full tray reveals older history below the
+      // retained cards. It hasn't just queued, finished or failed.
+      if (previousStatus) retained = true;
+      else if (retained && oldest !== undefined && job.updatedAt <= oldest)
+        continue;
 
       if (!previousStatus && job.kind === "download") {
         nextPolite = `Download started for ${job.title}.`;
         continue;
       }
 
-      if (!previousStatus && job.status === "queued") {
-        nextPolite = `Article audio queued for ${job.title}.`;
+      if (job._id.startsWith("pending-") || previousStatus === job.status)
         continue;
-      }
 
-      if (previousStatus !== job.status) {
-        if (job.status === "ready") {
-          nextPolite = `Article audio for ${job.title} is ready to download.`;
-        } else if (job.status === "failed") {
-          nextAssertive = `Article audio export failed for ${job.title}.`;
-        }
+      if (job.status === "queued") {
+        nextPolite = `Article audio queued for ${job.title}.`;
+      } else if (
+        job.status === "running" &&
+        (previousStatus === "failed" ||
+          (!previousStatus && oldest !== undefined))
+      ) {
+        nextPolite = `Preparing article audio for ${job.title}.`;
+      } else if (job.status === "ready") {
+        nextPolite = `Article audio for ${job.title} is ready to download.`;
+      } else if (job.status === "failed") {
+        failedId = job._id;
       }
     }
 
-    previousStatusesRef.current = nextStatuses;
+    const emptied = !trayJobs.length && previous.length > 0;
+    previousTrayRef.current = trayJobs;
 
-    if (!nextPolite && !nextAssertive) return;
+    if (!emptied && !nextPolite && !failedId) return;
 
     let cancelled = false;
     queueMicrotask(() => {
       if (cancelled) return;
+      // Clear the opposite region so repeated failures and retries always
+      // change its text, even when the same job fails twice in a row.
       setAnnouncements((current) => ({
-        polite: nextPolite || current.polite,
-        assertive: nextAssertive || current.assertive,
+        ...current,
+        polite: nextPolite,
+        failedId,
       }));
     });
 
@@ -293,14 +344,22 @@ export const ArticleAudioExportProvider = ({
   }, [trayJobs]);
 
   const queueExport = useCallback(
-    async ({ articleId, title }: { articleId: string; title: string }) => {
+    async ({
+      articleId,
+      title,
+      retryExportId,
+    }: {
+      articleId: string;
+      title: string;
+      retryExportId?: string;
+    }) => {
       if (isAuthBridgePending) {
         throw new Error(
           "Article audio exports are still connecting to your account. Try again in a moment.",
         );
       }
 
-      const requestedTtsProvider = ttsProfile.provider;
+      if (!expectedAccess) throw new Error(ACCESS_CHANGED);
       const resolvedClientId =
         clientId ?? (typeof window === "undefined" ? "" : ensureClientId());
 
@@ -312,68 +371,69 @@ export const ArticleAudioExportProvider = ({
         setClientId((current) => current ?? resolvedClientId);
       }
 
+      const pending = {
+        articleId,
+        title,
+        retryExportId,
+        startedAt: Date.now(),
+      };
       setStartingJobs((current) =>
-        current.some(
-          (job) =>
-            job.articleId === articleId &&
-            job.ttsProvider === requestedTtsProvider,
-        )
+        current.some((job) => job.articleId === articleId)
           ? current
-          : [
-              ...current,
-              {
-                articleId,
-                title,
-                ttsProvider: requestedTtsProvider,
-                startedAt: Date.now(),
-              },
-            ],
+          : [...current, pending],
       );
 
       try {
         const result = await startExport({
           clientId: resolvedClientId,
           articleId: articleId as Id<"articles">,
-          expectedTtsProvider: requestedTtsProvider,
+          ...(retryExportId
+            ? { retryExportId: retryExportId as Id<"articleAudioExports"> }
+            : {}),
+          expectedAccess,
         });
-        if (result.ttsProvider !== requestedTtsProvider) {
-          throw new Error(
-            "Article audio voice changed. Please try the export again.",
-          );
+        if (result.access !== expectedAccess.kind) {
+          throw new ConvexError(ACCESS_CHANGED);
         }
         return {
           exportId: result.exportId as string,
           status: result.status as ArticleAudioExportJob["status"],
         };
-      } finally {
-        setStartingJobs((current) =>
-          current.filter(
-            (job) =>
-              job.articleId !== articleId ||
-              job.ttsProvider !== requestedTtsProvider,
-          ),
+      } catch (error) {
+        if (error instanceof ConvexError && typeof error.data === "string") {
+          throw new Error(error.data, { cause: error });
+        }
+        throw new Error(
+          "Could not start the export. Refresh the page and try again.",
+          {
+            cause: error,
+          },
         );
+      } finally {
+        setStartingJobs((current) => current.filter((job) => job !== pending));
       }
     },
-    [clientId, isAuthBridgePending, startExport, ttsProfile.provider],
+    [clientId, isAuthBridgePending, expectedAccess, startExport],
   );
 
   const dismissExport = useCallback(
     async (exportId: string) => {
-      if (!clientId) return;
-      await dismissExportMutation({
+      if (!clientId || !expectedAccess) return;
+      const result = await dismissExportMutation({
         exportId: exportId as Id<"articleAudioExports">,
         clientId,
+        expectedAccess,
+      }).catch((error: unknown) => {
+        throw new Error(ACCESS_CHANGED, { cause: error });
       });
+      if (!result.dismissed) throw new Error(ACCESS_CHANGED);
     },
-    [clientId, dismissExportMutation],
+    [clientId, dismissExportMutation, expectedAccess],
   );
 
   const isStartingArticle = useCallback(
-    (articleId: string, ttsProvider: TtsProvider) =>
-      startingJobs.some(
-        (job) => job.articleId === articleId && job.ttsProvider === ttsProvider,
-      ),
+    (articleId: string) =>
+      startingJobs.some((job) => job.articleId === articleId),
     [startingJobs],
   );
 
@@ -390,7 +450,7 @@ export const ArticleAudioExportProvider = ({
           },
           ...current.filter((job) => job.href !== href),
         ];
-        return next.slice(0, 4);
+        return next.slice(0, AUDIO_QUEUE_CAPACITY);
       });
     },
     [],
@@ -398,6 +458,7 @@ export const ArticleAudioExportProvider = ({
 
   const value = useMemo<ArticleAudioExportContextValue>(
     () => ({
+      exportSession: session.version,
       jobs: mergedJobs,
       queueExport,
       dismissExport,
@@ -405,6 +466,7 @@ export const ArticleAudioExportProvider = ({
       registerDirectDownload,
     }),
     [
+      session.version,
       mergedJobs,
       queueExport,
       dismissExport,
@@ -418,6 +480,7 @@ export const ArticleAudioExportProvider = ({
       {children}
       {hasMounted ? (
         <ArticleAudioExportTray
+          key={session.version}
           jobs={trayJobs}
           onDismiss={(exportId) => {
             if (exportId.startsWith("download-")) {
@@ -429,29 +492,47 @@ export const ArticleAudioExportProvider = ({
             if (exportId.startsWith("pending-")) {
               const articleId = exportId.slice("pending-".length);
               setStartingJobs((current) =>
-                current.filter(
-                  (job) =>
-                    job.articleId !== articleId ||
-                    job.ttsProvider !== ttsProfile.provider,
-                ),
+                current.filter((job) => job.articleId !== articleId),
               );
               return;
             }
-            void dismissExport(exportId);
+            return dismissExport(exportId);
           }}
-          onRetry={(articleId) => {
-            const matchingJob = mergedJobs.find(
-              (job) =>
-                job.articleId === articleId &&
-                job.ttsProvider === ttsProfile.provider,
-            );
-            void queueExport({
+          onRetry={async (articleId, title, retryExportId) => {
+            // Two failed requests can resolve to exactly the same recording.
+            setAnnouncements((current) => ({ ...current, polite: "" }));
+            const { exportId, status } = await queueExport({
               articleId,
-              title: matchingJob?.title ?? "Wikipedia article",
+              title,
+              retryExportId,
             });
+            // An unchanged visible job won't trigger a new status announcement.
+            // Ignore a stale job or session, even if the same reader returns.
+            const matches = (job: TrayJob) =>
+              job._id === exportId && job.status === status;
+            if (
+              status !== "failed" &&
+              previousTrayRef.current.some(matches) &&
+              trayJobs.some(matches)
+            ) {
+              const polite = {
+                ready: `The existing download for ${title} is ready.`,
+                queued: `Article audio for ${title} is already queued.`,
+                running: `Article audio for ${title} is already in progress.`,
+              }[status];
+              setAnnouncements((current) =>
+                current.sessionVersion === session.version
+                  ? { ...current, polite }
+                  : current,
+              );
+            }
           }}
           politeAnnouncement={announcements.polite}
-          assertiveAnnouncement={announcements.assertive}
+          assertiveAnnouncement={
+            announcedFailure
+              ? `Article audio export failed for ${announcedFailure.title}.`
+              : ""
+          }
         />
       ) : null}
     </ArticleAudioExportContext.Provider>
@@ -465,6 +546,7 @@ export const ArticleAudioExportFallbackProvider = ({
 }) => {
   const value = useMemo<ArticleAudioExportContextValue>(
     () => ({
+      exportSession: 0,
       jobs: [],
       queueExport: async () => {
         throw new Error("Article audio exports are unavailable in local mode.");

@@ -56,14 +56,14 @@ local caches, and branch changes stay isolated from your primary checkout:
 
 ```bash
 git fetch origin
-git worktree add ../world-garden-openai-tts -b codex/openai-tts origin/main
-cd ../world-garden-openai-tts
+git worktree add ../world-garden-audio -b codex/article-audio origin/main
+cd ../world-garden-audio
 ```
 
 3. Commit with a clear message describing _what_ and _why_:
 
 ```bash
-git commit -m "Add voice selection dropdown to TTS player"
+git commit -m "Keep the last heard section when Play All pauses for a retry"
 ```
 
 4. Push your branch and open a pull request against `main`.
@@ -116,19 +116,19 @@ Node toolchain, runs ESLint plus anti-slop and both supported TypeScript compile
 executes the complete [Vitest](https://vitest.dev/) unit suite:
 
 ```bash
-npm run check       # toolchain + lint + both typecheck paths + all Vitest tests
-npm run typecheck   # TypeScript 7 CLI + TypeScript 6 tooling compatibility
+npm run check       # toolchain + lint + typecheck + architecture + Vitest
+npm run typecheck   # TypeScript 7 and 6 on the app, then TypeScript 6 on Convex
 npm run test        # Vitest once
 npm run test:watch  # Vitest watch mode
 npm run docs:check  # validate local Markdown links and anchors
 ```
 
-The [Playwright](https://playwright.dev/) suite runs Chromium journeys and
+The [Playwright](https://playwright.dev/) suite runs Chromium and WebKit journeys and
 [axe](https://github.com/dequelabs/axe-core-npm) accessibility scans against
 the keyless local-mode app:
 
 ```bash
-npx playwright install chromium # one-time local browser install
+npx playwright install chromium webkit # one-time local browser install
 npm run test:e2e
 ```
 
@@ -148,9 +148,31 @@ the same checks for Python changes:
 python -m venv .venv
 . .venv/bin/activate
 python -m pip install -r requirements.txt ruff
-python -c "from _python.tts import handler, _generate, _VOICE_RE; print('_python/tts.py OK')"
+python -c "from _python.tts import handler, _generate, EDGE_TTS_VERSION; print('Edge TTS', EDGE_TTS_VERSION)"
+python -m unittest discover _python -p 'test_*.py'
 python -m ruff check _python/
 ```
+
+### Checking the Edge speech release
+
+Follow the [audio release guide](docs/audio-release.md) for local fault tests,
+isolated Preview checks and recovery during a speech outage.
+
+On December 21, 2026, we tested [edge-tts 7.4.2](https://pypi.org/project/edge-tts/7.4.2/)
+with Python 3.12. [7.4.1](https://github.com/rany2/edge-tts/releases/tag/7.4.1)
+made a missing end-of-turn signal an error even after audio arrives.
+[7.4.2](https://github.com/rany2/edge-tts/releases/tag/7.4.2) fixed connector
+reuse. The December [frame parser](https://github.com/rany2/edge-tts/pull/544)
+and [text splitter](https://github.com/rany2/edge-tts/pull/557) changes merged
+after that release. We use the published wheel.
+
+Before changing the pin, test a fresh environment and upgrade a stale one.
+Generate a short Aria clip with a distinctive final phrase through both
+`npm run local` and `npm run dev:python`. Decode the entire MP3 and listen
+to the ending. On both paths and on a signed Preview request, check
+`X-Curio-Edge-TTS-Version` from `/api/tts/edge` against the pin and
+`X-Curio-TTS-Audio-Bytes` against the received file size. Next.js may use
+chunked transfer encoding in place of `Content-Length`.
 
 ## Wikipedia Content
 

@@ -1,0 +1,86 @@
+import { fetchMutation } from "convex/nextjs";
+import { api } from "@/convex/_generated/api";
+import type { Id } from "@/convex/_generated/dataModel";
+import { uploadBlobToConvexStorage } from "@/convex/lib/storageUpload";
+import { readPublishedAudio, type PublishedAudio } from "./published-audio";
+import { addMp3MetadataToBlob } from "./audio-metadata";
+import { FEATURED_PODCAST_TITLE, TRENDING_PODCAST_TITLE } from "./podcast-feed";
+import { createPublicAudioWriteAttestation } from "./public-audio-write-attestation";
+
+/** Retag the published file without selecting a voice or reconstructing the script. */
+export const refreshPublishedEpisodeArtwork = async ({
+  pipeline,
+  date,
+  owner,
+  episode,
+  title,
+  artwork,
+  artworkVersion,
+}: {
+  pipeline: "featured" | "trending";
+  date: string;
+  owner: string;
+  episode: PublishedAudio & { storageId?: string };
+  title: string;
+  artwork: { data: Uint8Array; mimeType: string };
+  artworkVersion: number;
+}) => {
+  if (!episode.audioUrl || !episode.storageId || !artwork.data.byteLength) {
+    throw new Error(
+      "Artwork refresh requires a published recording and artwork.",
+    );
+  }
+  const audio = await readPublishedAudio(episode);
+  if (!audio) {
+    throw new Error("Incomplete published recording during artwork refresh.");
+  }
+  const tagged = await addMp3MetadataToBlob(
+    new Blob([Buffer.from(audio.bytes)], { type: "audio/mpeg" }),
+    {
+      title,
+      artist: "Curio Garden",
+      album:
+        pipeline === "featured"
+          ? FEATURED_PODCAST_TITLE
+          : TRENDING_PODCAST_TITLE,
+      artwork,
+    },
+    { stripExistingId3Tags: !audio.rawEdge },
+  );
+  const generateUploadUrl =
+    pipeline === "featured"
+      ? api.podcast.generateUploadUrl
+      : api.trending.generateUploadUrl;
+  const upload = async (blob: Blob) => {
+    const attestation = await createPublicAudioWriteAttestation({
+      pipeline,
+      operation: "generate-upload-url",
+      args: {},
+    });
+    const url = await fetchMutation(generateUploadUrl, { attestation });
+    return await uploadBlobToConvexStorage(url, blob);
+  };
+  const [storageId, artworkStorageId] = await Promise.all([
+    upload(tagged),
+    upload(new Blob([Buffer.from(artwork.data)], { type: artwork.mimeType })),
+  ]);
+  const args = {
+    pipeline,
+    date,
+    owner,
+    sourceStorageId: episode.storageId as Id<"_storage">,
+    sourceByteLength: audio.sourceByteLength,
+    storageId,
+    artworkStorageId,
+    artworkVersion,
+    byteLength: tagged.size,
+  };
+  await fetchMutation(api.podcast.refreshPublishedEpisodeArtwork, {
+    ...args,
+    attestation: await createPublicAudioWriteAttestation({
+      pipeline,
+      operation: "refresh-artwork",
+      args,
+    }),
+  });
+};

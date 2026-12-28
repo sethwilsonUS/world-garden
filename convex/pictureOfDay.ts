@@ -214,10 +214,22 @@ export const savePictureOfDayAudio = mutation({
     if (args.status === "ready" || hasPublicAudioMetadata(audioMetadata)) {
       assertExactCurrentEdgeAudioMetadata(audioMetadata);
     }
-    if (args.status === "ready" && !args.storageId) {
-      throw new Error(
-        "Ready Picture of the Day audio requires a stored audio asset.",
-      );
+    if (args.status === "ready") {
+      const [file, url] = await Promise.all([
+        args.storageId && ctx.db.system.get("_storage", args.storageId),
+        args.storageId && ctx.storage.getUrl(args.storageId),
+      ]);
+      if (
+        !file ||
+        file.size <= 0 ||
+        file.size !== args.byteLength ||
+        file.contentType !== "audio/mpeg" ||
+        !url?.trim()
+      ) {
+        throw new Error(
+          "Picture of the Day requires complete, available audio.",
+        );
+      }
     }
     const existing = await ctx.db
       .query("pictureOfDayAudio")
@@ -229,6 +241,9 @@ export const savePictureOfDayAudio = mutation({
       )
       .first();
 
+    if (existing?.status === "ready" && args.status !== "ready") {
+      return existing._id;
+    }
     const audioVariants = upsertTtsAudioVariant(
       existing?.audioVariants,
       {
@@ -330,7 +345,13 @@ export const finalizePictureOfDayAudioJob = mutation({
       )
       .first();
 
-    if (!existing || existing.leaseOwner !== args.owner) {
+    const now = Date.now();
+    if (
+      !existing ||
+      existing.status !== "running" ||
+      existing.leaseOwner !== args.owner ||
+      (existing.leaseExpiresAt ?? 0) <= now
+    ) {
       return { updated: false };
     }
 
@@ -339,7 +360,7 @@ export const finalizePictureOfDayAudioJob = mutation({
       lastError: args.lastError,
       leaseOwner: undefined,
       leaseExpiresAt: undefined,
-      updatedAt: Date.now(),
+      updatedAt: now,
     });
 
     return { updated: true };

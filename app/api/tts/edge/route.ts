@@ -1,158 +1,107 @@
-/**
- * Edge TTS route.
- *
- * In local development this shells out to the Python edge-tts package. On
- * Vercel, /api/tts/edge is mapped to the Python function at _python/tts.py.
- */
-
-import { spawn } from "child_process";
-import path from "path";
+/** Local subprocess adapter. Vercel maps /api/tts/edge to _python/tts.py. */
+import { execFile } from "node:child_process";
+import path from "node:path";
 import { NextRequest, NextResponse } from "next/server";
 import {
-  TTS_MIN_TEXT_LENGTH,
+  validateEdgeTtsAudio,
+  MAX_EDGE_TTS_RESPONSE_BYTES,
+} from "@/lib/edge-tts-audio";
+import { readTtsRequest } from "@/lib/tts-request-attestation";
+import { createRequestDeadline } from "@/lib/request-deadline";
+import {
+  DEFAULT_TTS_MAX_CHARACTERS_PER_REQUEST,
+  getLocalEdgeTtsTimeoutMs,
   getServerTtsMaxWordsPerRequest,
 } from "@/lib/tts-contract";
-import { getEdgeTtsProfile, isEdgeTtsVoice } from "@/lib/tts-profile";
+import { buildTtsMetadataHeaders } from "@/lib/tts-profile";
 
 const PYTHON_PATH =
   process.env.EDGE_TTS_PYTHON_PATH ??
-  path.join(process.cwd(), ".edge-tts-venv", "bin", "python3");
-
-const DEFAULT_EDGE_TTS_TIMEOUT_MS = 60_000;
-
-const PYTHON_SCRIPT = `
-import asyncio, json, sys, edge_tts
-
-async def main():
-    req = json.loads(sys.stdin.read())
-    voice = req.get("voiceId") or req.get("voice")
-    communicate = edge_tts.Communicate(req["text"], voice)
-    async for chunk in communicate.stream():
-        if chunk["type"] == "audio":
-            sys.stdout.buffer.write(chunk["data"])
-
-asyncio.run(main())
-`;
-
-const countWords = (text: string): number =>
-  text.split(/\s+/).filter(Boolean).length;
-
-const getEdgeTtsTimeoutMs = (): number => {
-  const parsed = Number.parseInt(process.env.EDGE_TTS_TIMEOUT_MS ?? "", 10);
-  return Number.isFinite(parsed) && parsed > 0
-    ? parsed
-    : DEFAULT_EDGE_TTS_TIMEOUT_MS;
-};
+  path.join(
+    process.env.EDGE_TTS_VENV_DIR ?? path.join(process.cwd(), ".edge-tts-venv"),
+    "bin",
+    "python3",
+  );
 
 const generateWithEdgeTts = (
   text: string,
-  voice: string,
-  timeoutMs = getEdgeTtsTimeoutMs(),
+  signal: AbortSignal,
 ): Promise<Buffer> =>
   new Promise((resolve, reject) => {
-    const proc = spawn(PYTHON_PATH, ["-c", PYTHON_SCRIPT], {
-      stdio: ["pipe", "pipe", "pipe"],
-    });
-
-    let settled = false;
-    const timeout = setTimeout(() => {
-      proc.kill();
-      finish(() => reject(new Error("edge-tts generation timed out")));
-    }, timeoutMs);
-
-    function finish(callback: () => void) {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timeout);
-      callback();
-    }
-
-    if (!proc.stdout || !proc.stderr || !proc.stdin) {
-      proc.kill();
-      finish(() =>
-        reject(new Error("edge-tts process streams were unavailable")),
-      );
-      return;
-    }
-
-    const chunks: Buffer[] = [];
-    let stderr = "";
-
-    proc.stdout.on("data", (data: Buffer) => {
-      chunks.push(data);
-    });
-    proc.stderr.on("data", (data: Buffer) => {
-      stderr += data.toString();
-    });
-
-    proc.on("close", (code) => {
-      if (code !== 0) {
-        finish(() =>
-          reject(new Error(stderr.trim() || `edge-tts exited with code ${code}`)),
-        );
-        return;
-      }
-
-      finish(() => resolve(Buffer.concat(chunks)));
-    });
-
-    proc.on("error", (error) => {
-      finish(() => reject(error));
-    });
-
-    proc.stdin.write(JSON.stringify({ text, voiceId: voice }));
-    proc.stdin.end();
+    // execFile only reports success once the pipes close and the child exits 0.
+    const proc = execFile(
+      PYTHON_PATH,
+      ["-m", "_python.tts"],
+      {
+        encoding: "buffer",
+        maxBuffer: MAX_EDGE_TTS_RESPONSE_BYTES + 4096,
+        signal,
+      },
+      (error, stdout) => {
+        if (error) reject(error);
+        else resolve(stdout);
+      },
+    );
+    proc.stdin?.on("error", reject);
+    proc.stdin?.end(JSON.stringify({ text }));
   });
 
 export const POST = async (req: NextRequest) => {
+  const request = await readTtsRequest(req, "/api/tts/edge");
+  if ("response" in request) return request.response;
+  const { body } = request;
+  const text = typeof body?.text === "string" ? body.text.trim() : "";
+  if (
+    !text ||
+    text.length > DEFAULT_TTS_MAX_CHARACTERS_PER_REQUEST ||
+    text.split(/\s+/).length > getServerTtsMaxWordsPerRequest()
+  ) {
+    return NextResponse.json({ error: "Invalid speech text" }, { status: 400 });
+  }
+
+  const deadline = createRequestDeadline(
+    getLocalEdgeTtsTimeoutMs(),
+    "Edge TTS generation timed out",
+    req.signal,
+  );
   try {
-    const { text, voiceId } = (await req.json()) as {
-      text: string;
-      voiceId?: string;
-    };
+    deadline.signal.throwIfAborted();
+    const output = await generateWithEdgeTts(text, deadline.signal);
+    deadline.signal.throwIfAborted();
+    const line = output.indexOf(0x0a);
+    if (line <= 0 || line > 4096) throw new Error("Missing audio headers");
+    const headers = new Headers(JSON.parse(output.toString("utf8", 0, line)));
+    const audio = output.subarray(line + 1);
+    const metadata = validateEdgeTtsAudio(headers, audio);
+    const version = headers.get("X-Curio-Edge-TTS-Version");
+    if (!version) throw new Error("Missing Edge release");
 
-    if (!text || text.length < TTS_MIN_TEXT_LENGTH) {
-      return NextResponse.json(
-        { error: "Text is too short to generate audio" },
-        { status: 400 },
-      );
-    }
-
-    const maxWordsPerRequest = getServerTtsMaxWordsPerRequest();
-
-    if (countWords(text) > maxWordsPerRequest) {
-      return NextResponse.json(
-        {
-          error: `Text exceeds ${maxWordsPerRequest} words; split it into smaller chunks before requesting TTS`,
-        },
-        { status: 400 },
-      );
-    }
-
-    const profile = getEdgeTtsProfile(
-      isEdgeTtsVoice(voiceId) ? voiceId : undefined,
-    );
-    const audioBuffer = await generateWithEdgeTts(text, profile.voiceId);
-
-    if (audioBuffer.length === 0) {
-      return NextResponse.json(
-        { error: "No audio was generated" },
-        { status: 500 },
-      );
-    }
-
-    return new NextResponse(new Uint8Array(audioBuffer), {
-      status: 200,
+    return new NextResponse(new Uint8Array(audio), {
       headers: {
+        ...buildTtsMetadataHeaders(metadata),
+        "X-Curio-Edge-TTS-Version": version,
         "Content-Type": "audio/mpeg",
-        "Content-Length": String(audioBuffer.length),
+        "Content-Length": String(audio.length),
+        "X-Curio-TTS-Audio-Bytes": String(audio.length),
+        "Cache-Control": "no-store",
       },
     });
-  } catch (err) {
-    console.error("Edge TTS generation failed:", err);
+  } catch (error) {
+    if (req.signal.aborted) return new NextResponse(null, { status: 499 });
+    if (
+      deadline.signal.aborted ||
+      (error instanceof Error && "code" in error && error.code === 124)
+    ) {
+      return NextResponse.json(
+        { error: "Edge TTS generation timed out" },
+        { status: 504 },
+      );
+    }
     return NextResponse.json(
-      { error: err instanceof Error ? err.message : "Audio generation failed" },
-      { status: 500 },
+      { error: "Edge TTS generation failed" },
+      { status: 502 },
     );
+  } finally {
+    deadline.dispose();
   }
 };

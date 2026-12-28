@@ -1,21 +1,30 @@
-import { auth } from "@clerk/nextjs/server";
 import { anyApi } from "convex/server";
 import { fetchMutation, fetchQuery } from "convex/nextjs";
 import { after, NextRequest, NextResponse } from "next/server";
 import type { Id } from "@/convex/_generated/dataModel";
-import { buildCachedTtsResult } from "@/lib/article-audio-playback";
+import { readStoredEdgeSectionAudio } from "@/lib/edge-tts-audio";
+import {
+  createRequestDeadline,
+  runWithAbortSignal,
+} from "@/lib/request-deadline";
 import { estimateAudioDurationSeconds } from "@/lib/article-audio-duration";
 import { resolveCanonicalArticleNarrationTrack } from "@/lib/article-section-audio";
 import { fetchArticleByTitle, slugToTitle } from "@/convex/lib/wikipedia";
 import {
   createAudioCacheReadAttestation,
+  getTrustedTtsGenerationOptions,
   createAudioCacheSaveAttestation,
   createAudioCacheUploadAttestation,
-} from "@/lib/tts-quota-bypass";
+} from "@/lib/audio-server-headers";
 import { getRequestAudioGenerationBaseUrl } from "@/lib/audio-generation-url";
-import { isLocalMode } from "@/lib/runtime-mode";
+import { enforceRouteQuota } from "@/lib/route-rate-limit";
+import { isLocalSpeechMode } from "@/lib/runtime-mode";
+import {
+  ArticleNarrationChangedError,
+  matchesNarrationClaims,
+  TtsTimeoutError,
+} from "@/lib/tts-contract";
 import { generateTtsAudioWithMetadata } from "@/lib/tts-client";
-import { resolveTtsProviderAccess } from "@/lib/tts-access-policy";
 import {
   createAudioCacheLedgerAssetKey,
   recordAudioCacheReadResultBestEffort,
@@ -24,10 +33,8 @@ import {
 } from "@/lib/audio-cache-ledger";
 import {
   buildTtsMetadataHeaders,
-  getTtsMetadata,
-  getTtsProfile,
-  normalizeTtsProvider,
-  type TtsFallbackReason,
+  doesTtsMetadataMatch,
+  ARIA_TTS_METADATA,
   type TtsMetadata,
 } from "@/lib/tts-profile";
 
@@ -54,6 +61,8 @@ type StoredArticle = {
 type CachedSectionAudio = {
   urls: Record<string, string>;
   durations?: Record<string, number>;
+  byteLengths?: Record<string, number>;
+  storageIds?: Record<string, Id<"_storage">>;
   metadata: Record<string, Record<string, string>>;
   ledgerAssetKeys?: Record<string, string>;
 };
@@ -76,59 +85,12 @@ const recordInteractiveCacheReadAfterResponse = (
 const getCanonicalArticle = async (
   slug: string,
 ): Promise<StoredArticle | null> => {
-  if (isLocalMode()) {
+  if (isLocalSpeechMode()) {
     return await fetchArticleByTitle(slugToTitle(slug));
   }
   return (await fetchQuery(anyApi.articles.getBySlug, {
     slug,
   })) as StoredArticle | null;
-};
-
-const getSession = async (): Promise<{
-  userId: string | null;
-  convexToken?: string;
-}> => {
-  if (isLocalMode()) return { userId: null };
-
-  try {
-    const session = await auth();
-    if (!session.userId) return { userId: null };
-    const convexToken = await session
-      .getToken({ template: "convex" })
-      .catch(() => null);
-    return {
-      userId: session.userId,
-      ...(convexToken ? { convexToken } : {}),
-    };
-  } catch (error) {
-    console.warn(
-      "[/api/article/audio/section] authentication unavailable; using Edge",
-      error instanceof Error ? error.message : "Unknown authentication error",
-    );
-    return { userId: null };
-  }
-};
-
-const getForwardedTtsHeaders = (req: NextRequest): Record<string, string> => {
-  const headers: Record<string, string> = {};
-  for (const name of [
-    "authorization",
-    "cookie",
-    "cf-connecting-ip",
-    "user-agent",
-    "x-forwarded-for",
-    "x-real-ip",
-    "x-vercel-forwarded-for",
-  ]) {
-    const value = req.headers.get(name);
-    if (value) headers[name] = value;
-  }
-
-  const protectionBypass = process.env.VERCEL_AUTOMATION_BYPASS_SECRET?.trim();
-  if (protectionBypass) {
-    headers["x-vercel-protection-bypass"] = protectionBypass;
-  }
-  return headers;
 };
 
 const fetchWithTimeout = async (
@@ -143,38 +105,17 @@ const fetchWithTimeout = async (
   return await fetch(input, { ...init, signal });
 };
 
-const audioResponse = (
-  blob: Blob,
-  metadata: TtsMetadata,
-  fallbackReason?: TtsFallbackReason,
-): NextResponse =>
+const audioResponse = (blob: Blob, metadata: TtsMetadata): NextResponse =>
   new NextResponse(blob, {
     status: 200,
     headers: {
       ...NO_STORE_HEADERS,
       "Content-Type": blob.type || "audio/mpeg",
       "Content-Length": String(blob.size),
-      ...buildTtsMetadataHeaders(metadata, {
-        fallback: fallbackReason != null,
-        fallbackReason,
-      }),
+      "X-Curio-TTS-Audio-Bytes": String(blob.size),
+      ...buildTtsMetadataHeaders(metadata),
     },
   });
-
-const fetchCachedAudioBlob = async (url: string): Promise<Blob | null> => {
-  try {
-    const response = await fetchWithTimeout(
-      url,
-      { cache: "no-store" },
-      CACHE_READ_TIMEOUT_MS,
-    );
-    if (!response.ok) return null;
-    const blob = await response.blob();
-    return blob.size > 0 ? blob : null;
-  } catch {
-    return null;
-  }
-};
 
 type PersistGeneratedAudioArgs = {
   articleId: Id<"articles">;
@@ -184,6 +125,7 @@ type PersistGeneratedAudioArgs = {
   text: string;
   metadata: TtsMetadata;
   expectedExistingLedgerAssetKey?: string;
+  expectedExistingStorageId?: Id<"_storage">;
 };
 
 const persistGeneratedAudioAttempt = async ({
@@ -195,6 +137,7 @@ const persistGeneratedAudioAttempt = async ({
   metadata,
   ledgerAssetKey,
   expectedExistingLedgerAssetKey,
+  expectedExistingStorageId,
 }: PersistGeneratedAudioArgs & { ledgerAssetKey?: string }): Promise<void> => {
   const uploadAttestation = await createAudioCacheUploadAttestation();
   const uploadUrl = (await fetchMutation(anyApi.audio.generateUploadUrl, {
@@ -221,7 +164,6 @@ const persistGeneratedAudioAttempt = async ({
 
   const ledgerArgs = ledgerAssetKey
     ? {
-        byteLength: blob.size,
         ledgerAssetKey,
         expectedExistingLedgerAssetKey,
         ledgerSource: "interactive_article" as const,
@@ -239,6 +181,8 @@ const persistGeneratedAudioAttempt = async ({
     voiceId: metadata.voiceId,
     promptVersion: metadata.promptVersion,
     durationSeconds: estimateAudioDurationSeconds(text),
+    byteLength: blob.size,
+    expectedExistingStorageId,
     ...ledgerArgs,
   };
   const saveAttestation = await createAudioCacheSaveAttestation(saveArgs);
@@ -278,6 +222,8 @@ export const POST = async (req: NextRequest) => {
       sectionKey?: unknown;
       sourceHash?: unknown;
       provider?: unknown;
+      voiceId?: unknown;
+      expectedTtsCacheKey?: unknown;
     } | null;
     if (
       !body ||
@@ -291,20 +237,17 @@ export const POST = async (req: NextRequest) => {
       );
     }
 
-    const requestedProvider = normalizeTtsProvider(
-      typeof body.provider === "string" ? body.provider : undefined,
-    );
-    if (!requestedProvider) {
+    const expectedMetadata = ARIA_TTS_METADATA;
+    // Older tabs sent a voice preference. Reject incompatible claims before
+    // touching the cache, even if the requested text is unchanged.
+    if (!matchesNarrationClaims(body)) {
       return NextResponse.json(
-        { error: "A supported TTS provider is required." },
-        { status: 400, headers: NO_STORE_HEADERS },
+        { error: new ArticleNarrationChangedError().message },
+        { status: 409, headers: NO_STORE_HEADERS },
       );
     }
 
-    const [article, session] = await Promise.all([
-      getCanonicalArticle(body.slug),
-      getSession(),
-    ]);
+    const article = await getCanonicalArticle(body.slug);
     if (!article) {
       return NextResponse.json(
         { error: "Article not found." },
@@ -324,14 +267,6 @@ export const POST = async (req: NextRequest) => {
       );
     }
 
-    const providerAccess = resolveTtsProviderAccess({
-      audience: session.userId ? "authenticated" : "public",
-      requestedProvider,
-      localMode: isLocalMode(),
-    });
-    const expectedMetadata = getTtsMetadata(
-      getTtsProfile(providerAccess.provider),
-    );
     const cacheArgs = article._id
       ? {
           articleId: article._id,
@@ -344,24 +279,46 @@ export const POST = async (req: NextRequest) => {
       : null;
 
     let expectedExistingLedgerAssetKey: string | undefined;
+    let expectedExistingStorageId: Id<"_storage"> | undefined;
     if (cacheArgs) {
+      const deadline = createRequestDeadline(
+        CACHE_READ_TIMEOUT_MS,
+        new TtsTimeoutError(),
+        req.signal,
+      );
       try {
         const readAttestation =
           await createAudioCacheReadAttestation(cacheArgs);
-        const cached = (await fetchMutation(
-          anyApi.audio.getAllSectionAudioForServer,
-          { ...cacheArgs, attestation: readAttestation },
-          session.convexToken ? { token: session.convexToken } : {},
-        )) as CachedSectionAudio;
+        const cached = await runWithAbortSignal(
+          deadline.signal,
+          () =>
+            fetchMutation(anyApi.audio.getAllSectionAudioForServer, {
+              ...cacheArgs,
+              attestation: readAttestation,
+            }) as Promise<CachedSectionAudio>,
+        );
+        expectedExistingStorageId = cached.storageIds?.[track.sectionKey];
         expectedExistingLedgerAssetKey =
           cached.ledgerAssetKeys?.[track.sectionKey];
-        const cachedResult = buildCachedTtsResult(
-          cached.urls[track.sectionKey],
-          cached.metadata[track.sectionKey],
-          expectedMetadata,
-        );
-        if (cachedResult) {
-          const cachedBlob = await fetchCachedAudioBlob(cachedResult.url);
+        const url = cached.urls[track.sectionKey];
+        if (
+          url &&
+          doesTtsMetadataMatch(
+            cached.metadata[track.sectionKey],
+            expectedMetadata,
+          )
+        ) {
+          const cachedBlob = await runWithAbortSignal(
+            deadline.signal,
+            async () =>
+              readStoredEdgeSectionAudio(
+                await fetch(url, {
+                  cache: "no-store",
+                  signal: deadline.signal,
+                }),
+                cached.byteLengths?.[track.sectionKey],
+              ),
+          );
           if (cachedBlob) {
             const cachedDurationSeconds = cached.durations?.[track.sectionKey];
             recordInteractiveCacheReadAfterResponse({
@@ -375,18 +332,22 @@ export const POST = async (req: NextRequest) => {
                   ? cachedDurationSeconds
                   : estimateAudioDurationSeconds(track.text),
             });
-            return audioResponse(
-              cachedBlob,
-              cachedResult.metadata,
-              providerAccess.fallbackReason,
-            );
+            return audioResponse(cachedBlob, expectedMetadata);
           }
         }
       } catch (error) {
+        if (req.signal.aborted) throw error;
         console.warn(
-          "[article-audio-cache] Failed to read canonical section audio:",
-          error,
+          "[article-audio-cache] Failed to read canonical section audio.",
         );
+        return NextResponse.json(
+          {
+            error: "Saved audio is temporarily unavailable. Please try again.",
+          },
+          { status: 503, headers: NO_STORE_HEADERS },
+        );
+      } finally {
+        deadline.dispose();
       }
       recordInteractiveCacheReadAfterResponse({
         provider: expectedMetadata.provider,
@@ -396,15 +357,37 @@ export const POST = async (req: NextRequest) => {
       });
     }
 
+    req.signal.throwIfAborted();
+    // Legacy guest tabs sent the same provider on passive hints and Play.
+    // They can read matching Aria clips, but only refreshed tabs may create one.
+    if (body.provider === "edge") {
+      throw new ArticleNarrationChangedError(
+        "Refresh the page to load new audio.",
+      );
+    }
+    if (!isLocalSpeechMode()) {
+      const limited = await enforceRouteQuota({
+        req,
+        scope: "article-section-audio",
+        label: "New section audio",
+        limit: 120,
+        windowMs: 10 * 60_000,
+        signal: req.signal,
+        timeoutMs: 5_000,
+      });
+      if (limited) return limited;
+    }
+
+    const apiBaseUrl = getRequestAudioGenerationBaseUrl(req.url);
     const generated = await generateTtsAudioWithMetadata(
-      { text: track.text, provider: providerAccess.provider },
-      {
-        apiBaseUrl: getRequestAudioGenerationBaseUrl(req.url),
-        headers: getForwardedTtsHeaders(req),
-      },
+      { text: track.text },
+      getTrustedTtsGenerationOptions(
+        apiBaseUrl,
+        "interactive_article",
+        req.signal,
+      ),
     );
-    const fallbackReason =
-      providerAccess.fallbackReason ?? generated.fallbackReason;
+    req.signal.throwIfAborted();
 
     if (article._id) {
       after(async () => {
@@ -417,19 +400,38 @@ export const POST = async (req: NextRequest) => {
             text: track.text,
             metadata: generated.metadata,
             expectedExistingLedgerAssetKey,
+            expectedExistingStorageId,
           });
         } catch (error) {
+          if (error instanceof DOMException && error.name === "AbortError")
+            return;
           console.warn(
-            "[article-audio-cache] Failed to persist canonical section audio:",
-            error,
+            "[article-audio-cache] Failed to persist canonical section audio.",
           );
         }
       });
     }
 
-    return audioResponse(generated.blob, generated.metadata, fallbackReason);
+    return audioResponse(generated.blob, generated.metadata);
   } catch (error) {
-    void error;
+    if (
+      req.signal.aborted ||
+      (error instanceof DOMException && error.name === "AbortError")
+    ) {
+      return new NextResponse(null, { status: 499 });
+    }
+    if (error instanceof ArticleNarrationChangedError) {
+      return NextResponse.json(
+        { error: error.message },
+        { status: 409, headers: NO_STORE_HEADERS },
+      );
+    }
+    if (error instanceof TtsTimeoutError) {
+      return NextResponse.json(
+        { error: error.message },
+        { status: 504, headers: NO_STORE_HEADERS },
+      );
+    }
     console.error("[/api/article/audio/section] request failed");
     return NextResponse.json(
       { error: "Article audio generation failed." },

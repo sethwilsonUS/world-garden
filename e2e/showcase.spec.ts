@@ -1,5 +1,6 @@
 import AxeBuilder from "@axe-core/playwright";
 import { expect, test, type Locator, type Page } from "@playwright/test";
+import { edgeSpeechSample } from "./support/edge-speech-sample";
 
 const tinyPng = Buffer.from(
   "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=",
@@ -850,6 +851,12 @@ test("default audio player controls stay inside a nested mobile surface", async 
     name: "Audio player for Why these topics are trending",
   });
   await expect(player).toBeVisible();
+  const briefing = page.getByRole("region", {
+    name: "Why these topics are trending",
+  });
+  await expect(briefing).toContainText("used OpenAI gpt-test to write");
+  await expect(briefing).toContainText("The voice is synthetic");
+  await expect(briefing).toContainText("not written by Wikipedia");
   const speed = player.getByRole("group", { name: "Playback speed" });
   await expect(speed).toContainText("1.75x");
 
@@ -1481,17 +1488,29 @@ test("Now playing can be minimized at double text size with the keyboard", async
   await mockArticleData(page);
   await mockMediaPlayback(page);
   await page.route("**/api/tts", (route) =>
-    route.fulfill({
-      contentType: "audio/mpeg",
-      path: "public/audio/curio-garden-listening-sample-edge-v1.mp3",
-    }),
+    route.fulfill(edgeSpeechSample),
   );
+  const speechRequests: string[] = [];
+  page.on("request", (request) => {
+    const { pathname } = new URL(request.url());
+    if (pathname === "/api/tts" || pathname === "/api/article/audio/section") {
+      speechRequests.push(pathname);
+    }
+  });
   await page.goto("/article/Ada_Lovelace");
   await page.addStyleTag({ content: "html { font-size: 200% !important; }" });
-  await page.getByRole("button", { name: "Listen to Recognition" }).click();
+  await page.getByRole("button", { name: /^Play all/ }).focus();
+  await page.keyboard.press("Tab");
+  const listen = page.getByRole("button", { name: "Listen to Recognition" });
+  await listen.focus();
+  await expect(listen).toBeFocused();
+  expect(speechRequests).toEqual([]);
+
+  await page.keyboard.press("Enter");
   const player = page.getByRole("region", { name: "Now playing" });
   const pause = player.getByRole("button", { name: "Pause Recognition" });
   await expect(pause).toBeVisible();
+  expect(speechRequests).toEqual(["/api/tts"]);
   const expandedHeight = (await player.boundingBox())!.height;
   const disclosure = player.getByRole("button", {
     name: "Player controls",
@@ -1563,10 +1582,7 @@ test("returning to a revised article keeps the playing revision and queue until 
   await mockArticleData(page);
   await mockMediaPlayback(page);
   await page.route("**/api/tts", (route) =>
-    route.fulfill({
-      contentType: "audio/mpeg",
-      path: "public/audio/curio-garden-listening-sample-edge-v1.mp3",
-    }),
+    route.fulfill(edgeSpeechSample),
   );
   await page.goto("/article/Ada_Lovelace");
   await page.getByRole("button", { name: /^Play all/ }).click();
@@ -1636,10 +1652,7 @@ test("article playback survives search, browsing another article, and returning 
   await mockArticleData(page);
   await mockMediaPlayback(page);
   await page.route("**/api/tts", (route) =>
-    route.fulfill({
-      contentType: "audio/mpeg",
-      path: "public/audio/curio-garden-listening-sample-edge-v1.mp3",
-    }),
+    route.fulfill(edgeSpeechSample),
   );
   const otherTitle = "Analytical engine";
   await page.route("**/api/local-wikipedia", (route) => {
@@ -1762,10 +1775,7 @@ test("Play all advances away from the article and keeps reading shortcuts out of
   await mockArticleData(page);
   await mockMediaPlayback(page);
   await page.route("**/api/tts", (route) =>
-    route.fulfill({
-      contentType: "audio/mpeg",
-      path: "public/audio/curio-garden-listening-sample-edge-v1.mp3",
-    }),
+    route.fulfill(edgeSpeechSample),
   );
   await page.goto("/article/Ada_Lovelace");
   await page.getByRole("button", { name: /^Play all/ }).click();
@@ -1810,16 +1820,300 @@ test("Play all advances away from the article and keeps reading shortcuts out of
   await expect(page.getByRole("main")).toBeFocused();
 });
 
+// Desktop WebKit on macOS uses Option+Tab to include buttons.
+const nextControlKey = (browserName: string) =>
+  browserName === "webkit" && process.platform === "darwin" ? "Alt+Tab" : "Tab";
+
+const expectFocusAbovePlayer = async (control: Locator) => {
+  await expect(control).toBeFocused();
+  await expect
+    .poll(() =>
+      control.evaluate((button) => {
+        const box = button.getBoundingClientRect();
+        const bar = document.querySelector("[data-now-playing-bar]")!;
+        const header = document.querySelector('[role="banner"]')!;
+        const middle = box.left + box.width / 2;
+        return {
+          abovePlayer: box.bottom <= bar.getBoundingClientRect().top,
+          belowHeader: box.top >= header.getBoundingClientRect().bottom,
+          uncovered: [box.top + 3, box.top + box.height / 2, box.bottom - 3]
+            .every((y) => button.contains(document.elementFromPoint(middle, y))),
+        };
+      }),
+    )
+    .toEqual({ abovePlayer: true, belowHeader: true, uncovered: true });
+};
+
+for (const { width, height, textSize } of [
+  { width: 320, height: 568, textSize: 150 },
+  { width: 568, height: 320, textSize: 100 },
+  { width: 1280, height: 720, textSize: 100 },
+]) {
+  test(`keeps a focused section Listen button above Now playing at ${width}×${height}`, async ({
+    page,
+  }) => {
+    await page.setViewportSize({ width, height });
+    await page.emulateMedia({ reducedMotion: "reduce" });
+    await mockArticleData(page);
+    await mockMediaPlayback(page);
+    const ready = Promise.withResolvers<void>();
+    await page.route("**/api/tts", async (route) => {
+      await ready.promise;
+      await route.fulfill(edgeSpeechSample);
+    });
+    await page.goto("/article/Ada_Lovelace");
+    await page.addStyleTag({
+      content: `html { font-size: ${textSize}% !important; }`,
+    });
+    const listen = page.getByRole("button", { name: "Listen to Early life" });
+    await expect(listen).toBeEnabled();
+    await listen.focus();
+    await listen.evaluate((button) => {
+      const bottom = button.getBoundingClientRect().bottom;
+      window.scrollBy(0, bottom - innerHeight + 26);
+    });
+    await expect(listen).toBeFocused();
+    await page.keyboard.press("Enter");
+    const player = page.getByRole("region", { name: "Now playing" });
+    await expect(player).toBeVisible();
+    await expectFocusAbovePlayer(
+      page.getByRole("button", { name: "Generating audio for Early life" }),
+    );
+    ready.resolve();
+    await expect(
+      player.getByRole("button", { name: "Pause Early life" }),
+    ).toBeVisible();
+    await expectFocusAbovePlayer(listen);
+  });
+}
+
+for (const { width, height, textSize } of [
+  { width: 320, height: 568, textSize: 100 },
+  { width: 568, height: 320, textSize: 100 },
+  { width: 667, height: 375, textSize: 100 },
+  { width: 320, height: 568, textSize: 150 },
+  { width: 1280, height: 720, textSize: 200 },
+]) {
+  test(`keeps article Retry and Skip above Now playing at ${width}×${height} with ${textSize}% text`, async ({
+    browserName,
+    page,
+  }) => {
+    const nextControl = nextControlKey(browserName);
+    await page.setViewportSize({ width, height });
+    await page.emulateMedia({ colorScheme: "dark", reducedMotion: "reduce" });
+    await mockArticleData(page);
+    await mockMediaPlayback(page);
+    let retryReady = false;
+    await page.route("**/api/tts", (route) => {
+      const { text } = route.request().postDataJSON();
+      if (retryReady && text.startsWith("Ada Lovelace")) {
+        return route.fulfill(edgeSpeechSample);
+      }
+      return route.fulfill({
+        status: 503,
+        json: { error: "Please try audio again in one minute." },
+      });
+    });
+    await page.goto("/article/Ada_Lovelace");
+    const controls = page.locator("[data-article-listening-controls]");
+    const playAll = controls.getByRole("button", { name: /^Play all/ });
+    await expect(playAll).toBeVisible();
+    await page
+      .getByRole("button", { name: "Dismiss local mode notice" })
+      .click();
+    if (textSize !== 100) {
+      await page.addStyleTag({
+        content: `html { font-size: ${textSize}% !important; }`,
+      });
+    }
+    const expectClearFocus = (name: string) =>
+      expectFocusAbovePlayer(
+        controls.getByRole("button", { name, exact: true }),
+      );
+
+    await playAll.press("Enter");
+    await expectClearFocus("Retry Summary");
+    await page.emulateMedia({ forcedColors: "active", reducedMotion: "reduce" });
+    retryReady = true;
+    await page.keyboard.press("Space");
+    await expectClearFocus("Pause playing all sections");
+    await page.locator("audio").dispatchEvent("ended");
+    await expectClearFocus("Retry Early life");
+    await page.keyboard.press(nextControl);
+    await expectClearFocus("Skip Early life");
+    await page.keyboard.press("Enter");
+    await expectClearFocus("Retry Recognition");
+    await page.keyboard.press(nextControl);
+    await page.keyboard.press(nextControl);
+    await expectClearFocus("Stop playing all sections");
+    await page.keyboard.press("Space");
+    await expect(playAll).toBeFocused();
+    await expect(page.locator("[data-now-playing-bar]")).toHaveCount(0);
+  });
+}
+
+test("Play all pauses for keyboard Retry or Skip without moving reading progress past a failure", async ({
+  browserName,
+  page,
+}) => {
+  const nextControl = nextControlKey(browserName);
+  await mockArticleData(page);
+  await mockMediaPlayback(page);
+  let summaryReady = false;
+  await page.route("**/api/tts", (route) => {
+    const { text } = route.request().postDataJSON();
+    if (summaryReady && text.startsWith("Ada Lovelace")) {
+      return route.fulfill(edgeSpeechSample);
+    }
+    return route.fulfill({
+      status: 503,
+      json: { error: "Audio unavailable." },
+    });
+  });
+  await page.goto("/article/Ada_Lovelace");
+  const controls = page.locator("[data-article-listening-controls]");
+  const player = page.getByRole("region", { name: "Now playing" });
+  const failure = page
+    .locator(
+      '[aria-live="assertive"], [aria-live="polite"], [role="alert"], [role="status"]',
+    )
+    .filter({ hasText: "Audio unavailable." });
+  const savedSection = () =>
+    page.evaluate(() => {
+      const history: { slug: string; lastSectionKey?: string }[] = JSON.parse(
+        localStorage.getItem("curio-garden-history") ?? "[]",
+      );
+      return history.find((entry) => entry.slug === "Ada_Lovelace")
+        ?.lastSectionKey;
+    });
+
+  const playAll = controls.getByRole("button", { name: /^Play all/ });
+  await expect(playAll).toBeVisible();
+  // Orca needs a live section already in the document before the first failure.
+  const announcements = await page.evaluateHandle(() => {
+    const messages: string[] = [];
+    const observer = new MutationObserver((changes) => {
+      for (const { target } of changes) {
+        const message = target.textContent;
+        if (message?.startsWith("Play all paused at ")) messages.push(message);
+      }
+    });
+    for (const region of document.querySelectorAll(
+      'div[aria-live="assertive"][aria-atomic="true"]',
+    )) {
+      observer.observe(region, {
+        childList: true,
+        characterData: true,
+        subtree: true,
+      });
+    }
+    return { messages, observer };
+  });
+  const messageCount = () =>
+    announcements.evaluate(({ messages }) => messages.length);
+  await playAll.press("Enter");
+  await expect(failure).toHaveCount(1);
+  await expect(failure).toContainText("Play all paused at Summary.");
+  expect(await messageCount()).toBe(1);
+  await expect(
+    page.locator('[id^="toc-listen-"] [aria-live="polite"]'),
+  ).toHaveCount(0);
+  const retry = controls.getByRole("button", { name: "Retry Summary" });
+  await expect(retry).toBeFocused();
+  await page.keyboard.press("Enter");
+  await expect.poll(messageCount).toBe(2);
+  await expect(retry).toBeFocused();
+  expect(await savedSection()).toBeUndefined();
+  summaryReady = true;
+  await page.keyboard.press("Space");
+  await expect(
+    controls.getByRole("button", { name: /^Pause playing all/ }),
+  ).toBeFocused();
+  await expect(failure).toHaveCount(0);
+  expect(await savedSection()).toBe("summary");
+
+  await page.locator("audio").dispatchEvent("ended");
+  await expect(failure).toHaveCount(1);
+  await expect(failure).toContainText("Play all paused at Early life.");
+  expect(await messageCount()).toBe(3);
+  await expect(
+    controls.getByRole("button", { name: "Retry Early life" }),
+  ).toBeFocused();
+  await page.keyboard.press(nextControl);
+  await expect(
+    controls.getByRole("button", { name: "Skip Early life" }),
+  ).toBeFocused();
+  await page.keyboard.press("Enter");
+  await expect(failure).toContainText("Play all paused at Recognition.");
+  expect(await messageCount()).toBe(4);
+  await expect(
+    controls.getByRole("button", { name: "Retry Recognition" }),
+  ).toBeFocused();
+  expect(await savedSection()).toBe("summary");
+
+  await player.getByRole("button", { name: "Retry Recognition" }).focus();
+  await page.keyboard.press(nextControl);
+  await expect(
+    player.getByRole("button", { name: "Skip Recognition" }),
+  ).toBeFocused();
+  await page.keyboard.press("Space");
+  await expect(player).toHaveCount(0);
+  await expect(failure).toHaveCount(0);
+  await expect(playAll).toBeFocused();
+  expect(await savedSection()).toBe("summary");
+  expect(await messageCount()).toBe(4);
+  await announcements.evaluate(({ observer }) => observer.disconnect());
+  await announcements.dispose();
+});
+
+test("Play all hands focus to Retry and restores the position after a media error", async ({
+  page,
+}) => {
+  await mockArticleData(page);
+  await page.route("**/api/tts", (route) =>
+    route.fulfill(edgeSpeechSample),
+  );
+  await page.goto("/article/Ada_Lovelace");
+  await page.getByRole("button", { name: /^Play all/ }).press("Enter");
+  const player = page.getByRole("region", { name: "Now playing" });
+  const pause = player.getByRole("button", { name: "Pause Summary" });
+  await expect(pause).toBeVisible();
+  const slider = player.getByRole("slider");
+  await slider.focus();
+  const audio = page.locator("audio");
+  await audio.evaluate((element: HTMLAudioElement) => {
+    element.currentTime = 4;
+    element.dispatchEvent(new Event("error"));
+  });
+  const retry = player.getByRole("button", { name: "Retry Summary" });
+  await expect(retry).toBeFocused();
+  await expect(
+    player.getByRole("paragraph").filter({ hasText: "Audio playback failed." }),
+  ).toBeVisible();
+  await expect(slider).toHaveAttribute("aria-valuetext", /^0:04 of /);
+  await page.keyboard.press("Enter");
+  await expect(pause).toBeFocused();
+  expect(
+    await audio.evaluate((element: HTMLAudioElement) => element.currentTime),
+  ).toBeGreaterThanOrEqual(4);
+
+  await audio.dispatchEvent("error");
+  await player.getByRole("button", { name: "Skip Summary" }).press("Enter");
+  await expect(
+    player.getByRole("button", { name: "Pause Early life" }),
+  ).toBeFocused();
+  expect(
+    await audio.evaluate((element: HTMLAudioElement) => element.currentTime),
+  ).toBeLessThan(4);
+});
+
 test("Now playing steps between single sections and says where the listener is", async ({
   page,
 }) => {
   await mockArticleData(page);
   await mockMediaPlayback(page);
   await page.route("**/api/tts", (route) =>
-    route.fulfill({
-      contentType: "audio/mpeg",
-      path: "public/audio/curio-garden-listening-sample-edge-v1.mp3",
-    }),
+    route.fulfill(edgeSpeechSample),
   );
   await page.goto("/article/Ada_Lovelace");
   await page.getByRole("button", { name: "Listen to Early life" }).click();
@@ -1866,10 +2160,7 @@ test("speed stays in step with what plays as sections change, and turtle and rab
   await mockArticleData(page);
   await mockMediaPlayback(page);
   await page.route("**/api/tts", (route) =>
-    route.fulfill({
-      contentType: "audio/mpeg",
-      path: "public/audio/curio-garden-listening-sample-edge-v1.mp3",
-    }),
+    route.fulfill(edgeSpeechSample),
   );
   await page.goto("/article/Ada_Lovelace");
   await page.getByRole("button", { name: "Listen to Early life" }).click();
@@ -2193,10 +2484,7 @@ test("the home sample pauses Play all and resuming preserves the section, time, 
   await mockHomeData(page);
   await mockMediaPlayback(page);
   await page.route("**/api/tts", (route) =>
-    route.fulfill({
-      contentType: "audio/mpeg",
-      path: "public/audio/curio-garden-listening-sample-edge-v1.mp3",
-    }),
+    route.fulfill(edgeSpeechSample),
   );
   await page.goto("/article/Ada_Lovelace");
   await page.getByRole("button", { name: /^Play all/ }).click();

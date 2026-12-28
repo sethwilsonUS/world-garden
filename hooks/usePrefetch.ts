@@ -1,7 +1,7 @@
 import { useCallback, useContext } from "react";
+import { useConvex } from "convex/react";
 import { DataContext } from "@/lib/data-context";
 import { warmSummaryAudio, warmArticleImage } from "@/lib/audio-prefetch";
-import { useTtsProfile } from "@/lib/tts-audience";
 
 /**
  * Returns a stable callback that pre-fetches summary audio and the hero
@@ -10,16 +10,16 @@ import { useTtsProfile } from "@/lib/tts-audience";
  */
 export const usePrefetch = () => {
   const data = useContext(DataContext);
+  const convex = useConvex();
   const fetchArticle = data?.fetchArticle;
-  const ttsProfile = useTtsProfile();
 
   return useCallback(
     (title: string) => {
       if (!fetchArticle) return;
       const slug = title.replace(/ /g, "_");
-      warmSummaryAudio(slug, fetchArticle, ttsProfile);
+      void warmSummaryAudio(slug, fetchArticle, convex);
       warmArticleImage(slug, fetchArticle);
     },
-    [fetchArticle, ttsProfile],
+    [convex, fetchArticle],
   );
 };

@@ -20,6 +20,7 @@ export type PublicAudioWriteOperation =
   | "claim-job"
   | "finalize-job"
   | "generate-upload-url"
+  | "refresh-artwork"
   | "save-record"
   | "save-show-asset"
   | "upsert-job";

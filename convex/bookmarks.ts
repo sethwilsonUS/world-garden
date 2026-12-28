@@ -40,10 +40,14 @@ const toPublicBookmarkEntry = (entry: BookmarkDoc): BookmarkEntry => {
 
 export const getAuthenticatedViewerTokenIdentifier = async (
   ctx: ViewerAuthCtx,
+  expectedUserId?: string,
 ): Promise<string> => {
   const identity = await ctx.auth.getUserIdentity();
 
-  if (!identity) {
+  if (
+    !identity ||
+    (expectedUserId !== undefined && identity.subject !== expectedUserId)
+  ) {
     throw new Error("Unauthorized");
   }
 
