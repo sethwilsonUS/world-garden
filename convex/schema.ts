@@ -293,6 +293,7 @@ export default defineSchema({
     sectionCount: v.optional(v.number()),
     narrationHash: v.optional(v.string()),
     requestedTtsMetadata: v.optional(ttsMetadata),
+    // Historical retry accounting. New attempts only reserve an active slot.
     generationRetryCount: v.optional(v.number()),
     completedSectionCount: v.optional(v.number()),
     storageId: v.optional(v.id("_storage")),
@@ -306,11 +307,15 @@ export default defineSchema({
     ttsNormVersion: v.optional(v.string()),
     audioVariants: v.optional(v.array(ttsAudioVariant)),
     lastError: v.optional(v.string()),
+    recoveryWorkerId: v.optional(v.id("_scheduled_functions")),
     leaseOwner: v.optional(v.string()),
     leaseExpiresAt: v.optional(v.number()),
     createdAt: v.number(),
     updatedAt: v.number(),
   })
+    .index("by_storageId", ["storageId"])
+    .index("by_recovery", ["status", "removedAt", "leaseExpiresAt"])
+    .index("by_viewer_queue", ["viewerTokenIdentifier", "removedAt", "status"])
     .index("by_viewerTokenIdentifier", ["viewerTokenIdentifier"])
     .index("by_viewerTokenIdentifier_articleId", [
       "viewerTokenIdentifier",
@@ -342,6 +347,7 @@ export default defineSchema({
     byteLength: v.optional(v.number()),
     ledgerAssetKey: v.optional(v.string()),
   })
+    .index("by_storageId", ["storageId"])
     .index("by_article_section", ["articleId", "sectionKey"])
     .index("by_article_section_tts", [
       "articleId",
@@ -1178,21 +1184,47 @@ export default defineSchema({
     // Optional only for legacy rows. Read authorization never treats a
     // missing or unknown value as public Edge audio.
     ttsProvider: v.optional(v.string()),
+    // Older exports predate explicit access. Resolve those conservatively on read.
+    access: v.optional(v.union(v.literal("guest"), v.literal("owner"))),
     ownerTokenIdentifier: v.optional(v.string()),
     queueKey: v.optional(v.string()),
     leaseOwner: v.optional(v.string()),
     leaseExpiresAt: v.optional(v.number()),
+    recoveryWorkerId: v.optional(v.id("_scheduled_functions")),
     lastError: v.optional(v.string()),
     dismissedAt: v.optional(v.number()),
     createdAt: v.number(),
     updatedAt: v.number(),
   })
+    .index("by_storageId", ["storageId"])
+    .index("by_recovery", ["status", "dismissedAt", "leaseExpiresAt"])
     .index("by_clientId", ["clientId"])
     .index("by_clientId_updatedAt", ["clientId", "updatedAt"])
     .index("by_articleId", ["articleId"])
     .index("by_clientId_articleId", ["clientId", "articleId"])
     .index("by_ownerTokenIdentifier", ["ownerTokenIdentifier"])
-    .index("by_queueKey_status", ["queueKey", "status", "createdAt"]),
+    .index("by_ownerTokenIdentifier_articleId", [
+      "ownerTokenIdentifier",
+      "articleId",
+    ])
+    .index("by_ownerTokenIdentifier_updatedAt", [
+      "ownerTokenIdentifier",
+      "updatedAt",
+    ])
+    .index("by_queueKey_status", ["queueKey", "status", "createdAt"])
+    .index("by_owner_queue", [
+      "ownerTokenIdentifier",
+      "dismissedAt",
+      "status",
+      "createdAt",
+    ])
+    .index("by_guest_queue", [
+      "clientId",
+      "ownerTokenIdentifier",
+      "dismissedAt",
+      "status",
+      "createdAt",
+    ]),
 
   viewerArticleListenProgress: defineTable({
     viewerTokenIdentifier: v.string(),
@@ -1287,6 +1319,8 @@ export default defineSchema({
     viewerTokenIdentifier: v.string(),
     storageId: v.id("_storage"),
     kind: accountOwnedStorageKind,
+    // A stale worker must never discard a new upload for the same episode.
+    playlistLeaseOwner: v.optional(v.string()),
     parentId: v.string(),
     createdAt: v.number(),
     updatedAt: v.number(),

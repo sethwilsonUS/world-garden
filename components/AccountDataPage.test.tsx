@@ -129,6 +129,7 @@ describe("AccountDataPage", () => {
     expect(markup.toLowerCase()).toContain(
       "treat the downloaded file as private",
     );
+    expect(markup).toContain("records from former daily audio limits");
     expect(markup).toContain("metadata, not the generated audio files");
     expect(markup).toContain("Device-local history and preferences");
     expect(markup).toContain(

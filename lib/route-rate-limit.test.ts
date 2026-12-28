@@ -112,12 +112,11 @@ describe("enforceRouteQuota", () => {
     expect(response?.headers.get("Cache-Control")).toBe("no-store");
     expect(response?.headers.get("Retry-After")).toBe("60");
     await expect(response?.json()).resolves.toEqual({
-      error: "Test route is temporarily unavailable. Try again later.",
+      error: "Test route is temporarily unavailable. Try again in 60 seconds.",
     });
     expect(fetchMutation).not.toHaveBeenCalled();
     expect(consoleError).toHaveBeenCalledWith(
       "[route-quota] test-route quota check failed",
-      expect.any(Error),
     );
   });
 });

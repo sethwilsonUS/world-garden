@@ -404,10 +404,10 @@ export const AccessibleLayout = ({
               .
             </p>
             <p className="mt-1">
-              Audio uses synthetic speech from Edge TTS and OpenAI. Curio Garden
-              is an independent project and is not endorsed by or affiliated
-              with the Wikimedia Foundation. Wikipedia is a trademark of the
-              Wikimedia Foundation.
+              Microsoft Edge TTS provides the synthetic voice for new audio.
+              OpenAI helps write Trending briefs. Curio Garden is an independent
+              project and is not endorsed by or affiliated with the Wikimedia
+              Foundation. Wikipedia is a trademark of the Wikimedia Foundation.
             </p>
             <p className="mt-3 font-display italic">Tended with care.</p>
           </div>

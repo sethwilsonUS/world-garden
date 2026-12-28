@@ -67,9 +67,9 @@ const createCleanupCtx = (records: StoredRouteQuota[]) => {
 
 describe("route quota attestation boundary", () => {
   const parameters = {
-    key: "route-quota:tts-openai-public-daily:client-hash",
-    limit: 800,
-    windowMs: 86_400_000,
+    key: "route-quota:article-section-audio:client-hash",
+    limit: 120,
+    windowMs: 600_000,
   };
   const secret = "shared-test-secret";
 
@@ -139,7 +139,7 @@ describe("route quota attestation boundary", () => {
     ).toBe("feedback-secret");
     expect(
       getRouteQuotaAttestationSecret(
-        "route-quota:tts-openai-public-daily:opaque-key",
+        "route-quota:article-section-audio:opaque-key",
         environment,
       ),
     ).toBe("tts-secret");
@@ -172,6 +172,26 @@ describe("cleanupExpiredRouteQuotasForCtx", () => {
     ).resolves.toEqual({ deleted: 2 });
 
     expect(getRecords()).toEqual([quota("active", 10_001)]);
+  });
+
+  it("expires historical account and public speech limits alongside current burst windows", async () => {
+    const keys = [
+      "article-audio-export:openai:daily:issuer|reader",
+      "personal-playlist:openai:daily:issuer|reader",
+      "route-quota:tts-openai-public-daily:client-hash",
+      "route-quota:tts-openai-public-burst:client-hash",
+      "route-quota:article-section-audio:client-hash",
+    ];
+    const records = keys.map((key, index) => ({
+      ...quota(String(index), 10_000 + index),
+      key,
+    }));
+    const { ctx, getRecords } = createCleanupCtx(records);
+
+    await cleanupExpiredRouteQuotasForCtx(ctx, { now: 10_000, limit: 100 });
+    expect(getRecords()).toEqual(records.slice(1));
+    await cleanupExpiredRouteQuotasForCtx(ctx, { now: 10_003, limit: 100 });
+    expect(getRecords()).toEqual([records[4]]);
   });
 
   it("bounds each cleanup pass and removes the oldest expirations first", async () => {

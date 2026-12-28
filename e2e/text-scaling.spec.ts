@@ -1,5 +1,6 @@
 import AxeBuilder from "@axe-core/playwright";
 import { expect, test, type BrowserContext, type Page } from "@playwright/test";
+import { edgeSpeechSample } from "./support/edge-speech-sample";
 import {
   ARTICLE_CONTEXT_EXTRACTOR_VERSION,
   ARTICLE_CONTEXT_SCHEMA_VERSION,
@@ -281,10 +282,7 @@ test("article section titles and Listen targets reflow at maximum text size", as
   expect(listenBox.height).toBeGreaterThanOrEqual(44);
 
   await page.route("**/api/tts", (route) =>
-    route.fulfill({
-      contentType: "audio/mpeg",
-      path: "public/audio/curio-garden-listening-sample-edge-v1.mp3",
-    }),
+    route.fulfill(edgeSpeechSample),
   );
   await page.getByRole("button", { name: /^Play all/ }).click();
   const skip = page.getByRole("button", { name: "Skip section", exact: true });

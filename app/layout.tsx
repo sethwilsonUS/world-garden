@@ -6,11 +6,6 @@ import {
 } from "next/font/google";
 import { Analytics } from "@vercel/analytics/next";
 import { SpeedInsights } from "@vercel/speed-insights/next";
-import {
-  getActiveTtsProfile,
-  getTtsMetadata,
-  serializeTtsMetadataForInlineScript,
-} from "@/lib/tts-profile";
 import "./globals.css";
 
 const fraunces = Fraunces({
@@ -134,10 +129,6 @@ const themeToggleCss = `
 .theme-switch-to-light, .light .theme-switch-to-dark { display: inline-flex; }
 `;
 
-const activeTtsMetadataScript = `window.__CURIO_ACTIVE_TTS_METADATA__=${serializeTtsMetadataForInlineScript(
-  getTtsMetadata(getActiveTtsProfile()),
-)};`;
-
 export default function RootLayout({
   children,
 }: Readonly<{
@@ -148,7 +139,6 @@ export default function RootLayout({
       <head>
         <meta name="text-scale" content="scale" />
         <script dangerouslySetInnerHTML={{ __html: osTextScaleInitScript }} />
-        <script dangerouslySetInnerHTML={{ __html: activeTtsMetadataScript }} />
         <script dangerouslySetInnerHTML={{ __html: themeInitScript }} />
         <style dangerouslySetInnerHTML={{ __html: themeToggleCss }} />
         <link

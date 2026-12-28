@@ -1,6 +1,10 @@
 "use client";
 
 import { useEffect, useId, useRef, useState } from "react";
+import {
+  PLAYLIST_FEED_FAILURES,
+  playlistErrorMessage,
+} from "@/lib/personal-playlist-messages";
 import { PodcastFeedActions } from "@/components/PodcastFeedActions";
 
 type PrivateFeedStatus = "not_created" | "active" | "revoked";
@@ -10,8 +14,8 @@ type PrivateFeedAccessControlsProps = {
   feedStatus: PrivateFeedStatus;
   feedUrl: string | null;
   isUpdating: boolean;
-  onRotate: () => Promise<void>;
-  onRevoke: () => Promise<void>;
+  onRotate: () => Promise<boolean>;
+  onRevoke: () => Promise<boolean>;
 };
 
 const statusContent: Record<
@@ -45,7 +49,6 @@ const confirmationContent: Record<
     description: string;
     confirmLabel: string;
     pendingLabel: string;
-    failureMessage: string;
   }
 > = {
   rotate: {
@@ -54,7 +57,6 @@ const confirmationContent: Record<
       "The old subscription stops working when the URL is replaced. Audio that a podcast app already downloaded or cached remains there.",
     confirmLabel: "Yes, replace URL",
     pendingLabel: "Replacing URL…",
-    failureMessage: "The private feed URL could not be replaced. Try again.",
   },
   revoke: {
     title: "Turn off this private feed?",
@@ -62,7 +64,6 @@ const confirmationContent: Record<
       "Your playlist remains in Curio Garden. The feed URL stops working, but downloaded, cached, or previously accessed copies cannot be recalled.",
     confirmLabel: "Yes, turn off feed",
     pendingLabel: "Turning off feed…",
-    failureMessage: "The private feed could not be turned off. Try again.",
   },
 };
 
@@ -124,8 +125,10 @@ export const PrivateFeedAccessControls = ({
     setIsSubmitting(true);
     try {
       await onRotate();
-    } catch {
-      setErrorMessage("The private feed URL could not be created. Try again.");
+    } catch (error) {
+      setErrorMessage(
+        playlistErrorMessage(error, PLAYLIST_FEED_FAILURES.create),
+      );
     } finally {
       setIsSubmitting(false);
     }
@@ -138,14 +141,16 @@ export const PrivateFeedAccessControls = ({
     setIsSubmitting(true);
 
     try {
-      if (currentConfirmation === "rotate") {
-        await onRotate();
-      } else {
-        await onRevoke();
-      }
-      closeConfirmation();
-    } catch {
-      setErrorMessage(confirmationContent[currentConfirmation].failureMessage);
+      const succeeded =
+        currentConfirmation === "rotate" ? await onRotate() : await onRevoke();
+      if (succeeded) closeConfirmation();
+    } catch (error) {
+      setErrorMessage(
+        playlistErrorMessage(
+          error,
+          PLAYLIST_FEED_FAILURES[currentConfirmation],
+        ),
+      );
     } finally {
       setIsSubmitting(false);
     }
@@ -154,6 +159,7 @@ export const PrivateFeedAccessControls = ({
   return (
     <section
       ref={rootRef}
+      data-private-feed-controls
       tabIndex={-1}
       aria-busy={isBusy}
       aria-labelledby={`${disclosureId}-heading`}

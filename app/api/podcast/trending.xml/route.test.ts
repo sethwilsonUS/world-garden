@@ -47,8 +47,12 @@ describe("GET /api/podcast/trending.xml", () => {
     expect(xml).toContain('xmlns:content="http://purl.org/rss/1.0/modules/content/"');
     expect(xml).toContain("<itunes:block>yes</itunes:block>");
     expect(xml).toContain('purpose="ai-disclosure"');
-    expect(xml).toContain("generated this briefing with OpenAI");
-    expect(xml).toContain("This podcast contains daily briefings generated with OpenAI");
+    const [channel, episode] = xml.split("<item>");
+    expect(channel).toContain("uses OpenAI to write");
+    expect(channel).toContain("synthetic voice");
+    expect(episode).toContain("used OpenAI to write this briefing");
+    expect(episode).toContain("The voice is synthetic");
+    expect(xml).not.toMatch(/Marin|Aria|Edge TTS/);
     expect(xml).toContain("Episodes were not written by Wikipedia");
     expect(xml.match(/purpose="ai-content">true/g)).toHaveLength(2);
     expect(xml).toContain("<url>https://cdn.example.com/trending-show.png</url>");

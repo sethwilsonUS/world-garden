@@ -68,10 +68,14 @@ describe("podcast provenance descriptions", () => {
     expect(description).toContain("not endorsed by or affiliated");
   });
 
-  it("labels trending briefings as AI-generated Curio Garden material", () => {
+  it("distinguishes OpenAI writing from synthetic speech across Trending voices", () => {
     const description = getTrendingEpisodeDescription("Today in context.");
 
-    expect(description).toContain("generated this briefing with OpenAI");
+    expect(description).toContain("used OpenAI to write this briefing");
+    expect(description).toContain("The voice is synthetic");
+    expect(description).toContain("not written by Wikipedia");
+    expect(description).toContain("not endorsed by or affiliated with the Wikimedia Foundation");
+    expect(description).not.toMatch(/Marin|Aria|Edge TTS/);
     expect(description).toContain("may contain errors");
   });
 });

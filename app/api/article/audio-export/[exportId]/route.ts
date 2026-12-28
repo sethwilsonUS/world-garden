@@ -1,30 +1,16 @@
-import { anyApi } from "convex/server";
 import { fetchMutation, fetchQuery } from "convex/nextjs";
 import { auth } from "@clerk/nextjs/server";
 import { NextRequest, NextResponse } from "next/server";
-import type { Id } from "@/convex/_generated/dataModel";
+import { api } from "@/convex/_generated/api";
 import { createArticleAudioExportReadAttestation } from "@/lib/article-audio-export-attestation";
 import {
   createPodcastAttachmentResponse,
   createPodcastInlineResponse,
   isPodcastDownloadRequest,
-  PODCAST_MEDIA_CACHE_CONTROL,
 } from "@/lib/podcast-media-response";
 
-type ArticleAudioExport = {
-  _id: Id<"articleAudioExports">;
-  title: string;
-  status: string;
-  ttsProvider: "edge" | "openai";
-  audioUrl: string | null;
-};
-
-type ArticleAudioExportIdentity = {
-  exportId: Id<"articleAudioExports">;
-  ttsCacheKey: string;
-  ttsProvider: "edge" | "openai";
-};
-
+const GUEST_MEDIA_CACHE_CONTROL =
+  "public, max-age=300, s-maxage=300, stale-while-revalidate=900";
 const PRIVATE_MEDIA_CACHE_CONTROL = "private, no-store";
 
 const notFoundResponse = () =>
@@ -33,20 +19,18 @@ const notFoundResponse = () =>
     { status: 404, headers: { "Cache-Control": "no-store" } },
   );
 
-const getConvexAuthOptions = async (): Promise<
-  { token: string } | Record<string, never>
-> => {
+const getExportViewer = async () => {
   try {
     const session = await auth();
-    if (!session.userId) return {};
+    if (!session.userId) return null;
     const token = await session.getToken({ template: "convex" });
-    return token ? { token } : {};
+    return token ? { userId: session.userId, token } : null;
   } catch (error) {
     console.warn(
       "[article-audio-export] Convex auth token unavailable",
-      error instanceof Error ? error.message : "Unknown authentication error",
+      error instanceof Error ? error.name : "Unknown authentication error",
     );
-    return {};
+    return null;
   }
 };
 
@@ -57,66 +41,64 @@ export const GET = async (
   const { exportId } = await params;
 
   try {
-    const convexAuthOptions = await getConvexAuthOptions();
-    const storedIdentity = (await fetchQuery(
-      anyApi.articleExports.getArticleAudioExportDownloadIdentity,
-      {
-        exportId,
-      },
+    const viewer = await getExportViewer();
+    const convexAuthOptions = viewer ? { token: viewer.token } : {};
+    const storedIdentity = await fetchQuery(
+      api.articleExports.getArticleAudioExportDownloadIdentity,
+      { exportId },
       convexAuthOptions,
-    )) as ArticleAudioExportIdentity | null;
-    if (!storedIdentity) {
+    );
+    if (!storedIdentity || storedIdentity.exportId !== exportId) {
       return notFoundResponse();
     }
 
-    let articleExport: ArticleAudioExport | null;
-    if (storedIdentity.ttsProvider === "edge") {
-      articleExport = (await fetchQuery(
-        anyApi.articleExports.getArticleAudioExportById,
-        {
-          exportId: storedIdentity.exportId,
-          ttsCacheKey: storedIdentity.ttsCacheKey,
-        },
+    const read = {
+      exportId: storedIdentity.exportId,
+      ttsCacheKey: storedIdentity.ttsCacheKey,
+    };
+    let articleExport;
+    if (storedIdentity.access === "guest") {
+      articleExport = await fetchQuery(
+        api.articleExports.getArticleAudioExportById,
+        read,
         convexAuthOptions,
-      )) as ArticleAudioExport | null;
+      );
     } else if (
-      storedIdentity.ttsProvider === "openai" &&
-      "token" in convexAuthOptions
+      storedIdentity.access === "owner" &&
+      viewer &&
+      storedIdentity.ownerUserId === viewer.userId
     ) {
-      const attestation = await createArticleAudioExportReadAttestation({
-        exportId: storedIdentity.exportId,
-        ttsCacheKey: storedIdentity.ttsCacheKey,
-      });
-      articleExport = (await fetchMutation(
-        anyApi.articleExports.getArticleAudioExportForServer,
-        {
-          exportId: storedIdentity.exportId,
-          ttsCacheKey: storedIdentity.ttsCacheKey,
-          attestation,
-        },
+      const attestation = await createArticleAudioExportReadAttestation(read);
+      articleExport = await fetchMutation(
+        api.articleExports.getArticleAudioExportForServer,
+        { ...read, attestation },
         convexAuthOptions,
-      )) as ArticleAudioExport | null;
+      );
     } else {
+      // Includes an older Convex deployment that can't vouch for access.
       return notFoundResponse();
     }
 
     if (
       !articleExport ||
+      articleExport._id !== storedIdentity.exportId ||
       articleExport.status !== "ready" ||
       !articleExport.audioUrl ||
+      articleExport.access !== storedIdentity.access ||
       articleExport.ttsProvider !== storedIdentity.ttsProvider
     ) {
       return notFoundResponse();
     }
 
     const cacheControl =
-      articleExport.ttsProvider === "edge"
-        ? PODCAST_MEDIA_CACHE_CONTROL
+      articleExport.access === "guest"
+        ? GUEST_MEDIA_CACHE_CONTROL
         : PRIVATE_MEDIA_CACHE_CONTROL;
 
     if (isPodcastDownloadRequest(req)) {
       return await createPodcastAttachmentResponse({
         audioUrl: articleExport.audioUrl,
+        byteLength: articleExport.byteLength,
         title: articleExport.title,
         fallbackFilename: "article-audio-export.mp3",
         cacheControl,
@@ -124,9 +106,10 @@ export const GET = async (
       });
     }
 
-    if (articleExport.ttsProvider === "openai") {
+    if (articleExport.access === "owner") {
       return await createPodcastInlineResponse({
         audioUrl: articleExport.audioUrl,
+        byteLength: articleExport.byteLength,
         cacheControl,
         request: req,
       });
@@ -138,7 +121,11 @@ export const GET = async (
         "Cache-Control": cacheControl,
       },
     });
-  } catch {
+  } catch (error) {
+    console.warn(
+      "[article-audio-export] Unable to resolve a download",
+      error instanceof Error ? error.name : "Unknown error",
+    );
     return NextResponse.json(
       { error: "Failed to resolve article audio export" },
       { status: 500, headers: { "Cache-Control": "no-store" } },

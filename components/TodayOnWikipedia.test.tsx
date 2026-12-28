@@ -237,7 +237,7 @@ describe("TodayOnWikipediaContent", () => {
     expect(markup).toContain("Audio: Picture of the Day description @1");
     expect(markup).toContain('data-can-change-rate="true"');
     expect(markup).toContain("Daily audio brief");
-    expect(markup).toContain("AI-generated daily audio briefing");
+    expect(markup).toContain("Written with OpenAI and read by a synthetic voice");
     expect(markup).toContain("Why these topics are trending today");
 
     // Credits stay available (CC BY-SA) behind a small disclosure.

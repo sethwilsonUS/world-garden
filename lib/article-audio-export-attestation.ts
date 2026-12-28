@@ -5,8 +5,9 @@ import {
   type ServerAttestationPayloadValue,
 } from "./server-attestation";
 
+// A server that still treats Edge as public must never receive an owner URL.
 export const ARTICLE_AUDIO_EXPORT_READ_ATTESTATION_SCOPE =
-  "article-audio-export:read";
+  "article-audio-export:owner-read:v2";
 
 export type ArticleAudioExportReadAttestationPayload = {
   exportId: string;

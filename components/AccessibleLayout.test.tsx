@@ -12,7 +12,7 @@ vi.mock("./ThemeToggle", () => ({
 }));
 
 describe("AccessibleLayout", () => {
-  it("describes both speech services without claiming one is always primary", () => {
+  it("distinguishes new synthetic narration from OpenAI writing", () => {
     const markup = renderToStaticMarkup(
       createElement(
         AccessibleLayout,
@@ -22,9 +22,9 @@ describe("AccessibleLayout", () => {
     );
 
     expect(markup).toContain(
-      "Audio uses synthetic speech from Edge TTS and OpenAI.",
+      "Microsoft Edge TTS provides the synthetic voice for new audio.",
     );
-    expect(markup).not.toContain("OpenAI with Edge TTS fallback");
+    expect(markup).toContain("OpenAI helps write Trending briefs.");
     expect(markup).toContain("Wikipedia");
     expect(markup).toContain(
       "not endorsed by or affiliated with the Wikimedia Foundation",

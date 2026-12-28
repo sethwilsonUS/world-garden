@@ -1,14 +1,19 @@
 /** Bound a request and propagate cancellation to its network operations. */
 export const createRequestDeadline = (
   timeoutMs: number,
-  message: string,
+  timeoutReason: string | Error,
   parentSignal?: AbortSignal,
 ) => {
   const controller = new AbortController();
   const abortFromParent = () => controller.abort(parentSignal?.reason);
   if (parentSignal?.aborted) abortFromParent();
   else parentSignal?.addEventListener("abort", abortFromParent, { once: true });
-  const expire = () => controller.abort(new Error(message));
+  const expire = () =>
+    controller.abort(
+      typeof timeoutReason === "string"
+        ? new Error(timeoutReason)
+        : timeoutReason,
+    );
   const timer = setTimeout(expire, Math.max(0, timeoutMs));
   if (timeoutMs <= 0) expire();
 

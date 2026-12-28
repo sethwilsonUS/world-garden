@@ -255,7 +255,7 @@ const stripLeadingId3TagFromBlob = async (mp3Blob: Blob): Promise<Blob> => {
     : mp3Blob.slice(leadingTagSize, mp3Blob.size, mp3Blob.type || "audio/mpeg");
 };
 
-const stripLeadingId3Tag = (mp3Data: Uint8Array): Uint8Array => {
+export const stripLeadingId3Tag = (mp3Data: Uint8Array): Uint8Array => {
   const leadingTagSize = readLeadingId3TagSize(
     mp3Data.slice(0, 10),
     mp3Data.length,

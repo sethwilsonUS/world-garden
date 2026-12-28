@@ -10,6 +10,7 @@ import {
   type ReactNode,
 } from "react";
 import { createPortal } from "react-dom";
+import { ArticleReaderContext } from "@/hooks/useHistory";
 import { BadgeArtwork } from "@/components/BadgeArtwork";
 import {
   getAccessibleBadgeProgressLabel,
@@ -233,6 +234,14 @@ export const BadgeProgressToastProvider = ({
   );
   const [toasts, setToasts] = useState<BadgeToast[]>([]);
   const [politeAnnouncement, setPoliteAnnouncement] = useState("");
+
+  const reader = useContext(ArticleReaderContext);
+  const [previousReader, setPreviousReader] = useState(reader);
+  if (previousReader !== reader) {
+    setPreviousReader(reader);
+    setToasts([]);
+    setPoliteAnnouncement("");
+  }
 
   const dismissToast = useCallback((id: string) => {
     setToasts((current) => current.filter((toast) => toast.id !== id));

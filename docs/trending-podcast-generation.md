@@ -19,9 +19,15 @@ The `spokenSummary` must contain 300–420 words. A script outside that band get
 
 ## Narration and publication
 
-Narration is pinned to OpenAI `gpt-4o-mini-tts` with the `marin` voice and the current default narration prompt. The spoken audio includes an AI disclosure. Trusted Trending speech requests use signed background attestation, bypass the interactive quota, and forbid Edge fallback. General TTS model and voice overrides do not change this publication configuration.
+New episodes use Microsoft Edge TTS with `en-US-AriaNeural`. Each signed speech request and response must match the bare Aria profile. The generator checks every chunk before assembling the MP3. Reusing an unpublished recording and publishing a new episode both require the Aria cache key with the suffix `:trending-script:ai-disclosure-v2`.
 
-Validated prose is persisted before artwork and speech. A downstream failure preserves reusable prose and any prior ready episode, allowing a later cron attempt to retry narration without repeating successful research. Model and prompt versions participate in reuse eligibility; existing ready episodes remain readable.
+Each new recording opens with this disclosure.
+
+> Curio Garden used OpenAI to write this briefing from Wikimedia pageviews and linked reporting. The voice is synthetic, and the briefing may contain errors.
+
+The job saves validated prose before rendering artwork or generating speech. If artwork, narration or upload fails, the next attempt can reuse the same writing and research. A changed voice or spoken disclosure does not trigger a replacement of an already published episode. Earlier recordings, including Marin episodes, keep their original media links and publication dates.
+
+Scheduled and manual sync check the stored MP3 before reusing a published episode. A missing file, a confirmed size mismatch or a damaged current Aria frame triggers repair under the publication lease. Repair reuses matching saved prose and preserves the original RSS date. A storage outage or interrupted transfer leaves the episode untouched until the next sync. Artwork-only requests require an intact recording and never start narration. Normal player and feed reads skip the storage check.
 
 The protected `GET /api/podcast/trending/cron` runs at 04:45 UTC and retries at 05:15 UTC. `POST /api/podcast/trending/sync` provides a manual trigger. Both require `CRON_SECRET`; trusted speech also requires matching `TTS_QUOTA_BYPASS_SECRET` values in the app and Convex. Episodes publish to `/api/podcast/trending.xml` after audio and artwork complete.
 

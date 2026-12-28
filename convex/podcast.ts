@@ -2,6 +2,7 @@ import { mutation, query } from "./_generated/server";
 import { Id } from "./_generated/dataModel";
 import { v } from "convex/values";
 import { upsertTtsAudioVariant } from "./lib/ttsAudioVariants";
+import { assertPodcastAssets } from "./lib/podcastPublication";
 import { assertPublicAudioWriteAttestation } from "../lib/public-audio-write-attestation";
 import { assertExactCurrentEdgeAudioMetadata } from "../lib/public-edge-audio-metadata";
 
@@ -276,6 +277,91 @@ export const savePodcastShowAsset = mutation({
   },
 });
 
+/** Retagging never accepts a narration identity, replacement text or publication date. */
+export const refreshPublishedEpisodeArtwork = mutation({
+  args: {
+    pipeline: v.union(v.literal("featured"), v.literal("trending")),
+    date: v.string(),
+    owner: v.string(),
+    sourceStorageId: v.id("_storage"),
+    sourceByteLength: v.number(),
+    storageId: v.id("_storage"),
+    artworkStorageId: v.id("_storage"),
+    artworkVersion: v.number(),
+    byteLength: v.number(),
+    attestation: serverAttestationValidator,
+  },
+  async handler(ctx, args) {
+    const { attestation, ...writeArgs } = args;
+    await assertPublicAudioWriteAttestation({
+      pipeline: args.pipeline,
+      operation: "refresh-artwork",
+      args: writeArgs,
+      attestation,
+    });
+    const [job, episode] =
+      args.pipeline === "featured"
+        ? await Promise.all([
+            ctx.db
+              .query("featuredPodcastJobs")
+              .withIndex("by_featuredDate", (q) =>
+                q.eq("featuredDate", args.date),
+              )
+              .first(),
+            ctx.db
+              .query("featuredPodcastEpisodes")
+              .withIndex("by_featuredDate", (q) =>
+                q.eq("featuredDate", args.date),
+              )
+              .first(),
+          ])
+        : await Promise.all([
+            ctx.db
+              .query("trendingBriefJobs")
+              .withIndex("by_trendingDate", (q) =>
+                q.eq("trendingDate", args.date),
+              )
+              .first(),
+            ctx.db
+              .query("trendingBriefs")
+              .withIndex("by_trendingDate", (q) =>
+                q.eq("trendingDate", args.date),
+              )
+              .first(),
+          ]);
+    if (
+      !job ||
+      job.status !== "running" ||
+      job.leaseOwner !== args.owner ||
+      (job.leaseExpiresAt ?? 0) <= Date.now()
+    ) {
+      throw new Error("The podcast artwork publication lease was lost.");
+    }
+    if (
+      episode?.status !== "ready" ||
+      episode.storageId !== args.sourceStorageId
+    ) {
+      throw new Error(
+        "The published recording changed during artwork refresh.",
+      );
+    }
+    const source = await ctx.db.system.get("_storage", args.sourceStorageId);
+    if (!source || source.size <= 0 || source.size !== args.sourceByteLength) {
+      throw new Error(
+        "The complete published recording is required for artwork refresh.",
+      );
+    }
+    await assertPodcastAssets(ctx, args);
+    await ctx.db.patch(episode._id, {
+      storageId: args.storageId,
+      artworkStorageId: args.artworkStorageId,
+      artworkVersion: args.artworkVersion,
+      byteLength: args.byteLength,
+    });
+    return episode._id;
+  },
+});
+
 export const saveFeaturedEpisode = mutation({
   args: {
     featuredDate: v.string(),
@@ -332,6 +418,11 @@ export const saveFeaturedEpisode = mutation({
       .withIndex("by_featuredDate", (q) => q.eq("featuredDate", args.featuredDate))
       .first();
 
+    if (existing?.status === "ready" && args.status !== "ready") {
+      return existing._id;
+    }
+    if (args.status === "ready") await assertPodcastAssets(ctx, args);
+
     const audioVariants = upsertTtsAudioVariant(
       existing && existing.narrationHash === args.narrationHash
         ? existing.audioVariants
@@ -371,8 +462,10 @@ export const saveFeaturedEpisode = mutation({
         promptVersion: args.promptVersion,
         audioVariants,
         status: args.status,
-        publishedAt: args.publishedAt,
-        updatedAt: now,
+        // Keep both the original article date and the RSS publication date.
+        publishedAt:
+          existing.status === "ready" ? existing.publishedAt : args.publishedAt,
+        updatedAt: existing.status === "ready" ? existing.updatedAt : now,
       });
       return existing._id;
     }

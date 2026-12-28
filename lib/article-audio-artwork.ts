@@ -39,6 +39,8 @@ export const renderArticleAudioArtworkResponse = async ({
   const titleLabel = truncate(title.trim() || "Wikipedia article", 72);
   const summaryLabel = truncate((summary ?? "").trim(), 180);
 
+  // Full-size blur and clipping masks slow concurrent 3000px renders enough
+  // to miss the worker's artwork deadline. Only the thumbnail needs clipping.
   return new ImageResponse(
     h(
       "div",
@@ -53,7 +55,6 @@ export const renderArticleAudioArtworkResponse = async ({
             `radial-gradient(circle at top right, rgba(217, 249, 157, 0.16), transparent 36%), ` +
             `linear-gradient(180deg, ${PRIMARY} 0%, ${SECONDARY} 100%)`,
           position: "relative",
-          overflow: "hidden",
           padding: "150px",
         },
       },
@@ -75,10 +76,8 @@ export const renderArticleAudioArtworkResponse = async ({
             flexDirection: "column",
             justifyContent: "space-between",
             borderRadius: "96px",
-            overflow: "hidden",
             background: PANEL,
             border: `8px solid ${BORDER}`,
-            boxShadow: "0 50px 120px rgba(0, 0, 0, 0.28)",
             padding: "110px",
           },
         },
@@ -183,6 +182,7 @@ export const renderArticleAudioArtworkResponse = async ({
                 color: "#ffffff",
                 letterSpacing: "-0.04em",
                 maxWidth: "2200px",
+                wordBreak: "break-word",
               },
             },
             titleLabel,
@@ -198,6 +198,7 @@ export const renderArticleAudioArtworkResponse = async ({
                     lineHeight: 1.3,
                     color: "rgba(255,255,255,0.8)",
                     maxWidth: "2200px",
+                    wordBreak: "break-word",
                   },
                 },
                 summaryLabel,

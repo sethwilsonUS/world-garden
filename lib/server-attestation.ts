@@ -7,6 +7,39 @@ export type ServerAttestation = {
 
 export type ServerAttestationPayloadValue = string | number | boolean | null;
 
+const MAX_ATTESTATION_HEADER_LENGTH = 1_000;
+const ATTESTATION_FIELDS = new Set([
+  "issuedAt",
+  "expiresAt",
+  "nonce",
+  "signature",
+]);
+
+export const parseServerAttestationHeader = (
+  value: string | null,
+): ServerAttestation | undefined => {
+  if (!value || value.length > MAX_ATTESTATION_HEADER_LENGTH) return undefined;
+  try {
+    const parsed = JSON.parse(value) as Partial<ServerAttestation>;
+    if (
+      typeof parsed !== "object" ||
+      parsed === null ||
+      Array.isArray(parsed) ||
+      Object.keys(parsed).some((key) => !ATTESTATION_FIELDS.has(key)) ||
+      typeof parsed.issuedAt !== "number" ||
+      typeof parsed.expiresAt !== "number" ||
+      typeof parsed.nonce !== "string" ||
+      typeof parsed.signature !== "string"
+    ) {
+      return undefined;
+    }
+    return parsed as ServerAttestation;
+  } catch (error) {
+    if (!(error instanceof SyntaxError)) throw error;
+    return undefined;
+  }
+};
+
 const ATTESTATION_VERSION = 1;
 const DEFAULT_ATTESTATION_TTL_MS = 60_000;
 const MAX_ATTESTATION_TTL_MS = 5 * 60_000;

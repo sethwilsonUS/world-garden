@@ -1,13 +1,15 @@
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   buildCachedTtsResult,
   createIdleAudioPlayback,
 } from "./article-audio-playback";
-import {
-  getActiveTtsProfile,
-  getTtsMetadata,
-  getTtsProfile,
-} from "./tts-profile";
+import { ariaMetadata, marinMetadata } from "../test-utils/tts-metadata";
+import { edgeMp3 } from "../test-utils/edge-tts-audio";
+
+afterEach(() => {
+  vi.unstubAllGlobals();
+  vi.restoreAllMocks();
+});
 
 describe("createIdleAudioPlayback", () => {
   it("creates a fresh idle single-section playback state", () => {
@@ -27,59 +29,43 @@ describe("createIdleAudioPlayback", () => {
 });
 
 describe("buildCachedTtsResult", () => {
-  it("uses the caller's expected profile when legacy metadata is missing", () => {
-    const expected = getTtsMetadata(getTtsProfile("openai"));
+  const metadata = ariaMetadata;
+  const url = "https://storage.example/summary.mp3";
 
+  it("never fetches a clip with missing, blank, contradictory or protected metadata", async () => {
+    vi.stubGlobal("fetch", vi.fn());
+    for (const row of [
+      undefined,
+      { ...metadata, voiceId: "" },
+      { ...metadata, provider: "unknown" },
+      { ...metadata, model: "wrong" },
+      { ...metadata, promptVersion: " " },
+      { ...metadata, ttsNormVersion: "ttsNorm:2" },
+      { ...metadata, ttsCacheKey: "other" },
+      marinMetadata,
+    ]) {
+      expect(await buildCachedTtsResult(url, row, "source")).toBeNull();
+    }
     expect(
-      buildCachedTtsResult(
-        "https://audio.test/summary.mp3",
-        undefined,
-        expected,
-      ),
-    ).toEqual({
-      url: "https://audio.test/summary.mp3",
-      metadata: expected,
-    });
+      await buildCachedTtsResult(undefined, metadata, "source"),
+    ).toBeNull();
+    expect(fetch).not.toHaveBeenCalled();
   });
 
-  it("returns null when the cache has no URL", () => {
-    const fallback = getTtsMetadata(getActiveTtsProfile());
-    expect(buildCachedTtsResult(undefined, undefined, fallback)).toBeNull();
-  });
-
-  it("uses the expected profile when cached metadata is missing", () => {
-    const fallback = getTtsMetadata(getActiveTtsProfile());
-    expect(
-      buildCachedTtsResult(
-        "https://audio.test/summary.mp3",
-        undefined,
-        fallback,
-      ),
-    ).toEqual({
-      url: "https://audio.test/summary.mp3",
-      metadata: fallback,
-    });
-  });
-
-  it("falls back for blank fields and an unknown provider", () => {
-    const fallback = getTtsMetadata(getActiveTtsProfile());
-
-    expect(
-      buildCachedTtsResult(
-        "https://audio.test/summary.mp3",
-        {
-          provider: "unknown",
-          model: " ",
-          voiceId: "\t",
-          promptVersion: "",
-          ttsNormVersion: "  ",
-          ttsCacheKey: "",
-        },
-        fallback,
-      ),
-    ).toEqual({
-      url: "https://audio.test/summary.mp3",
-      metadata: fallback,
-    });
+  it("shares a single validated download and plays those bytes, never the unchecked URL", async () => {
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(new Response(edgeMp3())));
+    const create = vi
+      .spyOn(URL, "createObjectURL")
+      .mockReturnValue("blob:complete");
+    const [first, other] = await Promise.all([
+      buildCachedTtsResult(url, metadata, "source", 288),
+      buildCachedTtsResult(url, metadata, "source", 288),
+    ]);
+    expect(first).toEqual({ url: "blob:complete", metadata });
+    expect(other).toBe(first);
+    expect(create).toHaveBeenCalledWith(
+      expect.objectContaining({ size: 288, type: "audio/mpeg" }),
+    );
+    expect(fetch).toHaveBeenCalledOnce();
   });
 });

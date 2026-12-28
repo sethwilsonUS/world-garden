@@ -372,6 +372,7 @@ const awardBadgeCreditsForQualifiedArticle = async (
 export const recordViewerArticleListenProgressForCtx = async (
   ctx: BadgeMutationCtx,
   args: {
+    expectedUserId?: string;
     articleId: Id<"articles">;
     wikiPageId: string;
     slug: string;
@@ -392,7 +393,7 @@ export const recordViewerArticleListenProgressForCtx = async (
   awardedBadges: BadgeListenProgressResult["awardedBadges"];
 }> => {
   const viewerTokenIdentifier =
-    await getAuthenticatedViewerTokenIdentifier(ctx);
+    await getAuthenticatedViewerTokenIdentifier(ctx, args.expectedUserId);
   const totalDurationSeconds = Math.max(
     1,
     Math.ceil(args.totalDurationSeconds),
@@ -729,6 +730,8 @@ export const cleanupExpiredMeaningfulUseSessionsForCtx = async (
 
 export const recordViewerArticleListenProgress = mutation({
   args: {
+    // Tabs opened before the shared voice change can finish loaded audio.
+    expectedUserId: v.optional(v.string()),
     articleId: v.id("articles"),
     wikiPageId: v.string(),
     slug: v.string(),
